@@ -290,3 +290,20 @@ This confirms that the monitor vdev's normal MLME operation registration does no
 **Transport gate remains closed:** no implementation should assume a monitor object-manager self-peer exists. The next pass should inspect the concrete WMA vdev attach/create call chain and all peer-create triggers associated with monitor vdev creation. If no such path is present, the host-managed MGMT_TXRX design would need a deliberate peer lifecycle addition, and that addition must be validated against firmware behavior before code is written.
 
 No kernel source files were changed.
+
+
+
+### Stage 1 follow-up — monitor callback implementations traced
+
+The monitor MLME operation table and its callback implementations were inspected directly:
+
+- `mon_mlme_ops.mlme_vdev_start_send` and `mlme_vdev_restart_send` both dispatch to `lim_mon_mlme_vdev_start_send()`.
+- `mon_mlme_ops.mlme_vdev_start_continue` dispatches to `wma_mon_mlme_vdev_start_continue()`.
+- The monitor table also registers monitor-specific up, stop, down, peer-disconnect, and start-response callbacks.
+- The separate exported `mlme_vdev_self_peer_create()` wrapper calls `wma_vdev_self_peer_create()`, but it is not a member of `mon_mlme_ops`. The monitor start and start-continue wrappers shown above do not call it.
+
+This closes one specific question: **the monitor MLME start callback table does not create the self-peer.** It does not yet prove that no other generic vdev lifecycle caller invokes the exported wrapper, so that broader call-site question remains open. It does, however, rule out treating the normal monitor START/START-CONTINUE callbacks as the missing peer-creation hook.
+
+The next check is whether another registered vdev lifecycle callback invokes `mlme_vdev_self_peer_create()`, and whether monitor peer creation is instead performed by a lower WMA attach hook. The monitor-specific WMA start continuation and stop/down implementations must also be inspected for peer create/delete and firmware acknowledgement ordering.
+
+**Decision unchanged:** the MGMT_TXRX transport is not ready to implement. No kernel source files have been changed.
