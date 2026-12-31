@@ -833,3 +833,19 @@ Expanded the source-layout check beyond the previously inspected monitor/WMA fil
 **Next source task:** inspect the monitor-vdev attach/detach ordering and the actual peer-add/delete response/error paths around wma_vdev_self_peer_create() and wma_vdev_self_peer_delete(). Determine whether a safe creation hook can be wired before monitor start and whether failure can be rolled back without peer-count underflow, firmware desynchronization, or recovery. Do not add the hook until those ordering requirements are demonstrated.
 
 No kernel source or device settings changed.
+
+## Stage 1 follow-up — peer-create ordering, rollback, and detach sequencing
+
+Inspected the actual WMA peer primitives and monitor-vdev detach sequence in the current source:
+
+- wma_vdev_self_peer_create() passes the vdev's own MAC to wma_create_peer() for monitor vdevs. It returns the result of that send path; it does not wait for an explicit peer-create response before returning.
+- wma_create_peer() increments the per-vdev peer_count first, validates the address and resource limits, creates the object-manager peer, attaches the CDP peer, sends WMI_PEER_CREATE, then calls cdp_peer_setup(). Most early failure paths decrement peer_count; WMI send failure attempts CDP/objmgr rollback before decrementing.
+- The peer object is deliberately created before the firmware command to avoid an HTT peer-map event arriving before the host data-path peer exists. This ordering is important: a speculative self-peer hook must not reorder object-manager, CDP, and firmware creation.
+- wma_create_peer() has a post-send error path if cdp_get_vdev_mac_addr() returns NULL that exits without the common err label; that path does not decrement peer_count or unwind the just-created peer. It appears unlikely for a valid vdev, but it is a real failure-path weakness to account for before reusing this helper in a new lifecycle hook.
+- The WMA event registration inspected includes peer-delete response handling. No synchronous peer-create acknowledgement is part of wma_vdev_self_peer_create()'s return contract. Therefore a caller cannot equate its success return with confirmed firmware peer-map readiness.
+- On detach, WMA's self-peer deletion path calls wma_remove_peer() before it proceeds to vdev deletion. With synchronous-delete firmware service enabled, it waits through the existing delete-response request machinery before completing vdev detach; otherwise it follows the asynchronous peer-delete/unmap path.
+- If self-peer removal fails, WMA attempts its vdev-detach fallback; failure of that fallback triggers driver recovery. A missing peer is therefore not a benign cleanup condition.
+
+**Decision:** do not wire the existing helper into monitor post-create or monitor start yet. Although the helper gives a plausible object-manager/CDP/WMI creation sequence, it lacks a peer-ready completion contract, and its failure cleanup is not uniformly complete. A safe repair needs a defined peer-map/readiness signal, a rollback-safe create transaction, and a matching delete/quiesce path that cannot race monitor start or teardown. Until those are demonstrated for the actual SM7150 firmware, monitor self-peer lifecycle remains a blocker.
+
+No kernel source or device settings changed.
