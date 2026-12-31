@@ -817,3 +817,19 @@ A focused re-check of the monitor MLME operations and WMA peer primitives confir
 **Current conclusion:** source inspected still shows an asymmetry: monitor detach requires a self peer, while the visible monitor MLME create/start callbacks do not create it and the generic post-create hook is a no-op. The helper exists but is not wired in the scanned WMA/monitor paths. This may indicate a lifecycle defect or a creation call in a source/build layer not yet located. Do not add a speculative call until vdev-create ordering, firmware response handling, peer-unmap behavior, and error rollback are verified.
 
 No kernel source or device settings changed.
+
+## Stage 1 follow-up — expanded QCACLD tree and build-registration check
+
+Expanded the source-layout check beyond the previously inspected monitor/WMA files:
+
+- Enumerated the complete drivers/staging/qcacld-3.0/components subtree from the repository Git tree: 453 entries, 308 C/header files; the subtree response was not truncated.
+- Confirmed the relevant MLME wrapper translation unit is included by Kbuild as components/mlme/core/src/wlan_mlme_vdev_mgr_interface.o.
+- Confirmed the WMA implementation translation unit is included by Kbuild as core/wma/src/wma_dev_if.o.
+- Re-fetched the exact source files from the repository's current default branch. wma_dev_if.c contains the monitor self-peer creation implementation at approximately line 2482, while wlan_mlme_vdev_mgr_interface.c contains the wrapper at approximately line 1311. The WMA source contains other wma_create_peer() call sites for non-monitor peer workflows, but the monitor self-peer helper still has no caller in the previously audited monitor lifecycle files.
+- GitHub code search returned no indexed matches for either exact helper name. This is not treated as proof of absence: the search index may be incomplete, and its repository search scope is the default branch.
+
+**Updated interpretation:** the helper and wrapper are part of the compiled driver source; this is not simply dead code excluded from Kbuild. However, the available evidence still does not identify a caller in the monitor vdev create/start path. The expanded components tree is now enumerated, but the entire QCACLD repository subtree has not been text-scanned file-by-file; therefore the finding remains a strong scoped anomaly, not a proven whole-repository absence.
+
+**Next source task:** inspect the monitor-vdev attach/detach ordering and the actual peer-add/delete response/error paths around wma_vdev_self_peer_create() and wma_vdev_self_peer_delete(). Determine whether a safe creation hook can be wired before monitor start and whether failure can be rolled back without peer-count underflow, firmware desynchronization, or recovery. Do not add the hook until those ordering requirements are demonstrated.
+
+No kernel source or device settings changed.
