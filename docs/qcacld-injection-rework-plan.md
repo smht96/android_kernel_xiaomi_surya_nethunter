@@ -376,3 +376,21 @@ This makes the HDD comment `peer is created wma_vdev_attach->wma_create_peer` in
 The next step is to inspect the LMAC vdev-create callback registration and the complete vdev lifecycle operation table for a hidden peer-create hook. If that does not resolve the call site, the source-level route is exhausted and the remaining question must be answered with target firmware/runtime evidence rather than more speculative host changes.
 
 No kernel source files have been changed.
+
+
+
+### Stage 1 follow-up — LMAC vdev-create registration traced
+
+The LMAC registration chain was followed through the target-interface layer:
+
+- `wma_target_if_open()` registers `target_if_register_tx_ops()` as the offload TX-ops registration callback.
+- `target_if_register_umac_tx_ops()` calls `target_if_vdev_mgr_register_tx_ops()`, which delegates to `target_if_vdev_mgr_register_tx_ops()` in the vdev-manager component.
+- That registration assigns the vdev lifecycle callbacks: create, start, up, delete, stop, down, and configuration operations.
+- The registered create callback, `target_if_vdev_mgr_create_send()`, sends the WMI vdev-create command and initializes the vdev response timer. The surrounding vdev-manager registration contains no self-peer-create callback.
+- WMA separately registers `wma_mgmt_unified_cmd_send()` as the MGMT_TXRX management-TX operation. This confirms the ordinary management-TX transport is available through a distinct callback, but it does not create the peer required by `wlan_mgmt_txrx_mgmt_frame_tx()`.
+
+**Result:** the complete visible target-interface vdev-create registration does not close the monitor self-peer gap. Combined with the dedicated monitor start path and monitor MLME operation table already traced, there is no identified source-level call chain that creates the required object-manager self-peer during ordinary monitor startup.
+
+This is now the limit of what the inspected host source can establish. It would be unsafe to invent a peer-create call or assume WMI accepts management TX on a monitor vdev. The next step is no longer another speculative host-code change: it requires runtime/firmware evidence on the target (peer presence and lifecycle, WMI management-TX acceptance, and a real completion/quiescence contract). Until that evidence exists, keep the injection implementation blocked. The candidate hidden helper-vdev/cache-reaper path remains rejected.
+
+No kernel source files have been changed.
