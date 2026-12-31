@@ -742,3 +742,17 @@ This establishes that the generic object-manager vdev create/post-create sequenc
 Scope caveat: this investigation traced the host-common MLME/object-manager vdev creation path and its QCACLD extension hooks. It did not prove the absence of a call in every unrelated kernel subsystem or out-of-tree integration object. Repository-wide GitHub code search is not reliable enough here to establish a negative result. No speculative change is justified.
 
 Decision: monitor self-peer creation remains unresolved in the exact surya source integration. Keep MGMT_TXRX injection blocked; do not add a call in post-create or monitor start without an authoritative matching-version reference and teardown proof. The next useful step is to inspect the precise legacy monitor adapter setup and the WMA detach/peer-delete expectations together, then compare a same-generation Qualcomm/QCA host-common + QCACLD source tree for the intended integration point.
+
+
+## Stage 1 follow-up — SM7150 comparison tree checked; no independent lifecycle fix found
+
+A related Xiaomi SM7150 kernel tree was checked as a comparison source: `hiratazx/android_kernel_xiaomi_sm7150`, branch `hos-ksu-rev2`. The corresponding crDroid Motorola SM7150 tree (`crdroidandroid/android_kernel_motorola_sm7150`, branch `14.0`) returned the same two relevant Git blob IDs as that Xiaomi tree:
+
+- `components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c`: `a40ca88ffcc91a6fac329e1ee978a399acabb3c5`
+- `core/wma/src/wma_dev_if.c`: `0e9a8cfd8c9332cd96952f3e63f90255dcb5a316`
+
+The first file contains the same `mlme_vdev_self_peer_create()` wrapper and the same `vdevmgr_mlme_ext_post_hdl_create()` no-op. Its complete contents show no other self-peer reference beyond the wrapper and its call to WMA. The second file contains the same WMA self-peer creation implementation and monitor self-peer deletion path. The related tree's inspected generic MLME and HDD files did not reveal a separate creation call.
+
+**Interpretation:** this comparison does not provide an independent confirmation that monitor self-peer creation works. The identical blob IDs show that the relevant QCACLD files are literally shared/copied between these trees; repeating the same missing call in a derivative tree is not independent evidence and cannot establish the intended Qualcomm lifecycle. The firmware build string on the user's device identifies a 2023 WLAN.HL.3.2.2 image, but the comparison tree has not been proven to be the matching vendor source release. It must not be treated as authoritative for the device.
+
+**Decision unchanged:** the modern monitor self-peer creation caller remains unidentified. Do not add a speculative call, do not assume the peer exists, and keep MGMT_TXRX-based injection blocked until the exact integration point or a safe read-only runtime proof is found. No kernel source files or device settings have been changed.
