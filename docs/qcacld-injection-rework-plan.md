@@ -340,3 +340,19 @@ This closes the main suspected indirect path: the inspected monitor-specific STA
 **Assessment:** there is now strong source evidence that the normal monitor START/START-CONTINUE sequence does not create the self-peer required by MGMT_TXRX. The remaining possibility is a separate WMA vdev attach/create hook. That hook must be found and traced before concluding the peer is absent or designing an explicit create operation.
 
 No kernel source files have been changed.
+
+
+
+### Stage 1 follow-up — WMA peer create/delete lifecycle narrowed
+
+The WMA peer lifecycle implementation adds two more constraints:
+
+- `wma_create_peer()` creates the object-manager peer first, registers the CDP peer, then sends `WMI_PEER_CREATE`. It returns after command submission; the shown routine does not wait for a peer-create acknowledgement before returning.
+- The monitor self-peer helper `wma_vdev_self_peer_create()` is the direct WMA path that would create the monitor self-peer. The other identified caller of `wma_create_peer()`, `wma_pre_vdev_start_setup()`, is reached from `lim_mlm_add_bss()`. The inspected monitor start callback instead calls `lim_send_switch_chnl_params()`, not `lim_mlm_add_bss()`.
+- During vdev deletion, `wma_vdev_detach()` classifies monitor vdevs as self-peer vdevs and invokes `wma_self_peer_remove()`. When synchronous-delete service is supported, the path waits for the peer-delete response before completing vdev detach. This is teardown behavior; it does not establish that the peer was created during monitor start.
+
+The WMA vdev-create/post-create path inspected so far records the vdev and applies parameters but does not itself create the monitor self-peer. The HDD comment referring to `wma_vdev_attach -> wma_create_peer` therefore remains unreconciled with the current source symbols. It may describe an older path or an indirect integration hook not yet located; it cannot be used as implementation evidence.
+
+**Current result:** all identified monitor START/START-CONTINUE callbacks are channel/start-state operations, while the explicit self-peer creation helper is not wired into the monitor MLME table. The host-managed MGMT_TXRX route remains blocked until an actual call site is found or a deliberate peer-creation design is justified with firmware acknowledgement and rollback semantics.
+
+No kernel source files have been changed.
