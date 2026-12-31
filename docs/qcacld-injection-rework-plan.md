@@ -724,3 +724,21 @@ The full QCACLD components subtree contains no separate vdev-manager implementat
 This is stronger than the earlier scoped search: no invocation of the self-peer wrapper was identified anywhere in the QCACLD-3.0 components subtree or in the inspected WMA/HDD C sources. It is still not proof about code outside this subtree or indirect/generated dispatch outside the inspected source, but it means we cannot safely assume the modern monitor self-peer is created by the visible QCACLD lifecycle. The declared wrapper appears orphaned in this source set unless an external caller exists.
 
 Decision remains unchanged: do not wire the wrapper speculatively, do not call WMA peer creation manually, and do not route injection through MGMT_TXRX until the intended caller or an authoritative lifecycle contract is established. Next evidence target is the exact vendor integration layer outside QCACLD (if any) or a read-only runtime observation of the monitor vdev's object-manager/CDP peer lifecycle. Device debugfs is unavailable on the current running kernel, so no further debugfs attempts are planned.
+
+## Stage 1 follow-up — host-common vdev-manager integration traced
+
+The investigation moved outside QCACLD into qca-wifi-host-cmn, which owns the object-manager vdev lifecycle. Its recursive Git tree was enumerated (356 entries, truncated=false). The relevant creation sequence in umac/mlme/mlme_objmgr/dispatcher/src/wlan_vdev_mlme_main.c is:
+1. Allocate the vdev MLME component object.
+2. Call pdev_mlme->mlme_register_ops(vdev_mlme) to select/register the per-mode MLME operation callbacks.
+3. Create the MLME state machine.
+4. Call mlme_vdev_ops_ext_hdl_create(vdev_mlme) for the QCACLD legacy extension create hook.
+5. Attach the MLME component object to the object-manager vdev.
+6. Call mlme_vdev_ops_ext_hdl_post_create(vdev_mlme).
+
+The corresponding QCACLD extension registration is in components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c. Its ext_ops table binds the post-create hook to vdevmgr_mlme_ext_post_hdl_create(), whose complete implementation simply returns QDF_STATUS_SUCCESS. It does not call mlme_vdev_self_peer_create(). The monitor mode callback table likewise contains no self-peer creation callback. The host-common vdev_mgr_create_send() path only builds vdev_create_params and forwards to tgt_vdev_mgr_create_send(); no self-peer creation appears in that function.
+
+This establishes that the generic object-manager vdev create/post-create sequence inspected does not implicitly create the monitor self peer through the QCACLD extension hooks. The registered per-mode operation table is also not supplying it for monitor mode. The exported/declared-looking mlme_vdev_self_peer_create() wrapper remains without an identified caller in the QCACLD source set.
+
+Scope caveat: this investigation traced the host-common MLME/object-manager vdev creation path and its QCACLD extension hooks. It did not prove the absence of a call in every unrelated kernel subsystem or out-of-tree integration object. Repository-wide GitHub code search is not reliable enough here to establish a negative result. No speculative change is justified.
+
+Decision: monitor self-peer creation remains unresolved in the exact surya source integration. Keep MGMT_TXRX injection blocked; do not add a call in post-create or monitor start without an authoritative matching-version reference and teardown proof. The next useful step is to inspect the precise legacy monitor adapter setup and the WMA detach/peer-delete expectations together, then compare a same-generation Qualcomm/QCA host-common + QCACLD source tree for the intended integration point.
