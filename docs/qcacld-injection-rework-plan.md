@@ -494,3 +494,21 @@ Sources: ath10k WMI management-TX-by-reference patch (2017-11-29); WCN3990 manag
 **Next source task:** compare the ath10k WCN3990 command/event definitions and lifecycle with this repository's WMI TLV command map, management-TX send function, service-ready event registration, normal/bundled completion handlers, and restart cleanup. Specifically determine whether this QCACLD branch supports the dedicated by-reference send command or only the ordinary MGMT_TX command, and whether the completion event carries the same descriptor/status contract. Only after that comparison should we decide whether an existing QCACLD transport can be adapted safely.
 
 **Gate remains closed:** do not modify kernel source yet. Do not assume that the matching firmware build string proves identical firmware behavior across devices, and do not enable injection or reclaim buffers by timeout. The branch remains documentation-only.
+
+### Stage 1 follow-up — QCACLD already contains a by-reference management-TX path
+
+Direct inspection of this branch's WMA and WMI TLV implementation found an important existing mechanism; the ath10k comparison is no longer merely a protocol lead.
+
+1. `wma_mgmt_unified_cmd_send()` in `core/wma/src/wma_mgmt.c` assigns the MGMT_TXRX descriptor ID into `wmi_mgmt_params`, then calls `wmi_mgmt_unified_cmd_send()` whenever `wmi_service_mgmt_tx_wmi` is advertised by firmware.
+2. In `qca-wifi-host-cmn/wmi/src/wmi_unified_tlv.c`, the non-`CONFIG_HL_SUPPORT` implementation of `send_mgmt_cmd_tlv()` maps `param->tx_frame` with `QDF_DMA_TO_DEVICE`, obtains its physical address, fills `paddr_lo`/`paddr_hi` and frame lengths, and submits `WMI_MGMT_TX_SEND_CMDID`. On command-send failure it unmaps the frame before returning.
+3. `fw-api/fw/wmi_unified.h` explicitly documents `WMI_MGMT_TX_SEND_CMDID` as supporting both pass-by-value and pass-by-reference; for the latter, `paddr_lo`/`paddr_hi` carry the buffer address. The same structure's `desc_id` is echoed in the completion event.
+4. `wma_main.c` registers both the single and bundled WMI management-TX completion handlers when `wmi_service_mgmt_tx_wmi` is enabled. `wma_mgmt.c` resolves the completion descriptor through `mgmt_txrx_get_nbuf()`, unmaps the nbuf, and delegates completion to `mgmt_txrx_tx_completion_handler()`.
+5. `wma_mgmt_nbuf_unmap_cb()` also unmaps with `QDF_DMA_TO_DEVICE` when the psoc extension capability `WLAN_SOC_CEXT_WMI_MGMT_REF` is set. This makes restart/drain cleanup part of the existing ownership model, rather than requiring a timeout reaper.
+
+**Important boundary:** this confirms that this QCACLD source tree has a firmware management-TX-by-reference transport and completion path. It does not yet prove that the surya runtime advertises `wmi_service_mgmt_tx_wmi` and `WLAN_SOC_CEXT_WMI_MGMT_REF`, that the exact active build uses this non-HL branch, or that a monitor vdev can use MGMT_TXRX. The existing MGMT_TXRX submission API still requires a host object-manager peer; the earlier source audit did not establish that monitor vdevs have one.
+
+**Consequence for the candidate patch:** do not implement a second DMA cache, descriptor namespace, helper-vdev, or timer-based reaper. The next task is to trace the capability bit setup and exact `wmi_mgmt_params` preparation for this existing path, then determine whether a valid host-managed peer exists for monitor-mode TX. If the peer prerequisite is absent, the transport is present but not yet safely reachable for monitor injection.
+
+Source files inspected on `qcacld-injection-rework`: `core/wma/src/wma_mgmt.c` (completion, send, drain unmap); `core/wma/src/wma_main.c` (tx-op registration and service-ready completion registration); `qca-wifi-host-cmn/wmi/src/wmi_unified_api.c`; `qca-wifi-host-cmn/wmi/src/wmi_unified_tlv.c`; `fw-api/fw/wmi_unified.h` (command IDs, by-reference contract, completion structures).
+
+**Gate remains closed:** no kernel source modifications, no runtime injection tests, and no changes to device WLAN state. The rework branch remains documentation-only.
