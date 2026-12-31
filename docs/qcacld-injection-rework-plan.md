@@ -394,3 +394,19 @@ The LMAC registration chain was followed through the target-interface layer:
 This is now the limit of what the inspected host source can establish. It would be unsafe to invent a peer-create call or assume WMI accepts management TX on a monitor vdev. The next step is no longer another speculative host-code change: it requires runtime/firmware evidence on the target (peer presence and lifecycle, WMI management-TX acceptance, and a real completion/quiescence contract). Until that evidence exists, keep the injection implementation blocked. The candidate hidden helper-vdev/cache-reaper path remains rejected.
 
 No kernel source files have been changed.
+
+
+
+### Stage 1 follow-up — WMI management-TX completion contract narrowed
+
+The baseline WMA management-TX implementation and firmware service-ready registration were inspected:
+
+- `wma_mgmt_unified_cmd_send()` accepts a host vdev pointer, writes the MGMT_TXRX descriptor ID into `wmi_mgmt_params`, and submits the WMI management-TX command when the firmware advertises `wmi_service_mgmt_tx_wmi`. Otherwise it uses the HTT/CDP management-send path.
+- During service-ready processing, WMA registers the normal and bundled management-TX completion event handlers only when the firmware advertises that global management-TX-over-WMI service.
+- The normal completion handler receives the firmware descriptor ID and status, retrieves the nbuf from the ordinary MGMT_TXRX descriptor pool, unmaps it, and dispatches completion through `mgmt_txrx_tx_completion_handler()`.
+- The inspected service bit is a global firmware capability. The host registration code does not establish that management TX is supported for every vdev type, nor does it prove that the firmware emits completion for a monitor vdev or for the candidate's hidden helper-vdev arrangement.
+- The WMA send wrapper itself checks that the vdev pointer is non-NULL, but this host-side check is not evidence that firmware accepts the vdev type or that its completion behavior matches the normal descriptor lifecycle.
+
+**Important distinction:** this baseline does have a real WMI management-TX completion event path. The unresolved question is not whether the driver knows how to register such an event; it does. The unresolved question is whether a submitted frame on the proposed monitor/self-peer transport is guaranteed to produce that event with the same descriptor semantics, and whether the object-manager peer exists and is ready. A global service-ready bit and a successful WMI command submission do not answer either question.
+
+**Gate remains closed:** do not use the candidate helper-vdev path, and do not add a monitor self-peer creation call based only on these host sources. The remaining proof requires target firmware/runtime evidence (or authoritative firmware documentation) for monitor-vdev management-TX acceptance and completion, plus confirmation of the actual peer lifecycle. No kernel source files have been changed.
