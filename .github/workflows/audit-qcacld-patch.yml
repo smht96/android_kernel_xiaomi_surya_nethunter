@@ -31,50 +31,56 @@ jobs:
         run: |
           set -euo pipefail
           PATCH_URL="https://raw.githubusercontent.com/smht96/android_kernel_xiaomi_surya_nethunter/refs/heads/Test/Candidate%20qcacld%20injection%20patch.patch"
-          curl --fail --location --retry 3 --output /tmp/candidate-injection.patch "$PATCH_URL"
-          cp /tmp/candidate-injection.patch candidate-injection.patch
+          PATCH_FILE="$RUNNER_TEMP/candidate-injection.patch"
+          curl --fail --location --retry 3 --output "$PATCH_FILE" "$PATCH_URL"
           {
             echo "Patch URL: $PATCH_URL"
-            echo "Patch bytes: $(wc -c < candidate-injection.patch)"
-            echo "Patch lines: $(wc -l < candidate-injection.patch)"
-            echo "Patch SHA-256: $(sha256sum candidate-injection.patch | awk '{print $1}')"
+            echo "Patch bytes: $(wc -c < "$PATCH_FILE")"
+            echo "Patch lines: $(wc -l < "$PATCH_FILE")"
+            echo "Patch SHA-256: $(sha256sum "$PATCH_FILE" | awk '{print $1}')"
             echo
             echo "=== Patch summary ==="
-            git apply --stat candidate-injection.patch
-          } > patch-download-report.txt
-          git apply --check candidate-injection.patch 2> patch-apply-check-warnings.txt
-          git apply candidate-injection.patch
+            git apply --stat "$PATCH_FILE"
+          } > "$RUNNER_TEMP/patch-download-report.txt"
+          git apply --check "$PATCH_FILE" 2> "$RUNNER_TEMP/patch-apply-check-warnings.txt"
+          git apply "$PATCH_FILE"
 
       - name: Generate review artifacts
         if: always()
         shell: bash
         run: |
           set +e
-          mkdir -p audit-output
-          cp patch-download-report.txt audit-output/ 2>/dev/null
-          cp patch-apply-check-warnings.txt audit-output/ 2>/dev/null
+          OUT="$RUNNER_TEMP/qcacld-audit-output"
+          mkdir -p "$OUT"
+          cp "$RUNNER_TEMP/patch-download-report.txt" "$OUT/" 2>/dev/null
+          cp "$RUNNER_TEMP/patch-apply-check-warnings.txt" "$OUT/" 2>/dev/null
           if git rev-parse --verify HEAD >/dev/null 2>&1; then
-            git add -N -- . 2>/dev/null
-            git diff --binary HEAD > audit-output/applied-patch.diff
-            git diff --stat HEAD > audit-output/diff-stat.txt
-            git diff --name-status HEAD > audit-output/changed-files.txt
-            git diff --check HEAD > audit-output/whitespace-check.txt 2>&1
-            echo $? > audit-output/whitespace-check-exit-code.txt
-            git status --short > audit-output/working-tree-status.txt
-            git diff --numstat HEAD > audit-output/numstat.txt
+            mapfile -t changed_paths < <( { git diff --name-only; git ls-files --others --exclude-standard; } | sort -u )
+            if ( ${#changed_paths[@]} > 0 ); then
+              git add -N -- "${changed_paths[@]}" 2>/dev/null
+            fi
+            git diff --binary HEAD > "$OUT/applied-patch.diff"
+            git diff --stat HEAD > "$OUT/diff-stat.txt"
+            git diff --name-status HEAD > "$OUT/changed-files.txt"
+            git diff --check HEAD > "$OUT/whitespace-check.txt" 2>&1
+            rc=$?
+            echo "$rc" > "$OUT/whitespace-check-exit-code.txt"
+            git status --short > "$OUT/working-tree-status.txt"
+            git diff --numstat HEAD > "$OUT/numstat.txt"
           fi
           {
             echo "# qcacld frame-injection patch audit"
             echo
             echo "- Branch: ${GITHUB_REF_NAME}"
             echo "- Base commit: ${GITHUB_SHA}"
+            echo "- Patch SHA-256: $(sha256sum "$RUNNER_TEMP/candidate-injection.patch" 2>/dev/null | awk '{print $1}')"
             echo "- Patch application: see patch-download-report.txt and workflow result"
-            echo "- Whitespace findings: see whitespace-check.txt"
+            echo "- Whitespace exit code: $(cat "$OUT/whitespace-check-exit-code.txt" 2>/dev/null)"
             echo "- Applied diff: applied-patch.diff"
             echo
             echo "This workflow applies the candidate patch only in an ephemeral runner."
             echo "It does not commit, push, or modify kernel source files."
-          } > audit-output/README.md
+          } > "$OUT/README.md"
 
       - name: Upload patch and audit report
         if: always()
@@ -82,7 +88,7 @@ jobs:
         with:
           name: qcacld-frame-injection-audit-${{ github.run_number }}
           path: |
-            candidate-injection.patch
-            audit-output/
+            ${{ runner.temp }}/candidate-injection.patch
+            ${{ runner.temp }}/qcacld-audit-output/
           if-no-files-found: warn
           retention-days: 14
