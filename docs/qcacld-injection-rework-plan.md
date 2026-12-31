@@ -272,3 +272,21 @@ The generic MLME state machine was inspected to distinguish its start dispatch f
 This confirms the important distinction: following the generic state machine proves how the monitor start callbacks are dispatched, but does not close the self-peer creation gap. The callback implementation and its registration must still be traced far enough to prove whether a peer is created before management TX can be submitted. The inspected baseline code does not yet provide that proof.
 
 **Decision unchanged:** no prototype and no kernel-source edits. The next investigation remains the monitor-specific LMAC callback registration/implementation and its peer create/delete acknowledgements. If the call chain cannot be established, the host-managed route must be considered unavailable rather than inferred from helper functions that merely exist.
+
+
+
+### Stage 1 follow-up — monitor MLME operation table confirmed
+
+The exact registration code in `components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c` closes one remaining ambiguity:
+
+- `mlme_register_vdev_mgr_ops()` assigns `mon_mlme_ops` whenever the vdev opmode is `QDF_MONITOR_MODE`.
+- The complete monitor table registers start/restart, start-continue, up, disconnect-peers, stop, down, and extended-start-response callbacks.
+- It does **not** register a self-peer-create callback.
+- The monitor start/restart callback is `mon_mlme_vdev_start_restart_send()`; start-continue is `mon_mlme_start_continue()`. Those wrappers dispatch to the dedicated monitor LIM/WMA handlers recorded above.
+- `mlme_vdev_self_peer_create()` exists separately in the same file and forwards to WMA, but it is not a member of the monitor operation table.
+
+This confirms that the monitor vdev's normal MLME operation registration does not create the self-peer through a dedicated registered callback. It does not rule out an independent WMA attach or legacy call path, but that path must be shown explicitly before we can rely on the peer.
+
+**Transport gate remains closed:** no implementation should assume a monitor object-manager self-peer exists. The next pass should inspect the concrete WMA vdev attach/create call chain and all peer-create triggers associated with monitor vdev creation. If no such path is present, the host-managed MGMT_TXRX design would need a deliberate peer lifecycle addition, and that addition must be validated against firmware behavior before code is written.
+
+No kernel source files were changed.
