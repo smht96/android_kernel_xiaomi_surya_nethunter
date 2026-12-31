@@ -105,3 +105,19 @@ Before any injection code is written, the transport must be redesigned around on
 - If neither is available, do not enable this injection path on this target.
 
 No source change to the existing management TX completion path is justified at this stage. It is working baseline infrastructure and should remain untouched until the transport design is proven.
+
+
+## Stage 1 findings — monitor-mode peer prerequisite
+
+The baseline monitor-open path was traced in `core/hdd/src/wlan_hdd_main.c` and `core/hdd/src/wlan_hdd_tx_rx.c`:
+
+- `__hdd_mon_open()` starts the monitor adapter, calls `hdd_set_mon_rx_cb()`, then enables monitor mode.
+- `hdd_set_mon_rx_cb()` registers the monitor vdev with the CDP datapath using `cdp_vdev_register()`.
+- It constructs an `ol_txrx_desc_type` using the monitor adapter MAC and calls `cdp_peer_register()`. The source comment says the datapath peer is created in `wma_vdev_attach -> wma_create_peer`.
+- It then calls `sme_create_mon_session()`.
+
+This proves that monitor mode has a CDP datapath peer registration. It does **not**, by itself, prove that a corresponding host object-manager `struct wlan_objmgr_peer` exists and is suitable for MGMT_TXRX. These are separate interfaces and must not be treated as interchangeable.
+
+The existing `wlan_mgmt_txrx_mgmt_frame_tx()` API explicitly requires a non-NULL `struct wlan_objmgr_peer *`, obtains its vdev via `wlan_peer_get_vdev()`, takes a peer reference, and stores that peer in the management descriptor. Therefore the next required check is to trace whether monitor-session setup creates or exposes an object-manager peer, and whether that peer is valid for arbitrary raw management frames. Until that is demonstrated, the host-managed MGMT_TXRX route remains **unproven**, not available.
+
+No kernel source files have been changed. This remains an architecture investigation only.
