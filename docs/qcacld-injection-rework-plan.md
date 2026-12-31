@@ -785,3 +785,19 @@ An additional observation: `p2p_execute_tx_action_frame()` calls `p2p_populate_m
 **Decision:** the standard cfg80211 route confirms the same underlying MGMT_TXRX peer dependency. It is useful as a reference for the supported management-TX ownership/completion model, but it is not a generic monitor-mode raw-injection route. Do not add a fabricated broadcast peer or synthesize an object-manager peer without firmware/target lifecycle evidence. Keep the monitor self-peer and completion issue as a hard blocker for this injection design.
 
 Sources inspected in the surya tree: `core/hdd/src/wlan_hdd_p2p.c`, `os_if/p2p/src/wlan_cfg80211_p2p.c`, `components/p2p/dispatcher/src/wlan_p2p_ucfg_api.c`, and `components/p2p/core/src/wlan_p2p_off_chan_tx.c`. No kernel source or device settings were changed.
+
+
+## Stage 1 follow-up — direct WMI management TX is not an independent completion path
+
+Traced the registered WMA send operation into the actual WMI implementation:
+
+- `core/wma/src/wma_main.c:wma_register_tx_ops_handler()` registers `wma_mgmt_unified_cmd_send` as MGMT_TXRX's `mgmt_tx_send` operation and `wma_mgmt_nbuf_unmap_cb` as its drain/unmap operation.
+- `core/wma/src/wma_mgmt.c:wma_mgmt_unified_cmd_send()` copies the MGMT_TXRX-provided `desc_id` into `wmi_mgmt_params`, then calls `wmi_mgmt_unified_cmd_send()` when the firmware service `wmi_service_mgmt_tx_wmi` is enabled. Otherwise it sends through `cdp_mgmt_send_ext()`, placing the same descriptor ID in the nbuf control block.
+- `qca-wifi-host-cmn/wmi/src/wmi_unified_tlv.c:send_mgmt_cmd_tlv()` encodes that descriptor ID into `WMI_MGMT_TX_SEND_CMDID`. In the non-HL path it DMA-maps the original nbuf and passes its physical address; this is not a copy-only command path.
+- Firmware completion arrives as `WMI_MGMT_TX_COMPLETION_EVENTID` (or the bundled completion event). `core/wma/src/wma_mgmt.c:wma_process_mgmt_tx_completion()` retrieves the buffer through `mgmt_txrx_get_nbuf(pdev, desc_id)`, unmaps it, and invokes `mgmt_txrx_tx_completion_handler()`. The bundled handler repeats this per descriptor ID.
+
+This closes the direct-WMI question: **calling the WMI send command directly does not provide a separate descriptor namespace, ownership model, or completion callback.** It still requires the MGMT_TXRX descriptor lifecycle (and, on the normal path, its peer reference/callback ownership). Bypassing MGMT_TXRX while reusing its descriptor IDs would make the completion handler consume state it does not own; inventing separate IDs would leave the existing WMA completion handler unable to route them safely without a deliberately designed second completion dispatcher and proven firmware semantics.
+
+The alternative CDP/HTT branch also retains the descriptor ID in the nbuf control block, so it is not an independent escape hatch.
+
+**Decision:** no direct-WMI injection shortcut. The only defensible routes remain (a) establish a legitimate monitor peer and use the existing MGMT_TXRX lifecycle if the target firmware supports it, or (b) design a separate end-to-end transport/completion path backed by target-specific firmware documentation and verified hardware behavior. The candidate patch's hidden helper-vdev plus timeout reaper does neither. No source or device settings changed.
