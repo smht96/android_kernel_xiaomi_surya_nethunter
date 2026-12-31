@@ -628,3 +628,18 @@ The monitor lifecycle was traced through the actual operation table and WMA deta
 Do not paper over this with a fabricated peer, a helper-vdev shortcut, or an untracked object-manager object. Any correction must ensure host object-manager, CDP and firmware peer state are created and removed as one lifecycle, with error unwind and teardown ordering.
 
 No kernel source files have been changed.
+
+### Stage 1 follow-up — HDD monitor interface path checked
+
+The HDD entry path was checked as a possible indirect self-peer creation route:
+
+- The global-monitor startup helper obtains a monitor MAC and calls `hdd_open_adapter_no_trans(..., QDF_MONITOR_MODE, ...)`; it does not explicitly create a peer.
+- The packet-capture `add_virtual_intf` monitor path checks concurrency, opens a `QDF_MONITOR_MODE` adapter, and returns it. No peer creation is performed in that path.
+- The monitor channel-setting path validates the channel, updates hardware mode if required, then sends `sme_roam_channel_change_req()` and waits for the monitor-vdev-up event. It does not explicitly create a self peer.
+- The monitor MLME start callback remains `lim_mon_mlme_vdev_start_send()`; the monitor MLME ops table has no peer-create callback.
+
+This closes the most obvious HDD-level alternatives for the missing creation call. It still does not rule out a less direct legacy/firmware path outside the inspected call chain. The source evidence now shows a consistent gap across HDD open/channel setup, monitor MLME start operations, and the WMA self-peer helper's call sites examined.
+
+The detach-side expectation remains important: WMA classifies monitor vdevs as self-peer users and calls `wma_remove_peer()` on detach. That removal expects a corresponding peer count and object-manager peer; otherwise it returns an error and may trigger recovery.
+
+No kernel source files have been changed.
