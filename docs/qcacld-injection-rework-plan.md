@@ -801,3 +801,19 @@ This closes the direct-WMI question: **calling the WMI send command directly doe
 The alternative CDP/HTT branch also retains the descriptor ID in the nbuf control block, so it is not an independent escape hatch.
 
 **Decision:** no direct-WMI injection shortcut. The only defensible routes remain (a) establish a legitimate monitor peer and use the existing MGMT_TXRX lifecycle if the target firmware supports it, or (b) design a separate end-to-end transport/completion path backed by target-specific firmware documentation and verified hardware behavior. The candidate patch's hidden helper-vdev plus timeout reaper does neither. No source or device settings changed.
+
+
+## Stage 1 follow-up — monitor peer lifecycle and creation invariants
+
+A focused re-check of the monitor MLME operations and WMA peer primitives confirms the following:
+
+- The monitor MLME callbacks for start/restart, start-continue, up, stop, down, and disconnect only forward to the existing monitor handlers or advance the state machine. None invokes `mlme_vdev_self_peer_create()`.
+- The monitor operation table contains no self-peer-create callback. The QCACLD vdev extension post-create callback (`vdevmgr_mlme_ext_post_hdl_create()`) currently returns success without doing anything.
+- `mlme_vdev_self_peer_create()` is only a wrapper around `wma_vdev_self_peer_create()`. A scan of the WMA source translation units found no call to either helper outside their definitions/wrapper. This is a scoped source scan, not proof that no indirect/out-of-tree caller exists anywhere in the complete build.
+- `wma_vdev_detach()` calls `wma_vdev_self_peer_delete()` for monitor vdevs because `wma_vdev_uses_self_peer()` returns true for `WMI_VDEV_TYPE_MONITOR`. `wma_self_peer_remove()` calls `wma_remove_peer()`.
+- `wma_remove_peer()` rejects a zero peer count and triggers driver recovery; it also requires an object-manager peer mapped to the same vdev. Therefore the monitor detach path has a hard expectation that the self peer exists.
+- `wma_create_peer()` is not a lightweight host-only registration: it increments peer accounting, rejects zero and group/multicast MAC addresses, rejects duplicate peer MACs on other vdevs, creates the object-manager peer and CDP peer, and sends a WMI peer-create command. This means a fabricated broadcast peer is explicitly invalid and a real self peer needs a valid unique unicast MAC plus correct firmware lifecycle.
+
+**Current conclusion:** source inspected still shows an asymmetry: monitor detach requires a self peer, while the visible monitor MLME create/start callbacks do not create it and the generic post-create hook is a no-op. The helper exists but is not wired in the scanned WMA/monitor paths. This may indicate a lifecycle defect or a creation call in a source/build layer not yet located. Do not add a speculative call until vdev-create ordering, firmware response handling, peer-unmap behavior, and error rollback are verified.
+
+No kernel source or device settings changed.
