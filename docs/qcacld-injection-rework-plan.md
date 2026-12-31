@@ -143,3 +143,16 @@ The PE message handler and any object-manager peer lifecycle coupled to it still
 The message dispatcher in `core/mac/src/pe/lim/lim_process_message_queue.c` routes `eWNI_SME_MON_INIT_SESSION` to `lim_mon_init_session()`. That function in `core/mac/src/pe/lim/lim_api.c` calls `pe_create_session()` with `eSIR_MONITOR_MODE` and `QDF_MONITOR_MODE`, then sets the PE session's VHT capability. It creates a PE session record; this handler contains no object-manager peer creation or MGMT_TXRX registration.
 
 This narrows the open question: the PE monitor session is not itself the host object-manager peer required by MGMT_TXRX. A separate object-manager peer may still be created elsewhere in WMA/MLME vdev lifecycle, so the path is not declared impossible yet. The next trace must follow monitor vdev attach and object-manager peer creation independently, rather than infer it from the PE or CDP session.
+
+
+### New lead — WMA has an object-manager self-peer path for monitor vdevs
+
+A further source trace found an important possible bridge:
+
+- `wma_vdev_uses_self_peer()` explicitly returns true for `WMI_VDEV_TYPE_MONITOR`.
+- `wma_vdev_self_peer_create()` calls `wma_create_peer()` with the vdev's own MAC when that predicate is true.
+- `wma_create_peer()` calls `wma_create_objmgr_peer()` before creating the CDP datapath peer and sending the firmware peer-create command.
+- `wma_create_objmgr_peer()` obtains the host object-manager vdev and calls `wlan_objmgr_peer_obj_create()`. For the self MAC, `wma_get_obj_mgr_peer_type()` classifies the peer as `WLAN_PEER_SELF`.
+- `mlme_vdev_self_peer_create()` in `components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c` forwards to `wma_vdev_self_peer_create()`.
+
+This is a concrete implementation capable of creating the object-manager peer MGMT_TXRX needs. However, the call site that invokes `mlme_vdev_self_peer_create()` for a monitor vdev still needs to be confirmed, as do peer readiness and teardown ordering relative to monitor-open/close. Therefore the host-managed route is now a credible candidate, but is not yet approved for use. The next check is the vdev MLME create/start state-machine hook that invokes this callback, followed by confirmation that the self peer remains valid while management frames are submitted.
