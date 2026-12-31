@@ -595,3 +595,20 @@ The repository build files were checked to narrow the `CONFIG_HL_SUPPORT` questi
 The firmware service-ready handler still determines whether the WMI management-TX service is advertised at runtime. Thus the existing transport's two relevant gates are distinct: host compile-time selection of the non-HL implementation, and firmware runtime advertisement of `wmi_service_mgmt_tx_wmi`. Neither resolves the monitor-vdev peer lifecycle or proves monitor-vdev firmware acceptance/completion.
 
 No kernel source files have been changed.
+
+### Stage 1 follow-up — monitor self-peer helper exists, but lifecycle is asymmetric
+
+A more complete review refined the monitor-peer finding:
+
+- `wma_vdev_uses_self_peer()` explicitly returns true for `WMI_VDEV_TYPE_MONITOR` (and OCB).
+- `wma_vdev_self_peer_create()` is implemented. For these types it calls `wma_create_peer()` using the vdev's own MAC and vdev ID. `wma_create_peer()` creates the object-manager peer, attaches the CDP peer, and submits the firmware peer-create command.
+- `mlme_vdev_self_peer_create()` is a wrapper around that WMA helper.
+- The monitor MLME operation table registers only monitor start/restart, start-continue, up, disconnect-peers, stop, down, and start-response callbacks. It does not register or invoke self-peer creation in the monitor start/up sequence inspected.
+- The monitor start path still routes through `lim_mon_mlme_vdev_start_send()` and `wma_mon_mlme_vdev_start_continue()`; no peer-create call was found in those callbacks.
+- Conversely, monitor vdev deletion routes through `wma_vdev_self_peer_delete()`, because the same `wma_vdev_uses_self_peer()` predicate is true for monitor. That path calls `wma_self_peer_remove()`, which calls `wma_remove_peer()` using the monitor vdev's self MAC before completing vdev detach.
+
+This is an important lifecycle asymmetry: the WMA teardown path treats a monitor vdev as having a self-peer, while the visible monitor MLME start/up callbacks do not create one. It may be created by a caller outside the paths inspected or by a target-specific mechanism, so do not conclude that runtime monitor mode definitely lacks the peer. However, the helper's existence alone is not evidence that it is called. An explicit call inserted at an arbitrary point would be unsafe: it must be sequenced after host/WMA vdev attachment, before any management TX that needs the peer, and coordinated with peer deletion, error rollback, and restart behavior.
+
+**Current blocker:** find the actual call site (if any) for `mlme_vdev_self_peer_create()` or `wma_vdev_self_peer_create()` in the complete source/build path, and establish the runtime monitor peer lifecycle. Until then, do not route injection through MGMT_TXRX and do not add an ad hoc self-peer creation call.
+
+No kernel source files have been changed.
