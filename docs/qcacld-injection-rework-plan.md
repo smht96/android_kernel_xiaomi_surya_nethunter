@@ -512,3 +512,23 @@ Direct inspection of this branch's WMA and WMI TLV implementation found an impor
 Source files inspected on `qcacld-injection-rework`: `core/wma/src/wma_mgmt.c` (completion, send, drain unmap); `core/wma/src/wma_main.c` (tx-op registration and service-ready completion registration); `qca-wifi-host-cmn/wmi/src/wmi_unified_api.c`; `qca-wifi-host-cmn/wmi/src/wmi_unified_tlv.c`; `fw-api/fw/wmi_unified.h` (command IDs, by-reference contract, completion structures).
 
 **Gate remains closed:** no kernel source modifications, no runtime injection tests, and no changes to device WLAN state. The rework branch remains documentation-only.
+
+### Stage 1 follow-up — MGMT_TXRX peer requirement confirmed
+
+Inspection of `wlan_mgmt_txrx_mgmt_frame_tx()` in `qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_utils_api.c` closes an important question from the earlier monitor-peer audit:
+
+- The function rejects a NULL `struct wlan_objmgr_peer` immediately.
+- It takes a peer reference, obtains the vdev from that peer, then obtains psoc/pdev and the pdev MGMT_TXRX context.
+- It allocates the descriptor, stores the peer/vdev/buffer/callback state, and calls the registered WMA `mgmt_tx_send` op.
+- If the send op fails, it releases the peer reference, clears the nbuf and returns the descriptor to the pool.
+- The completion path later releases the descriptor's retained peer reference.
+
+Therefore, the existing safe by-reference transport is not a standalone raw-frame API. It is a peer-owned management-frame lifecycle. A monitor-vdev path can use it only if it can supply a valid object-manager peer associated with that monitor vdev and preserve the expected peer lifetime. The source audit has not found such a peer being created on the monitor start path; `mlme_vdev_self_peer_create()` exists but is not wired into the inspected monitor lifecycle callbacks.
+
+**Current technical position:** the firmware command format, DMA mapping/unmapping, and completion handling already exist in this QCACLD tree. The unresolved blocker is the monitor-vdev/object-manager peer lifecycle and whether firmware accepts the existing command on that vdev type. This is much narrower than the candidate patch's proposed second transport and hidden helper-vdev design.
+
+**Next gate:** verify how `WLAN_SOC_CEXT_WMI_MGMT_REF` is populated for this target and how `wmi_mgmt_params` is prepared (including `tx_frame`, `pdata`, lengths, channel and flags); then inspect the actual monitor vdev start/stop path for any safe way to establish a self-peer. Do not add a peer creation call speculatively: WMA peer creation sends firmware commands and needs matched teardown and error handling.
+
+Source inspected: `qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_utils_api.c`, `core/wma/src/wma_mgmt.c`, `core/wma/src/wma_main.c`, `qca-wifi-host-cmn/wmi/src/wmi_unified_tlv.c`, and `fw-api/fw/wmi_unified.h`.
+
+**Gate remains closed:** no kernel source modifications or device runtime tests.
