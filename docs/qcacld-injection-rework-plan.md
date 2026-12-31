@@ -714,3 +714,13 @@ Evidence:
 - Legacy Qualcomm monitor peer creation in wma_vdev_attach(): Android kernel/msm QCACLD-3.0 wma_dev_if.c, around the monitor-type conditional and wma_create_peer() call.
 - Legacy HDD monitor comment: Android kernel/msm QCACLD-3.0 wlan_hdd_tx_rx.c, hdd_set_mon_rx_cb().
 - Current source references: core/wma/src/wma_dev_if.c (wma_vdev_self_peer_create()); components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c (mlme_vdev_self_peer_create() and mon_mlme_ops); core/hdd/src/wlan_hdd_tx_rx.c (hdd_set_mon_rx_cb()).
+
+## Stage 1 follow-up — exhaustive QCACLD subtree cross-reference
+
+The entire QCACLD-3.0 components subtree was enumerated from its Git tree (453 entries; recursive tree response reported truncated=false). The only QCACLD source definition of mlme_vdev_self_peer_create() is in components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c; its header contains only the declaration. The implementation forwards to wma_vdev_self_peer_create(). Within that implementation file, the monitor operation table (mon_mlme_ops) has start/restart/up/disconnect/stop/down and response callbacks, but no self-peer-create callback. The ext-ops table registers create, destroy, post-create and delete-response hooks; the post-create hook is a no-op returning success.
+
+The full QCACLD components subtree contains no separate vdev-manager implementation source that calls the wrapper. Additional WMA and HDD source-directory scans found no call site; the current HDD monitor setup retains only the stale legacy comment that says the peer is created by wma_vdev_attach(). The old wma_vdev_attach() implementation is absent from the current WMA source directory.
+
+This is stronger than the earlier scoped search: no invocation of the self-peer wrapper was identified anywhere in the QCACLD-3.0 components subtree or in the inspected WMA/HDD C sources. It is still not proof about code outside this subtree or indirect/generated dispatch outside the inspected source, but it means we cannot safely assume the modern monitor self-peer is created by the visible QCACLD lifecycle. The declared wrapper appears orphaned in this source set unless an external caller exists.
+
+Decision remains unchanged: do not wire the wrapper speculatively, do not call WMA peer creation manually, and do not route injection through MGMT_TXRX until the intended caller or an authoritative lifecycle contract is established. Next evidence target is the exact vendor integration layer outside QCACLD (if any) or a read-only runtime observation of the monitor vdev's object-manager/CDP peer lifecycle. Device debugfs is unavailable on the current running kernel, so no further debugfs attempts are planned.
