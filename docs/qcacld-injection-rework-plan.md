@@ -612,3 +612,19 @@ This is an important lifecycle asymmetry: the WMA teardown path treats a monitor
 **Current blocker:** find the actual call site (if any) for `mlme_vdev_self_peer_create()` or `wma_vdev_self_peer_create()` in the complete source/build path, and establish the runtime monitor peer lifecycle. Until then, do not route injection through MGMT_TXRX and do not add an ad hoc self-peer creation call.
 
 No kernel source files have been changed.
+
+### Stage 1 follow-up — monitor self-peer creation/removal asymmetry
+
+The monitor lifecycle was traced through the actual operation table and WMA detach path:
+
+- `mlme_register_vdev_mgr_ops()` assigns `mon_mlme_ops` for `QDF_MONITOR_MODE`. The monitor operation table registers start/restart, start-continue, up, disconnect-peers, stop, down, and extended-start-response handlers. It does not register a self-peer-create operation.
+- `mlme_vdev_self_peer_create()` is a wrapper around `wma_vdev_self_peer_create()`. In the inspected qcacld C source set (30 files covering MLME, WMA, monitor, vdev, peer and HDD paths), the only references found are the wrapper definition and the WMA implementation; no call site was found. This scoped search is not a claim that every C file in the repository was exhaustively searched.
+- `wma_vdev_self_peer_create()` would create a self peer for monitor type: it calls `wma_create_peer()` with the vdev MAC. `wma_create_peer()` increments WMA's peer count, creates an object-manager peer, attaches the CDP peer, then submits the firmware peer-create command.
+- The inverse path is explicit: `wma_vdev_uses_self_peer()` returns true for `WMI_VDEV_TYPE_MONITOR`; `wma_vdev_detach()` therefore enters `wma_vdev_self_peer_delete()` for a monitor vdev. That calls `wma_self_peer_remove()`, which calls `wma_remove_peer()`.
+- `wma_remove_peer()` rejects a zero peer count by triggering driver recovery, and rejects a peer address not found in WMA's object-manager peer lookup. Thus the monitor detach path expects a self peer to exist; it is not merely optional bookkeeping.
+
+**Finding:** the source has an explicit monitor self-peer creation helper and an explicit monitor self-peer deletion expectation, but the monitor MLME operation table and the inspected start/create paths do not show where creation is invoked. This is a lifecycle asymmetry and a concrete blocker for routing injection through MGMT_TXRX until the actual monitor peer creation path is found or corrected with a reviewed lifecycle design.
+
+Do not paper over this with a fabricated peer, a helper-vdev shortcut, or an untracked object-manager object. Any correction must ensure host object-manager, CDP and firmware peer state are created and removed as one lifecycle, with error unwind and teardown ordering.
+
+No kernel source files have been changed.
