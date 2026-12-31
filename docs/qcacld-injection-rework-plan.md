@@ -849,3 +849,18 @@ Inspected the actual WMA peer primitives and monitor-vdev detach sequence in the
 **Decision:** do not wire the existing helper into monitor post-create or monitor start yet. Although the helper gives a plausible object-manager/CDP/WMI creation sequence, it lacks a peer-ready completion contract, and its failure cleanup is not uniformly complete. A safe repair needs a defined peer-map/readiness signal, a rollback-safe create transaction, and a matching delete/quiesce path that cannot race monitor start or teardown. Until those are demonstrated for the actual SM7150 firmware, monitor self-peer lifecycle remains a blocker.
 
 No kernel source or device settings changed.
+## Stage 1 follow-up — firmware peer readiness and unmap confirmation
+
+Checked WMA event registration and peer lifecycle response handling:
+
+- wma_main.c registers wmi_peer_delete_response_event_id to wma_peer_delete_handler(). The handler processes the delete response against an outstanding WMA request; this is an explicit delete-side response path.
+- The same WMA event-registration section contains no peer-create response registration. The inspected WMA peer-create path sends WMI_PEER_CREATE and returns after command submission; no matching WMA peer-create response handler was found in the WMA source files inspected.
+- The source does expose peer-unmap confirmation support: wma_peer_unmap_conf_cb() sends WMI peer-unmap confirmation and can defer the command to the MC thread when WMI is busy. This is a data-path unmap handshake used during peer deletion; it is not evidence that a newly created peer is ready for management TX.
+- WMA's peer-delete path can use peer-unmap confirmation and synchronous delete support, but that only helps teardown after the peer exists. It does not supply the missing create-ready acknowledgement.
+- Repository-wide GitHub code search for likely peer-map/create handler symbols returned no indexed hits and reported incomplete results. The top-level recursive Git tree is truncated; therefore I cannot claim an exhaustive source scan of the whole repository or identify the exact datapath peer-map handler from this search.
+
+**Updated conclusion:** there is no demonstrated WMA create-ready response contract for the monitor self-peer helper. A datapath peer-map event may establish host-side peer mapping, but it has not yet been traced to a monitor-vdev readiness signal in this source revision. Peer-unmap confirmation is a delete-side mechanism and cannot be repurposed as create readiness.
+
+**Next step:** trace the target datapath's peer-map event registration/dispatch and verify whether the peer ID/MAC/vdev tuple is exposed to a synchronization primitive usable by WMA/MLME. If the event is only internal datapath state with no safe waiter or callback ordering, the proposed self-peer lifecycle repair remains unproven and injection stays blocked.
+
+No kernel source or device settings changed.
