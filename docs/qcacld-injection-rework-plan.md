@@ -864,3 +864,19 @@ Checked WMA event registration and peer lifecycle response handling:
 **Next step:** trace the target datapath's peer-map event registration/dispatch and verify whether the peer ID/MAC/vdev tuple is exposed to a synchronization primitive usable by WMA/MLME. If the event is only internal datapath state with no safe waiter or callback ordering, the proposed self-peer lifecycle repair remains unproven and injection stays blocked.
 
 No kernel source or device settings changed.
+## Stage 1 follow-up — HTT peer-map readiness signal traced
+
+Traced the firmware-to-datapath peer-map path in qca-wifi-host-cmn:
+
+- `dp_htt.c` dispatches `HTT_T2H_MSG_TYPE_PEER_MAP` and `PEER_MAP_V2` to `dp_rx_peer_map_handler()`; corresponding unmap messages dispatch to `dp_rx_peer_unmap_handler()`.
+- `dp_rx_peer_map_handler()` associates the firmware peer ID and hardware AST index with the existing datapath peer. For directly associated peers, the source explicitly says control-plane and firmware are responsible for successful peer creation; an invalid hardware peer ID is treated as an assertion-level inconsistency.
+- `dp_peer_map_ast()` updates the AST entry's hardware index and marks it active/mapped. It can then invoke the optional `ol_ops->peer_map_event` callback, but only when an AST entry exists (or the vdev is proxy-STA). The callback is invoked while `ast_lock` is held.
+- The `ol_if_ops` interface declares both `peer_map_event` and `peer_unmap_event`. The WMA source files inspected do not register a peer-create completion handler, and no route from this datapath callback to `wma_vdev_self_peer_create()` or monitor-vdev start was identified.
+- The inverse peer-unmap path clears the peer-ID mapping and invokes optional `ol_ops->peer_unmap_event`, then drops the datapath peer reference. This is a datapath lifecycle notification, not by itself proof that all firmware DMA/management-TX activity has drained.
+- `wma_create_peer()` creates the object-manager and CDP peer before sending WMI_PEER_CREATE specifically to avoid the HTT map event arriving before the host datapath peer exists. This confirms that HTT peer-map is the later mapping notification, but does not make the WMA helper's immediate return a peer-ready signal.
+
+**Updated conclusion:** an HTT peer-map event is a plausible firmware-to-host peer-mapping milestone, but the current evidence does not establish a safe, monitor-specific completion callback available to the monitor lifecycle. The callback is optional, may be conditional on AST state, and is called under the datapath AST spinlock; it must not be repurposed to sleep, wait, or directly run monitor lifecycle operations. A future design would need a minimal atomic notification into a separately synchronized state machine, plus explicit timeout and rollback behavior. It must also prove that this firmware actually emits the expected peer-map event for a monitor self-peer.
+
+**Decision remains unchanged:** no monitor self-peer hook or injection transport should be added yet. Continue by locating the concrete `ol_if_ops` callback registration/implementation and checking whether a monitor self-peer gets the required AST entry and map notification in this firmware/driver combination.
+
+No kernel source or device settings changed.
