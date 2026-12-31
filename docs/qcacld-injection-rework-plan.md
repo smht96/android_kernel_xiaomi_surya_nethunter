@@ -195,3 +195,19 @@ The route remains **promising but gated**:
 - Firmware acceptance of WMI management TX on a monitor vdev is still unverified.
 
 No kernel source code has been changed. The next source task is to locate the generic vdev lifecycle caller of `mlme_vdev_self_peer_create()` (or establish that none exists on this baseline), then verify peer deletion relative to monitor stop. Only after that should a minimal host-managed transport prototype be considered.
+
+
+### Stage 1 follow-up — self-peer creation is not wired into the monitor start path
+
+The previous finding established that WMA contains code capable of creating a monitor self-peer. The next call-site audit does **not** establish that normal monitor startup invokes it:
+
+- `mlme_vdev_self_peer_create()` is a wrapper around `wma_vdev_self_peer_create()`, but the wrapper is not registered in the monitor `mon_mlme_ops` table.
+- The monitor MLME start callback calls `lim_mon_mlme_vdev_start_send()`; its start-continue callback calls `wma_mon_mlme_vdev_start_continue()`. Neither callback table entry provides a self-peer-create hook.
+- No direct reference to `mlme_vdev_self_peer_create()` or `wma_vdev_self_peer_create()` was found in the inspected vdev-manager, WMA, HDD monitor-open, HDD object-manager, or HDD TX/RX call paths.
+- The separate `wma_pre_vdev_start_setup()` routine does call `wma_create_peer()`, but it is a different pre-BSS-start path. Its existence is not proof that monitor startup reaches it; the monitor start callback follows the dedicated LIM monitor path above.
+
+**Correction to the prior assessment:** the monitor self-peer is a possible object that WMA knows how to create, but it is not currently proven to exist during ordinary monitor operation. The host-managed MGMT_TXRX route therefore remains unproven and cannot be used as the implementation basis yet.
+
+Next, trace the dedicated `lim_mon_mlme_vdev_start_send()` and `wma_mon_mlme_vdev_start_continue()` paths through their firmware commands and peer lifecycle. If no monitor self-peer is created or guaranteed there, the minimal safe route would require a deliberate, lifecycle-integrated self-peer creation design—not simply looking up a presumed peer. That design must also account for firmware peer-create acknowledgement and teardown before monitor vdev deletion.
+
+No kernel source code has been changed.
