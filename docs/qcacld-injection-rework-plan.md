@@ -211,3 +211,19 @@ The previous finding established that WMA contains code capable of creating a mo
 Next, trace the dedicated `lim_mon_mlme_vdev_start_send()` and `wma_mon_mlme_vdev_start_continue()` paths through their firmware commands and peer lifecycle. If no monitor self-peer is created or guaranteed there, the minimal safe route would require a deliberate, lifecycle-integrated self-peer creation design—not simply looking up a presumed peer. That design must also account for firmware peer-create acknowledgement and teardown before monitor vdev deletion.
 
 No kernel source code has been changed.
+
+
+### Stage 1 follow-up — HDD monitor comment does not close the peer-creation gap
+
+The HDD monitor setup contains the comment:
+
+`/* peer is created wma_vdev_attach->wma_create_peer */`
+
+However, the current baseline source inspection has not located a corresponding `wma_vdev_attach()` definition or a direct call from the monitor MLME start path. The WMA function `wma_pre_vdev_start_setup()` does call `wma_create_peer()`, but it is a separate pre-BSS-start routine and its monitor invocation has not been established either.
+
+This comment is useful evidence of intended datapath peer setup, but it does not prove that a host object-manager peer is created on the active monitor vdev. The source-level facts remain:
+- `wma_create_peer()` creates both an object-manager peer and a CDP peer when it is actually called.
+- `wma_vdev_self_peer_create()` can call it for monitor vdevs, but no direct monitor-start caller has been found in the inspected paths.
+- HDD's `cdp_peer_register()` registers the datapath peer; it does not itself create the MGMT_TXRX object-manager peer.
+
+The transport decision is therefore still blocked on proving the actual call chain, not on the existence of a peer-creation helper. Next investigation should trace the WMA vdev attach/start callback registration and any indirect callback table that may invoke `wma_pre_vdev_start_setup()`. Do not add a peer-create call until it is clear whether firmware already creates the peer and how duplicate creation is prevented.
