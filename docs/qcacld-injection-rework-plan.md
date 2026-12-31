@@ -240,3 +240,20 @@ The monitor-specific MLME start path remains separate, and no firmware-side sour
 - a different transport with an explicit firmware completion/cancellation guarantee.
 
 A source-only guess is not enough to justify buffer ownership or DMA cleanup code. No kernel source code has been changed.
+
+
+
+### Stage 1 follow-up — generic WMA setup does not yet establish monitor peer creation
+
+The next pass inspected the WMA implementations that can create peers:
+
+- `wma_vdev_self_peer_create()` creates a peer for vdev types accepted by `wma_vdev_uses_self_peer()`; for monitor vdevs it uses the vdev's own MAC and calls `wma_create_peer()`.
+- `wma_pre_vdev_start_setup()` also calls `wma_create_peer()`, but it obtains the peer address from the BSS setup parameters / vdev MAC as part of the pre-BSS-start sequence. Its presence does not prove that the dedicated monitor start path invokes it.
+- The generic vdev MLME state machine dispatches start and start-continue through the registered operation callbacks. The monitor callback table previously inspected points to the dedicated LIM monitor start and WMA monitor start-continue handlers; neither visible callback is a self-peer-create operation.
+- The pdev MLME registration layer delegates vdev operation registration to a pdev-specific callback. The inspected dispatcher/API files do not themselves add a monitor self-peer-create call.
+
+The repository source available in this pass still does not expose a verified call chain from ordinary monitor open/start to either peer-creation helper. In particular, do not infer that `wma_pre_vdev_start_setup()` is used for monitor mode merely because it creates peers for other vdev start flows. Nor should the stale-looking HDD comment about `wma_vdev_attach -> wma_create_peer` be treated as proof until that attach implementation and its monitor invocation are located.
+
+**Result:** the host-managed route remains blocked at the monitor self-peer lifecycle prerequisite. The next investigation should locate the implementation registered as the monitor vdev's `mlme_register_ops` callback and trace the dedicated monitor start/stop command sequence, including any WMI peer-create acknowledgement and peer-delete path. If that call chain cannot be established from this source tree, no injection transport should be implemented on the assumption that the peer exists.
+
+No kernel source files have been changed. This update records source findings only.
