@@ -678,3 +678,22 @@ The generic MLME-to-target create path was traced to determine whether peer crea
 The safe next step is not to insert a peer-create call blindly. We need to identify the intended lifecycle owner and verify how the current firmware/driver handles monitor self-peers at runtime. Any proposed fix must pair object-manager, CDP and firmware peer state, handle create failure and restart, and preserve the existing delete semantics.
 
 No kernel source files have been changed.
+
+
+
+### Stage 1 follow-up — full WMA source-directory cross-reference completed
+
+The WMA source directory was enumerated from the checked-in repository tree and its C implementation files were checked for the monitor self-peer creation symbols and the lower-level peer creation calls. The cross-reference confirms:
+
+- The only implementation of `wma_vdev_self_peer_create()` remains in `core/wma/src/wma_dev_if.c`.
+- The only wrapper implementation of `mlme_vdev_self_peer_create()` remains in `components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c`.
+- No additional call to either self-peer helper was found in the other WMA C implementation files.
+- Other `wma_create_peer()` hits in WMA are associated with BSS setup or NAN datapath peer setup, not the monitor-vdev start path.
+- Other `wma_remove_peer()` hits are associated with TDLS, NAN, and BSS teardown. They do not supply a monitor self-peer creation path.
+- The `WLAN_PEER_SELF` use found in WMA management processing is a guard that rejects a self peer for VHT peer-opmode updates; it is not a creation path.
+
+This closes the WMA-directory portion of the source cross-reference. It does not prove that no caller exists elsewhere in the full kernel tree: GitHub's code-search endpoint returned no indexed matches and therefore cannot be treated as a complete repository-wide negative search. The inspected HDD monitor-open, MLME monitor operation, generic vdev-create, WMA post-create, and complete WMA source-directory paths still show no monitor self-peer creation call.
+
+**Milestone decision:** the monitor self-peer lifecycle remains unresolved and MGMT_TXRX-based injection remains blocked. We should not insert a call to `wma_vdev_self_peer_create()` without identifying the intended lifecycle owner and proving matching teardown/error rollback. The next evidence needed is either (a) an authoritative upstream Qualcomm source revision showing the intended monitor self-peer lifecycle, or (b) a runtime observation from this exact kernel that confirms the monitor self-peer is created and remains present until monitor teardown. A runtime test must be designed as read-only first; no peer-create/delete WMI commands or injection should be sent as a diagnostic.
+
+No kernel source files have been changed.
