@@ -765,3 +765,23 @@ The standard cfg80211 operations table in `core/hdd/src/wlan_hdd_cfg80211.c` reg
 The registered cfg80211 callback is not itself an alternate injection API. Even if its implementation is found, its normal management-frame path must be followed through the MGMT_TXRX descriptor allocator and peer reference requirements. The MGMT_TXRX send operation obtains a host object-manager peer and retains a peer reference for completion; the WMA send callback merely places the descriptor ID into the firmware command and submits it. It does not synthesize a peer or provide a different completion ownership model. Therefore the callback registration does not resolve the monitor self-peer lifecycle blocker or justify reusing the candidate's helper-vdev design.
 
 **Next source task:** locate the exact definition of `wlan_hdd_mgmt_tx()` through the source build's object list / all translation-unit references, then audit its monitor-mode eligibility, peer lookup, descriptor ownership, cancellation, and completion behavior. No source or device changes were made.
+
+
+## Stage 1 follow-up — cfg80211 management-TX route resolved to MGMT_TXRX
+
+The missing callback path is now located in the current source tree:
+
+1. `core/hdd/src/wlan_hdd_p2p.c:wlan_hdd_mgmt_tx()` validates the vdev/context and calls `wlan_cfg80211_mgmt_tx(adapter->vdev, ...)` for the normal path. Authentication frames in STA/SAP mode use a separate SME call.
+2. `os_if/p2p/src/wlan_cfg80211_p2p.c:wlan_cfg80211_mgmt_tx()` packages the request as `struct p2p_mgmt_tx` and calls `ucfg_p2p_mgmt_tx()`.
+3. `components/p2p/dispatcher/src/wlan_p2p_ucfg_api.c:ucfg_p2p_mgmt_tx()` allocates/copies the TX context and dispatches the request into P2P core.
+4. `components/p2p/core/src/wlan_p2p_off_chan_tx.c:p2p_process_mgmt_tx()` validates the vdev/frame and calls `p2p_execute_tx_action_frame()`.
+5. `p2p_execute_tx_action_frame()` builds the nbuf and calls `p2p_mgmt_tx()`.
+6. `p2p_mgmt_tx()` looks up an object-manager peer using frame address 1, then address 2 (with a special local-vdev-MAC fallback only for random-MAC TX). If no peer is found, it returns `QDF_STATUS_E_INVAL`. If found, it calls `wlan_mgmt_txrx_mgmt_frame_tx(peer, ...)` and uses the normal MGMT_TXRX completion callbacks.
+
+The standard cfg80211 path therefore **does not bypass MGMT_TXRX or the host-peer requirement**. Its generic vdev-mode check does not explicitly reject monitor mode, but the actual TX submission still requires an existing peer matching address 1 or address 2. A typical monitor injection frame with a broadcast/unknown receiver and the monitor interface's own source address will not satisfy that lookup if the monitor self peer is absent. The random-MAC fallback does not solve this generally: it is conditional on `rand_mac_tx` and still looks up the vdev MAC as a peer.
+
+An additional observation: `p2p_execute_tx_action_frame()` calls `p2p_populate_mac_header()` without checking its returned status, although the subsequent `p2p_mgmt_tx()` performs its own peer lookup and fails if no peer exists. This is not a fix or an acceptable way to handle the missing peer.
+
+**Decision:** the standard cfg80211 route confirms the same underlying MGMT_TXRX peer dependency. It is useful as a reference for the supported management-TX ownership/completion model, but it is not a generic monitor-mode raw-injection route. Do not add a fabricated broadcast peer or synthesize an object-manager peer without firmware/target lifecycle evidence. Keep the monitor self-peer and completion issue as a hard blocker for this injection design.
+
+Sources inspected in the surya tree: `core/hdd/src/wlan_hdd_p2p.c`, `os_if/p2p/src/wlan_cfg80211_p2p.c`, `components/p2p/dispatcher/src/wlan_p2p_ucfg_api.c`, and `components/p2p/core/src/wlan_p2p_off_chan_tx.c`. No kernel source or device settings were changed.
