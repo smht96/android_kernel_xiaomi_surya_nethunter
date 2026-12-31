@@ -697,3 +697,20 @@ This closes the WMA-directory portion of the source cross-reference. It does not
 **Milestone decision:** the monitor self-peer lifecycle remains unresolved and MGMT_TXRX-based injection remains blocked. We should not insert a call to `wma_vdev_self_peer_create()` without identifying the intended lifecycle owner and proving matching teardown/error rollback. The next evidence needed is either (a) an authoritative upstream Qualcomm source revision showing the intended monitor self-peer lifecycle, or (b) a runtime observation from this exact kernel that confirms the monitor self-peer is created and remains present until monitor teardown. A runtime test must be designed as read-only first; no peer-create/delete WMI commands or injection should be sent as a diagnostic.
 
 No kernel source files have been changed.
+
+## Stage 1 follow-up — legacy monitor self-peer path found; modern callback still unresolved
+
+An upstream Qualcomm QCACLD-3.0 legacy implementation was located in the Android kernel/msm tree (Qualcomm-era wahoo branch). Its wma_vdev_attach() explicitly calls wma_create_peer() when the vdev type is WMI_VDEV_TYPE_MONITOR; the HDD monitor RX setup comment independently states that the peer is created by wma_vdev_attach() -> wma_create_peer(). This explains the historical monitor self-peer lifecycle and corrects the earlier assumption that monitor peers were never created in QCACLD.
+
+This legacy path is not directly portable to the current surya source. The current rework-base source has moved to the object-manager/MLME vdev-manager architecture:
+- wma_vdev_self_peer_create() exists in core/wma/src/wma_dev_if.c and calls wma_create_peer() when wma_vdev_uses_self_peer() matches (monitor included).
+- mlme_vdev_self_peer_create() exists as a wrapper in components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c.
+- The monitor MLME operation table inspected in that file does not register a self-peer-create callback, and the wrapper is not called from the inspected vdev-create, post-create, monitor-start, or HDD monitor-open paths.
+- The current HDD monitor RX code still contains the legacy comment referring to wma_vdev_attach(), although that legacy attach function is not present in the current WMA implementation. The comment therefore cannot establish that the current peer lifecycle is wired.
+
+Conclusion: the upstream historical design confirms that a monitor self peer is intentional and required, but does not yet identify the modern callback invocation path in this exact source tree. The MGMT_TXRX route remains blocked until that modern call path is located or verified by safe read-only runtime evidence. Do not manually invoke peer creation, issue WMI peer commands, or add a speculative callback.
+
+Evidence:
+- Legacy Qualcomm monitor peer creation in wma_vdev_attach(): Android kernel/msm QCACLD-3.0 wma_dev_if.c, around the monitor-type conditional and wma_create_peer() call.
+- Legacy HDD monitor comment: Android kernel/msm QCACLD-3.0 wlan_hdd_tx_rx.c, hdd_set_mon_rx_cb().
+- Current source references: core/wma/src/wma_dev_if.c (wma_vdev_self_peer_create()); components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c (mlme_vdev_self_peer_create() and mon_mlme_ops); core/hdd/src/wlan_hdd_tx_rx.c (hdd_set_mon_rx_cb()).
