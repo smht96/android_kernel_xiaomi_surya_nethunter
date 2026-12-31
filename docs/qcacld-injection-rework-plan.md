@@ -532,3 +532,23 @@ Therefore, the existing safe by-reference transport is not a standalone raw-fram
 Source inspected: `qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_utils_api.c`, `core/wma/src/wma_mgmt.c`, `core/wma/src/wma_main.c`, `qca-wifi-host-cmn/wmi/src/wmi_unified_tlv.c`, and `fw-api/fw/wmi_unified.h`.
 
 **Gate remains closed:** no kernel source modifications or device runtime tests.
+
+### Stage 1 follow-up — completion unmap versus teardown-drain unmap
+
+A closer trace of the existing DMA path clarified the role of `WLAN_SOC_CEXT_WMI_MGMT_REF` and corrected an ambiguity in the prior note:
+
+- For the normal non-`CONFIG_HL_SUPPORT` WMI management-TX path, `send_mgmt_cmd_tlv()` maps `param->tx_frame` with `QDF_DMA_TO_DEVICE` before submitting `WMI_MGMT_TX_SEND_CMDID`.
+- The ordinary WMI completion path calls `wma_mgmt_unmap_buf()`, which unmaps with `QDF_DMA_TO_DEVICE` unconditionally in the non-HL build before handing the descriptor to MGMT_TXRX completion.
+- Separately, WMA registers `wma_mgmt_nbuf_unmap_cb()` as MGMT_TXRX's `tx_drain_nbuf_op`.
+- `wlan_mgmt_txrx_pdev_close()` invokes that drain callback for every descriptor still marked in-use, then frees the nbuf, releases the retained peer reference, and returns the descriptor to the pool.
+- The drain callback only performs the DMA unmap if `wlan_psoc_nif_fw_ext_cap_get(psoc, WLAN_SOC_CEXT_WMI_MGMT_REF)` is true.
+
+Thus, the extension-capability bit is specifically gating the DMA unmap during pdev-close draining; it is not the gate for the normal per-frame completion unmap, nor is it what enables `wmi_service_mgmt_tx_wmi`.
+
+**Capability-setting status:** the bit is defined in `wlan_objmgr_psoc_obj.h`, and the getter/setter are simple bit operations on `psoc->soc_nif.soc_fw_ext_caps`. In the WMA service-ready and extended-service-ready paths inspected so far, we found registration/processing of `wmi_service_mgmt_tx_wmi`, but no assignment of `WLAN_SOC_CEXT_WMI_MGMT_REF`. We have not yet established whether another platform/target capability path sets it, or whether this branch leaves it unset. Do not infer its runtime value from the firmware build string.
+
+**Safety implication:** pdev-close cleanup of outstanding by-reference frames depends on this capability bit being accurate. Before any new injection path can rely on the existing transport, we must verify the bit's actual producer and the exact drain ordering. If it is unset when outstanding DMA mappings exist, the current drain callback would skip the unmap; if it is set incorrectly for a non-mapped buffer, it could unmap something that was never mapped. This is another reason not to bypass MGMT_TXRX ownership with a parallel buffer cache.
+
+Source paths inspected: `core/wma/src/wma_mgmt.c` (normal completion and drain callback); `core/wma/src/wma_main.c` (tx-op registration and service-ready handling); `umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_utils_api.c` (pdev-close drain); `wmi/src/wmi_unified_tlv.c` (DMA mapping and WMI command); `umac/cmn_services/obj_mgr/inc/wlan_objmgr_psoc_obj.h` (capability bit and accessors).
+
+**Next gate:** identify the capability-bit producer across the target-interface/firmware-capability code and verify the device's runtime value if an existing diagnostic exposes it. In parallel, retain the monitor self-peer lifecycle as the separate prerequisite. No kernel source modifications.
