@@ -50,6 +50,13 @@ Toolchain: AOSP clang 17 (r498229) is the pinned/expected compiler;
 the 2026-12-31 release zip was built with system clang/LLD 23.1.8 and the
 fixes in (4). Host tools needed: bc, cpio (or equivalents).
 
+CI: `.github/workflows/build.yml` builds the flashable zip on GitHub
+Actions — run it manually from the Actions tab (zip is uploaded as a
+workflow artifact), or push a `v*` tag to attach the zip to that tag's
+release. It checks out submodules, applies the two `patches/`, builds
+with clang/LLD 23, and fails if KSU/RTL8188EU/SLCAN/Simple LMK are not
+`=y` or any `=m` module symbols appear.
+
 ## Flash
 
 Back up your current `boot.img` first (e.g. in SmartPack Kernel Manager or
