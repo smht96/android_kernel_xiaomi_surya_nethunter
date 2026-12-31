@@ -1,0 +1,88 @@
+name: Audit qcacld frame-injection patch
+
+on:
+  push:
+    branches:
+      - experimental/qcacld-frame-injection
+    paths:
+      - ".github/workflows/audit-qcacld-patch.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qcacld-patch-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apply-and-report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout experimental branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+
+      - name: Download and validate candidate patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH_URL="https://raw.githubusercontent.com/smht96/android_kernel_xiaomi_surya_nethunter/refs/heads/Test/Candidate%20qcacld%20injection%20patch.patch"
+          curl --fail --location --retry 3 --output /tmp/candidate-injection.patch "$PATCH_URL"
+          cp /tmp/candidate-injection.patch candidate-injection.patch
+          {
+            echo "Patch URL: $PATCH_URL"
+            echo "Patch bytes: $(wc -c < candidate-injection.patch)"
+            echo "Patch lines: $(wc -l < candidate-injection.patch)"
+            echo "Patch SHA-256: $(sha256sum candidate-injection.patch | awk '{print $1}')"
+            echo
+            echo "=== Patch summary ==="
+            git apply --stat candidate-injection.patch
+          } > patch-download-report.txt
+          git apply --check candidate-injection.patch 2> patch-apply-check-warnings.txt
+          git apply candidate-injection.patch
+
+      - name: Generate review artifacts
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          mkdir -p audit-output
+          cp patch-download-report.txt audit-output/ 2>/dev/null
+          cp patch-apply-check-warnings.txt audit-output/ 2>/dev/null
+          if git rev-parse --verify HEAD >/dev/null 2>&1; then
+            git add -N -- . 2>/dev/null
+            git diff --binary HEAD > audit-output/applied-patch.diff
+            git diff --stat HEAD > audit-output/diff-stat.txt
+            git diff --name-status HEAD > audit-output/changed-files.txt
+            git diff --check HEAD > audit-output/whitespace-check.txt 2>&1
+            echo $? > audit-output/whitespace-check-exit-code.txt
+            git status --short > audit-output/working-tree-status.txt
+            git diff --numstat HEAD > audit-output/numstat.txt
+          fi
+          {
+            echo "# qcacld frame-injection patch audit"
+            echo
+            echo "- Branch: ${GITHUB_REF_NAME}"
+            echo "- Base commit: ${GITHUB_SHA}"
+            echo "- Patch application: see patch-download-report.txt and workflow result"
+            echo "- Whitespace findings: see whitespace-check.txt"
+            echo "- Applied diff: applied-patch.diff"
+            echo
+            echo "This workflow applies the candidate patch only in an ephemeral runner."
+            echo "It does not commit, push, or modify kernel source files."
+          } > audit-output/README.md
+
+      - name: Upload patch and audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qcacld-frame-injection-audit-${{ github.run_number }}
+          path: |
+            candidate-injection.patch
+            audit-output/
+          if-no-files-found: warn
+          retention-days: 14
