@@ -581,3 +581,17 @@ The existing submission API and WMA adapter were inspected more closely:
 The existing transport remains preferable to a parallel custom cache if the target and monitor peer prerequisites are proven. However, the source audit has not yet established (a) the exact build-time branch used by the installed kernel, (b) a guaranteed monitor object-manager self-peer at runtime, or (c) firmware acceptance and completion behavior for monitor-vdev TX.
 
 No kernel source files have been changed.
+
+### Stage 1 follow-up — checked-in surya build configuration and HL branch
+
+The repository build files were checked to narrow the `CONFIG_HL_SUPPORT` question:
+
+- The kernel's `drivers/staging/qcacld-3.0/Kbuild` selects `WLAN_PROFILE := default` for an in-tree kernel build, then includes `configs/default_defconfig`.
+- The checked-in `arch/arm64/configs/surya_defconfig` enables `CONFIG_QCA_CLD_WLAN=y`; the NetHunter variant selects the same QCACLD default profile.
+- The QCACLD `configs/default_defconfig` sets `CONFIG_LITHIUM := y` in its platform sections, but does not define `CONFIG_HL_SUPPORT`. The checked-in surya and NetHunter defconfigs likewise contain no `CONFIG_HL_SUPPORT` assignment.
+
+**Source-build inference:** with the checked-in in-tree build configuration and no external override, the non-`CONFIG_HL_SUPPORT` branch in `wmi_unified_tlv.c` is the expected compile path. That is the branch which maps the management nbuf for DMA-to-device and uses the by-reference command. This is a source/configuration inference, not a measurement of the exact kernel currently installed on the phone; a generated build `.config` or matching build log would be definitive.
+
+The firmware service-ready handler still determines whether the WMI management-TX service is advertised at runtime. Thus the existing transport's two relevant gates are distinct: host compile-time selection of the non-HL implementation, and firmware runtime advertisement of `wmi_service_mgmt_tx_wmi`. Neither resolves the monitor-vdev peer lifecycle or proves monitor-vdev firmware acceptance/completion.
+
+No kernel source files have been changed.
