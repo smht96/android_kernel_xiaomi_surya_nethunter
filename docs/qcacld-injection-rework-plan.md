@@ -257,3 +257,18 @@ The repository source available in this pass still does not expose a verified ca
 **Result:** the host-managed route remains blocked at the monitor self-peer lifecycle prerequisite. The next investigation should locate the implementation registered as the monitor vdev's `mlme_register_ops` callback and trace the dedicated monitor start/stop command sequence, including any WMI peer-create acknowledgement and peer-delete path. If that call chain cannot be established from this source tree, no injection transport should be implemented on the assumption that the peer exists.
 
 No kernel source files have been changed. This update records source findings only.
+
+
+
+### Stage 1 follow-up — generic vdev state machine does not create the missing peer
+
+The generic MLME state machine was inspected to distinguish its start dispatch from peer lifecycle:
+
+- In the START-PROGRESS state, `WLAN_VDEV_SM_EV_START_REQ` dispatches through `mlme_vdev_start_send()`.
+- On the firmware start response, the state machine transitions to connection progress and dispatches `mlme_vdev_start_continue()`.
+- Those wrappers call the function pointers in `vdev_mlme->ops`; they do not create a peer themselves.
+- The target-interface start dispatcher then calls the registered LMAC `vdev_start_send` operation. This is a vdev-start command path, not evidence that `wma_vdev_self_peer_create()` or `wma_pre_vdev_start_setup()` is called.
+
+This confirms the important distinction: following the generic state machine proves how the monitor start callbacks are dispatched, but does not close the self-peer creation gap. The callback implementation and its registration must still be traced far enough to prove whether a peer is created before management TX can be submitted. The inspected baseline code does not yet provide that proof.
+
+**Decision unchanged:** no prototype and no kernel-source edits. The next investigation remains the monitor-specific LMAC callback registration/implementation and its peer create/delete acknowledgements. If the call chain cannot be established, the host-managed route must be considered unavailable rather than inferred from helper functions that merely exist.
