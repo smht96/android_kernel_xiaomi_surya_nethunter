@@ -566,3 +566,18 @@ This corrects the earlier open question about the capability-bit producer. The b
 The monitor self-peer search was also extended across the vdev-manager core state machine, vdev-manager dispatcher, MLME vdev dispatcher, MLME object-manager vdev lifecycle, and the WMA source directory. Those inspected files contain no additional call to `mlme_vdev_self_peer_create()` or `wma_vdev_self_peer_create()`; the only confirmed implementation reference remains the wrapper and the WMA implementation. This is evidence that the callback is not wired through those generic vdev-manager files, but it is not a mathematical proof that no indirect or platform-specific caller exists elsewhere in the full tree.
 
 **Updated status:** the capability producer is resolved at source level. The monitor object-manager self-peer creation call site and target firmware behavior remain unproven. No kernel source files have been changed; the rework branch remains documentation-only.
+
+### Stage 1 follow-up — existing MGMT_TXRX send parameters and build-time transport split
+
+The existing submission API and WMA adapter were inspected more closely:
+
+- `wlan_mgmt_txrx_mgmt_frame_tx()` requires a non-NULL object-manager peer, obtains the vdev from that peer, retains the peer reference in the descriptor, and forwards the caller-supplied `mgmt_tx_params` pointer unchanged to the WMA send operation.
+- `wma_mgmt_unified_cmd_send()` only writes the allocated descriptor ID into the supplied `struct wmi_mgmt_params`; it does not construct the remaining parameters. It then selects the WMI management-TX command when `wmi_service_mgmt_tx_wmi` is enabled, otherwise it falls back to `cdp_mgmt_send_ext()`.
+- `struct wmi_mgmt_params` includes the frame pointer and length, vdev ID, TX type, channel frequency, descriptor ID, frame-data pointer, MAC address, QDF DMA context, and optional TX parameters. A future caller must populate a coherent set of these fields; the MGMT_TXRX API does not make arbitrary raw-frame parameters valid automatically.
+- The TLV implementation has a compile-time split: `CONFIG_HL_SUPPORT` uses the inline-frame command format, while the non-HL branch maps the nbuf with `QDF_DMA_TO_DEVICE`, passes its DMA address, and retains the mapping for completion. The pdev-close drain unmap callback is compiled only for the non-HL branch.
+
+**New verification requirement:** before designing a caller around the by-reference mapping path, determine the actual `CONFIG_HL_SUPPORT` value used by the exact surya kernel build. Source presence alone does not prove which branch is compiled. The firmware service-ready capability bit is set from `wmi_service_mgmt_tx_wmi`, but that alone does not identify the host compile-time transport branch.
+
+The existing transport remains preferable to a parallel custom cache if the target and monitor peer prerequisites are proven. However, the source audit has not yet established (a) the exact build-time branch used by the installed kernel, (b) a guaranteed monitor object-manager self-peer at runtime, or (c) firmware acceptance and completion behavior for monitor-vdev TX.
+
+No kernel source files have been changed.
