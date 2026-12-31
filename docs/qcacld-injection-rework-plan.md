@@ -1,0 +1,75 @@
+# qcacld Frame Injection Rework Plan
+
+## Status
+
+The candidate patch is **not approved for integration**. It applies to the source tree, but source review found correctness and lifecycle defects that make it unsafe to build on or merge as a unit.
+
+This branch is intentionally based on the unmodified kernel baseline:
+
+- Base commit: `0332e6ec716c942665567c2caab4aab9642a3e98`
+- Branch: `qcacld-injection-rework`
+
+The candidate patch is reference material only. None of its 43 files are imported here.
+
+## Rework rules
+
+1. Keep the existing monitor-mode implementation working independently of injection.
+2. Keep the first implementation narrowly scoped to management-frame injection. Do not bundle antenna, FILS, IBSS, firmware-version, or unrelated monitor/channel changes.
+3. Preserve normal management TX descriptor handling. Descriptor ID zero is valid in the existing allocator; injection must use an unambiguous reserved descriptor range or a separate completion mechanism.
+4. Define one explicit owner for every submitted nbuf and its DMA mapping. A timeout is not proof that firmware has stopped accessing a buffer. Never free or reuse a buffer until completion or a documented firmware-quiescence/cancellation guarantee.
+5. Stop producers before disabling work, drain workers and queues, quiesce firmware, then destroy helper resources and free buffers. Every initialization step must have a reverse-order failure path.
+6. Do not report a frame as transmitted merely because it was accepted into a host queue. Keep submitted, queued, firmware-accepted, completed, failed, and timed-out counters distinct.
+7. Reject unsupported rate, retry, and TX-flag requests instead of silently interpreting or ignoring them.
+8. Use consistent microsecond units for timing and convert millisecond configuration values explicitly.
+9. Validate frame version, length, radiotap layout, skb linearity, adapter/session ownership, and monitor-mode policy before enqueueing.
+10. Keep all runtime policy changes coherent across already-initialized adapters.
+
+## Ordered work
+
+### Stage 0 — Establish a clean baseline
+
+- Confirm this branch contains no candidate-patch files.
+- Identify the exact baseline definitions and call paths for management TX descriptors, WMA event completion, QDF work items, nbuf DMA mapping, and monitor teardown.
+- Record the relevant kernel/QDF API contracts before writing code.
+
+### Stage 1 — Design the completion and buffer-ownership model
+
+- Resolve the descriptor-ID collision without changing normal management TX behavior.
+- Trace the complete nbuf/DMA ownership contract from allocation through WMI submission, firmware completion, timeout, cancellation, and teardown.
+- Determine whether the firmware/helper-vdev path can provide a reliable completion or cancellation guarantee.
+- If reliable completion/quiescence cannot be established, stop here and redesign the transport rather than adding a timer-based free.
+
+### Stage 2 — Implement the smallest safe injection path
+
+- Add only the required data structures and injection submission/completion path.
+- Use explicit synchronization and state transitions for each in-flight buffer.
+- Add bounded queue backpressure and safe work scheduling.
+- Keep monitor-mode and security policy enforcement at the actual entry points.
+
+### Stage 3 — Integrate lifecycle and error handling
+
+- Make setup transactional with reverse-order rollback.
+- Disable producers and work before draining queues or destroying helper vdevs.
+- Propagate actual firmware command status and handle failed cleanup without forgetting live firmware state.
+- Make runtime enable/disable semantics effective for every injection entry point.
+
+### Stage 4 — Validation
+
+- Add tests for descriptor ID zero, invalid frame versions, truncated and non-linear skbs, stale/duplicate completions, timeout races, queue saturation, adapter teardown, monitor stop/reopen, and concurrent enable/disable.
+- Build the affected configuration and inspect compiler warnings.
+- Only after build success, test on hardware with normal management TX regression checks and controlled injection tests.
+
+## Known blockers from the candidate audit
+
+- Descriptor ID zero is valid but is treated as an injection completion.
+- In-flight DMA buffers can be freed by completion, reaper, and cache-slot reuse without a single synchronized ownership protocol.
+- Helper-vdev completion is not reliable in the candidate's described firmware path; timeout-based freeing is not a safe substitute for firmware quiescence.
+- Queue work and adapter/WMA teardown are not ordered safely; work is cancelled without being disabled against future scheduling.
+- Monitor-only policy defaults inconsistently and disable does not close every injection path.
+- Frame-version validation compares against a zero-valued mask and therefore cannot reject invalid versions.
+- Timing code mixes raw QDF log ticks with milliseconds and microseconds.
+- Several advertised TX controls are not implemented correctly in the active path.
+
+## Acceptance criteria
+
+No stage is considered complete based on patch application alone. Each stage must have source-level review, focused tests, and a recorded result. The branch must remain buildable at each committed milestone. No change is to be merged into the default branch until the complete validation sequence passes.
