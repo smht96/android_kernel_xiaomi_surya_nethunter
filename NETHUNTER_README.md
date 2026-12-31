@@ -10,16 +10,16 @@ crDroid `16.0` @ `95cfd2e0`), with these changes on top:
 2. **RTL8188EU, SLCAN and CAN EMS USB built in** (`=y`, were `=m`) — no
    modules `.tar.gz`, no `insmod`. The rtl8188eus symbols
    `rtw_sec_write_cam`/`rtw_regd_init` collide with rtw88 when built in and
-   are renamed `rtw8188eu_*` in the rtl8188eus submodule; `nethunter/Kconfig`
+   are renamed `rtw8188eu_*`; `nethunter/Kconfig`
    `select CAN_SLCAN && m` (invalid in 4.14 Kconfig) becomes
-   `select CAN_SLCAN` in the nethunter submodule. **Those two submodule
-   changes live in their own repos and must be forked/committed there** (or
-   the drivers vendored in-tree) before this tree builds from a fresh clone.
-   Until then, apply them after `git submodule update --init`:
-   `patches/rtl8188eus-submodule.patch` inside
-   `drivers/net/wireless/realtek/rtl8188eus/` and
-   `patches/nethunter-submodule.patch` inside `nethunter/`
-   (e.g. `git -C <submodule> apply $PWD/patches/<patch>` from the tree root).
+   `select CAN_SLCAN`. Both trees are **vendored in-tree** with those fixes
+   applied, so a fresh clone builds with no patches:
+   `drivers/net/wireless/realtek/rtl8188eus/` from
+   [akabul0us/rtl8188eus](https://github.com/akabul0us/rtl8188eus) @ `5ad53d08`
+   (upstream: aircrack-ng/rtl8188eus; `ReleaseNotes.pdf` omitted, and four
+   files' Big5-encoded comments transcoded to UTF-8) and `nethunter/` from
+   [cyberknight777/android_kernel_nethunter](https://github.com/cyberknight777/android_kernel_nethunter)
+   @ `964eca25`.
 3. **No Docker, ROM-aligned memory config** — `CONFIG_DOCKER*`, `MEMCG`,
    `CGROUP_NET_PRIO/CLASSID` off; `PSI_DEFAULT_DISABLED` and
    `ANDROID_SIMPLE_LMK` on, matching crDroid `surya_defconfig`.
@@ -33,9 +33,8 @@ Kernel version: `4.14.357-Nethunter` (same sublevel as crDroid 12.11's
 ## Build
 
 ```sh
-git submodule update --init drivers/net/wireless/realtek/rtl8188eus \
-  drivers/net/wireless/realtek/rtl88x2bu drivers/net/wireless/realtek/rtl8812au \
-  drivers/net/wireless/mediatek/mt76 nethunter docker
+git submodule update --init drivers/net/wireless/realtek/rtl88x2bu \
+  drivers/net/wireless/realtek/rtl8812au drivers/net/wireless/mediatek/mt76 docker
 make O=out ARCH=arm64 nethunter_surya_defconfig
 make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld AS=llvm-as AR=llvm-ar \
   NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
@@ -53,7 +52,7 @@ fixes in (4). Host tools needed: bc, cpio (or equivalents).
 CI: `.github/workflows/build.yml` builds the flashable zip on GitHub
 Actions — run it manually from the Actions tab (zip is uploaded as a
 workflow artifact), or push a `v*` tag to attach the zip to that tag's
-release. It checks out submodules, applies the two `patches/`, builds
+release. It checks out submodules, builds
 with clang/LLD 23, and fails if KSU/RTL8188EU/SLCAN/Simple LMK are not
 `=y` or any `=m` module symbols appear.
 
