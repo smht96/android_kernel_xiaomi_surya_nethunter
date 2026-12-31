@@ -659,3 +659,22 @@ The WMA create/setup helpers were checked directly:
 Next source milestone is to inspect the remaining generic vdev lifecycle registration/callback chain and verify whether any external target-interface callback invokes the self-peer helper. If no such path exists, the rework must design and test a complete monitor peer lifecycle before any management-frame injection work proceeds.
 
 No kernel source files have been changed.
+
+
+### Stage 1 follow-up — generic target-interface vdev create chain checked
+
+The generic MLME-to-target create path was traced to determine whether peer creation is hidden inside the vdev-create callback:
+
+- The legacy MLME create handler maps the opmode to WMI vdev type/subtype, then calls `vdev_mgr_create_send()`.
+- `vdev_mgr_create_send()` builds vdev-create parameters and dispatches through `tgt_vdev_mgr_create_send()`.
+- The target-interface dispatcher calls the registered `vdev_create_send` operation.
+- The registered target implementation `target_if_vdev_mgr_create_send()` sends the WMI vdev-create command and initializes the vdev response timer. It does not call either self-peer helper or `wma_create_peer()`.
+- After the target callback returns, the generic dispatcher attaches the CDP vdev. That is a datapath vdev attach, not a peer creation.
+- The inspected target-interface RX handlers dispatch start, stop, delete and peer-delete-all responses. No vdev-create response callback in this chain invokes self-peer creation.
+- The monitor MLME operation table still has no self-peer-create callback, and the WMA post-create setup helper still contains no peer creation.
+
+**Milestone conclusion:** the generic create chain we inspected creates the firmware vdev and attaches the datapath vdev, but does not establish the monitor self-peer. No indirect self-peer creation is visible in this create/response chain. Together with the HDD, monitor MLME and WMA setup findings, this makes the peer lifecycle gap a strong source-level blocker, although a complete repository-wide cross-reference scan has not yet been proven.
+
+The safe next step is not to insert a peer-create call blindly. We need to identify the intended lifecycle owner and verify how the current firmware/driver handles monitor self-peers at runtime. Any proposed fix must pair object-manager, CDP and firmware peer state, handle create failure and restart, and preserve the existing delete semantics.
+
+No kernel source files have been changed.
