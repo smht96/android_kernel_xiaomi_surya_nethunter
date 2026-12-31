@@ -26,16 +26,6 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Apply submodule patches
-        # These two fixes live in submodule repos we don't control, so they
-        # are carried as patches in patches/ and applied after checkout.
-        # rtl8188eus: rename symbols colliding with rtw88 when built in (=y).
-        # nethunter:  "select CAN_SLCAN && m" is invalid in 4.14 Kconfig.
-        run: |
-          set -eux
-          git -C drivers/net/wireless/realtek/rtl8188eus apply "$GITHUB_WORKSPACE/patches/rtl8188eus-submodule.patch"
-          git -C nethunter apply "$GITHUB_WORKSPACE/patches/nethunter-submodule.patch"
-
       - name: Install toolchain (clang/LLD 23, matching the boot-tested build)
         run: |
           set -eux
