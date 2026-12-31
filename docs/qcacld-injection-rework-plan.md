@@ -307,3 +307,20 @@ This closes one specific question: **the monitor MLME start callback table does 
 The next check is whether another registered vdev lifecycle callback invokes `mlme_vdev_self_peer_create()`, and whether monitor peer creation is instead performed by a lower WMA attach hook. The monitor-specific WMA start continuation and stop/down implementations must also be inspected for peer create/delete and firmware acknowledgement ordering.
 
 **Decision unchanged:** the MGMT_TXRX transport is not ready to implement. No kernel source files have been changed.
+
+
+
+### Stage 1 follow-up — WMA monitor continuation and stop/down do not create the peer
+
+The WMA monitor lifecycle callbacks were inspected in `core/wma/src/wma_utils.c`:
+
+- `wma_mon_mlme_vdev_start_continue()` clears the channel-switch-in-progress flag when needed and passes the start response to `lim_process_switch_channel_rsp()`. It does not call either peer-creation helper.
+- `wma_mon_mlme_vdev_up_send()` sends the vdev-up command and sets the association ID to zero. It does not create a peer.
+- `wma_mon_mlme_vdev_stop_send()` sends vdev-stop and delivers the MLME down-request event. It does not explicitly delete a self-peer.
+- `wma_mon_mlme_vdev_down_send()` sends vdev-down and delivers DOWN-COMPLETE. It does not explicitly delete a self-peer.
+
+The monitor-specific WMA start-continue path therefore does not fill the missing peer-creation step, and the visible monitor stop/down callbacks do not establish a self-peer deletion/acknowledgement sequence either. This is additional evidence that the candidate host-managed route cannot assume a monitor self-peer exists or that its lifetime is coupled to monitor start/stop.
+
+This is not yet proof that no lower-level vdev attach/detach hook creates or removes a peer. That remains the last source-level avenue to inspect. Until such a hook is identified and its completion contract is clear, the MGMT_TXRX route stays blocked.
+
+No kernel source files have been changed.
