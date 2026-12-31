@@ -136,3 +136,10 @@ The monitor setup chain is therefore now clear through these layers:
 The PE message handler and any object-manager peer lifecycle coupled to it still need to be traced. No conclusion is made yet that a monitor object-manager peer does or does not exist. The important result is that the CDP peer registration and SME session request cannot be used as proof of that requirement.
 
 **Next investigation:** trace `eWNI_SME_MON_INIT_SESSION` from MAC message dispatch through session initialization, and independently trace object-manager peer create notifications for the monitor vdev. Only if those paths establish a valid `wlan_objmgr_peer` should we prototype MGMT_TXRX submission.
+
+
+### Follow-up — PE monitor session handler traced
+
+The message dispatcher in `core/mac/src/pe/lim/lim_process_message_queue.c` routes `eWNI_SME_MON_INIT_SESSION` to `lim_mon_init_session()`. That function in `core/mac/src/pe/lim/lim_api.c` calls `pe_create_session()` with `eSIR_MONITOR_MODE` and `QDF_MONITOR_MODE`, then sets the PE session's VHT capability. It creates a PE session record; this handler contains no object-manager peer creation or MGMT_TXRX registration.
+
+This narrows the open question: the PE monitor session is not itself the host object-manager peer required by MGMT_TXRX. A separate object-manager peer may still be created elsewhere in WMA/MLME vdev lifecycle, so the path is not declared impossible yet. The next trace must follow monitor vdev attach and object-manager peer creation independently, rather than infer it from the PE or CDP session.
