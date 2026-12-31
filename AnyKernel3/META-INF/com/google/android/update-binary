@@ -14,7 +14,7 @@ $BOOTMODE || DIR=$(dirname "$ZIPFILE");
 [ $DIR == "/sideload" ] && DIR=/tmp;
 
 [ -d /postinstall/tmp ] && POSTINSTALL=/postinstall;
-[ "$AKHOME" ] || export AKHOME=$POSTINSTALL/tmp/anykernel;
+if $BOOTMODE; then export AKHOME=/data/local/tmp/anykernel; elif [ ! "$AKHOME" ]; then export AKHOME=$POSTINSTALL/tmp/anykernel; fi;
 [ "$ANDROID_ROOT" ] || ANDROID_ROOT=/system;
 
 ui_print() {
