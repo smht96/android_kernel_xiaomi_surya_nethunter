@@ -1,0 +1,82 @@
+diff --git a/hal/hal_com.c b/hal/hal_com.c
+index 452255d..961d3f3 100644
+--- a/hal/hal_com.c
++++ b/hal/hal_com.c
+@@ -2139,7 +2139,7 @@ u32 rtw_sec_read_cam(_adapter *adapter, u8 addr)
+ 	return rdata;
+ }
+ 
+-void rtw_sec_write_cam(_adapter *adapter, u8 addr, u32 wdata)
++void rtw8188eu_sec_write_cam(_adapter *adapter, u8 addr, u32 wdata)
+ {
+ 	_mutex *mutex = &adapter_to_dvobj(adapter)->cam_ctl.sec_cam_access_mutex;
+ 	u32 cnt = 0;
+@@ -2267,7 +2267,7 @@ void rtw_sec_write_cam_ent(_adapter *adapter, u8 id, u16 ctrl, u8 *mac, u8 *key)
+ 
+ 		addr = (id << 3) + j;
+ 
+-		rtw_sec_write_cam(adapter, addr, wdata);
++		rtw8188eu_sec_write_cam(adapter, addr, wdata);
+ 	}
+ }
+ 
+@@ -2276,7 +2276,7 @@ void rtw_sec_clr_cam_ent(_adapter *adapter, u8 id)
+ 	u8 addr;
+ 
+ 	addr = (id << 3);
+-	rtw_sec_write_cam(adapter, addr, 0);
++	rtw8188eu_sec_write_cam(adapter, addr, 0);
+ }
+ 
+ bool rtw_sec_read_cam_is_gk(_adapter *adapter, u8 id)
+diff --git a/include/hal_com.h b/include/hal_com.h
+index bdfeb6e..8b9266c 100644
+--- a/include/hal_com.h
++++ b/include/hal_com.h
+@@ -406,7 +406,7 @@ void rtw_hal_update_sta_ra_info(PADAPTER padapter, struct sta_info *psta);
+ 
+ /* access HW only */
+ u32 rtw_sec_read_cam(_adapter *adapter, u8 addr);
+-void rtw_sec_write_cam(_adapter *adapter, u8 addr, u32 wdata);
++void rtw8188eu_sec_write_cam(_adapter *adapter, u8 addr, u32 wdata);
+ void rtw_sec_read_cam_ent(_adapter *adapter, u8 id, u8 *ctrl, u8 *mac, u8 *key);
+ void rtw_sec_write_cam_ent(_adapter *adapter, u8 id, u16 ctrl, u8 *mac, u8 *key);
+ void rtw_sec_clr_cam_ent(_adapter *adapter, u8 id);
+diff --git a/include/rtw_wifi_regd.h b/include/rtw_wifi_regd.h
+index 8e42fce..aa264b1 100644
+--- a/include/rtw_wifi_regd.h
++++ b/include/rtw_wifi_regd.h
+@@ -29,6 +29,6 @@ enum country_code_type_t {
+ };
+ 
+ void rtw_regd_apply_flags(struct wiphy *wiphy);
+-int rtw_regd_init(struct wiphy *wiphy);
++int rtw8188eu_regd_init(struct wiphy *wiphy);
+ 
+ #endif /* __RTW_WIFI_REGD_H__ */
+diff --git a/os_dep/linux/ioctl_cfg80211.c b/os_dep/linux/ioctl_cfg80211.c
+index 69abf47..0a91760 100644
+--- a/os_dep/linux/ioctl_cfg80211.c
++++ b/os_dep/linux/ioctl_cfg80211.c
+@@ -9558,7 +9558,7 @@ int rtw_wiphy_register(struct wiphy *wiphy)
+ 	rtw_cfgvendor_attach(wiphy);
+ #endif
+ 
+-	rtw_regd_init(wiphy);
++	rtw8188eu_regd_init(wiphy);
+ 
+ 	return wiphy_register(wiphy);
+ }
+diff --git a/os_dep/linux/wifi_regd.c b/os_dep/linux/wifi_regd.c
+index da8eff3..743b18e 100644
+--- a/os_dep/linux/wifi_regd.c
++++ b/os_dep/linux/wifi_regd.c
+@@ -401,7 +401,7 @@ static struct country_code_to_enum_rd *_rtw_regd_find_country(u16 countrycode)
+ 	return NULL;
+ }
+ 
+-int rtw_regd_init(struct wiphy *wiphy)
++int rtw8188eu_regd_init(struct wiphy *wiphy)
+ {
+ #if 0
+ 	if (rtw_regd == NULL) {

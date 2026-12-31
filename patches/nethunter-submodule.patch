@@ -1,0 +1,13 @@
+diff --git a/Kconfig b/Kconfig
+index 58649da..39c3f25 100644
+--- a/Kconfig
++++ b/Kconfig
+@@ -457,7 +457,7 @@ config NETHUNTER_CAN_SUBSYSTEM_SUPPORT
+ 
+ 	select	CAN_VCAN
+ 
+-	select	CAN_SLCAN && m
++	select	CAN_SLCAN
+ 
+ 	select	CAN_DEV
+ 
