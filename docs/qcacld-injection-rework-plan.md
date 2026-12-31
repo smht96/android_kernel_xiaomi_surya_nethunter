@@ -924,3 +924,18 @@ Traced the target peer-map event into the host data path:
 **Decision:** do not implement a monitor peer-ready poll or callback yet. First establish the exact active datapath implementation and peer-map event route for this target build (legacy OL_TXRX vs newer DP), then define how MGMT_TXRX submissions are blocked until mapping exists and drained before peer deletion. This remains a source-level finding; runtime firmware behavior has not been tested.
 
 No kernel source or device settings changed.
+## Stage 1 follow-up — firmware peer-map readiness path
+
+Traced the low-latency datapath peer-map/unmap path and distinguished it from WMI peer-create submission and WMA peer-delete response:
+
+- WMA's wma_create_peer() sends WMI_PEER_CREATE after object-manager and CDP peer setup. Its successful return means the command was submitted; it is not the firmware peer-map completion.
+- Firmware peer mapping arrives separately as HTT_T2H_MSG_TYPE_PEER_MAP in core/dp/htt/htt_t2h.c. The handler extracts peer_id, vdev_id, and MAC, then calls ol_rx_peer_map_handler(..., 1 /*can tx*/).
+- ol_rx_peer_map_handler() calls ol_txrx_peer_find_add_id(), which finds the host datapath peer by MAC, inserts peer_id into peer->peer_ids and peer_id_to_obj_map, increments mapping references, and clears peer->fw_create_pending when it was set.
+- This peer-map event is therefore the actual datapath identity/mapping signal. The WMA self-peer create helper does not wait for it and does not expose a monitor-specific ready completion to its caller.
+- The separate HTT_T2H_MSG_TYPE_PEER_UNMAP path calls ol_rx_peer_unmap_handler(), which removes the peer-ID mapping/reference. With peer-unmap confirmation support enabled, the datapath can send a peer-unmap confirmation back to firmware before completing the mapping teardown path.
+- WMA's WMI_PEER_DELETE response handler is a different control-plane event. It resolves a WMA_DELETE_STA_REQ or self-STA delete request; it is not the HTT peer-map signal and must not be confused with datapath peer mapping.
+- The peer-map handler resolves the peer by MAC in the datapath hash. If the peer object was not registered before firmware emits PEER_MAP, the handler logs peer-not-found and cannot establish the peer-ID mapping. This confirms why host object-manager/CDP setup must precede firmware creation.
+
+**Conclusion:** a genuine firmware peer-map event exists and is a plausible readiness boundary, but the present WMA self-peer creation API does not provide a waiter/callback for it. No safe monitor creation hook is established yet. Any repair must correlate the PEER_MAP event to the exact vdev/MAC, handle timeout and duplicate/late map events, and serialize peer delete/unmap against monitor teardown. Do not poll a global peer count or treat WMI send success as readiness.
+
+No kernel source or device settings changed.
