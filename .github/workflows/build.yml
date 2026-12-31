@@ -1,0 +1,146 @@
+name: Build surya NetHunter kernel
+
+# Manual run -> zip as workflow artifact.
+# Tag push (v*) -> zip attached to the GitHub release for that tag.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply submodule patches
+        # These two fixes live in submodule repos we don't control, so they
+        # are carried as patches in patches/ and applied after checkout.
+        # rtl8188eus: rename symbols colliding with rtw88 when built in (=y).
+        # nethunter:  "select CAN_SLCAN && m" is invalid in 4.14 Kconfig.
+        run: |
+          set -eux
+          git -C drivers/net/wireless/realtek/rtl8188eus apply "$GITHUB_WORKSPACE/patches/rtl8188eus-submodule.patch"
+          git -C nethunter apply "$GITHUB_WORKSPACE/patches/nethunter-submodule.patch"
+
+      - name: Install toolchain (clang/LLD 23, matching the boot-tested build)
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio flex libelf-dev libssl-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi zip \
+            wget gnupg lsb-release software-properties-common
+          # Ubuntu 24.04 ships clang 18; the 2026-12-31 boot-tested zip was
+          # built with clang/LLD 23.1.8, so install 23 from apt.llvm.org.
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 23
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23 llvm-23
+          clang-23 --version
+          ld.lld-23 --version
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-surya-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-surya-${{ github.ref_name }}-
+            ccache-surya-
+
+      - name: Configure (nethunter_surya_defconfig)
+        run: |
+          set -eux
+          export PATH="/usr/lib/llvm-23/bin:$PATH"
+          make O=out ARCH=arm64 nethunter_surya_defconfig
+
+      - name: Verify config
+        run: |
+          set -eu
+          fail=0
+          for sym in CONFIG_KSU CONFIG_RTL8188EU CONFIG_CAN_SLCAN CONFIG_CAN_EMS_USB CONFIG_ANDROID_SIMPLE_LMK; do
+            if ! grep -qx "$sym=y" out/.config; then
+              echo "::error::$sym is not =y in final .config"
+              grep -E "^#? ?$sym[= ]" out/.config || echo "$sym absent"
+              fail=1
+            fi
+          done
+          if grep -q '=m$' out/.config; then
+            echo "::error::module symbols present, expected zero =m:"
+            grep '=m$' out/.config
+            fail=1
+          fi
+          [ "$fail" -eq 0 ] && echo "Config OK: KSU/RTL8188EU/SLCAN/CAN_EMS_USB/SimpleLMK =y, zero =m"
+          exit "$fail"
+
+      - name: Build kernel
+        run: |
+          set -eux
+          export PATH="/usr/lib/llvm-23/bin:$PATH"
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          ccache --max-size=2G || true
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC="ccache clang" LD=ld.lld AS=llvm-as AR=llvm-ar \
+            NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            LLVM=1 LLVM_IAS=1 \
+            Image.gz dtb.img dtbo.img
+          ccache --show-stats || true
+          ls -l out/arch/arm64/boot/Image.gz out/arch/arm64/boot/dtb.img out/arch/arm64/boot/dtbo.img
+
+      - name: Package AnyKernel3 zip
+        id: package
+        run: |
+          set -eux
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            ZIP="surya_nethunter_${{ github.ref_name }}-ksunext-builtin.zip"
+          else
+            ZIP="surya_nethunter_$(date -u +%Y%m%d)-ksunext-builtin.zip"
+          fi
+          cp out/arch/arm64/boot/Image.gz AnyKernel3/Image.gz
+          cp out/arch/arm64/boot/dtb.img AnyKernel3/dtb.img
+          cp out/arch/arm64/boot/dtbo.img AnyKernel3/dtbo.img
+          (cd AnyKernel3 && zip -r9 "../$ZIP" . -x '*.git*')
+          unzip -t "$ZIP" > /dev/null
+          SHA="$(sha256sum "$ZIP" | cut -d' ' -f1)"
+          SIZE="$(stat -c%s "$ZIP")"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          {
+            echo "## surya NetHunter kernel"
+            echo ""
+            echo "- Zip: \`$ZIP\`"
+            echo "- Size: $SIZE bytes"
+            echo "- SHA-256: \`$SHA\`"
+            echo "- Kernel: 4.14.357-Nethunter (crDroid 12.11, KernelSU-Next, RTL8188EU/SLCAN built in, Simple LMK)"
+            echo "- Toolchain: clang/LLD 23 (apt.llvm.org), LLVM=1"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload zip as artifact (manual runs)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.zip }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+
+      - name: Attach zip to release (tag runs)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.package.outputs.zip }}
+          fail_on_unmatched_files: true
