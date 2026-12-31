@@ -458,3 +458,20 @@ Further read-only inspection was performed on the target device:
 **Evidence boundary:** these diagnostics confirm that the loaded Qualcomm WLAN driver advertises monitor support and is bound through ICNSS, but they do not expose the runtime object-manager peer state or correlate management-TX submissions with firmware completions. No monitor interface was created and no live Wi-Fi configuration was changed.
 
 **Decision unchanged:** runtime sysfs/debugfs inspection has not supplied the missing completion or DMA-quiescence guarantee. Do not infer a safe injection transport from monitor capability advertisement. The candidate patch remains rejected, and the rework branch remains documentation-only pending authoritative firmware evidence or a controlled, instrumented test that can prove peer readiness, completion, and safe teardown.
+
+
+### Stage 1 follow-up — debugfs unavailable in the running kernel
+
+A root-shell diagnostic attempted to mount debugfs at the ordinary writable path `/data/local/tmp/debugfs`, avoiding the sysfs-managed `/sys/kernel/debug` path. The mountpoint was created successfully, but the mount returned:
+
+```
+mount: 'debugfs'->'/data/local/tmp/debugfs': No such device
+```
+
+No debugfs mount appeared in `/proc/mounts`, and the mountpoint remained empty. This is different from the earlier `/sys/kernel/debug` failures, which were caused by the absent mountpoint under sysfs. The latest attempt demonstrates that the running kernel does not currently expose a mountable debugfs filesystem in this environment. The earlier `/proc/config.gz` check produced no configuration line, so it does not establish whether CONFIG_DEBUG_FS was disabled at build time or whether debugfs is unavailable for another kernel/runtime reason.
+
+No security policy was weakened, no kernel settings were changed, and no WLAN interface or firmware state was modified. This diagnostic route is exhausted for the current running kernel.
+
+**Stage 1 outcome remains blocked:** available device inspection cannot expose the runtime peer table or correlate monitor-vdev management-TX submissions with firmware completions. The next meaningful evidence would require either authoritative documentation for this exact WLAN firmware build or a separately built, instrumented test kernel with a controlled validation plan. Do not proceed by guessing at a self-peer creation call, using the candidate helper-vdev/cache-reaper design, or freeing DMA buffers on timeout.
+
+No kernel source files have been changed.
