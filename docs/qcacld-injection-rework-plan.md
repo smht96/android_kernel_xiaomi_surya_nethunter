@@ -73,3 +73,35 @@ The candidate patch is reference material only. None of its 43 files are importe
 ## Acceptance criteria
 
 No stage is considered complete based on patch application alone. Each stage must have source-level review, focused tests, and a recorded result. The branch must remain buildable at each committed milestone. No change is to be merged into the default branch until the complete validation sequence passes.
+
+
+## Stage 0 findings — baseline completion architecture
+
+The baseline uses a shared management descriptor pool owned by the pdev's MGMT_TXRX component:
+
+- `wlan_mgmt_txrx_desc_pool_init()` initializes each descriptor with `desc_id = i`, beginning at zero.
+- `wlan_mgmt_txrx_mgmt_frame_tx()` obtains a descriptor from that pool, stores the nbuf, callbacks, peer reference, vdev ID and caller context, then passes the descriptor ID to the registered `mgmt_tx_send` operation.
+- `wma_mgmt_unified_cmd_send()` writes that descriptor ID into the WMI management TX parameters and submits the command.
+- The WMI completion handler calls `mgmt_txrx_get_nbuf()` and then `mgmt_txrx_tx_completion_handler()`.
+- The target completion handler validates the ID against `MGMT_DESC_POOL_MAX`, retrieves the descriptor, invokes the registered completion callbacks (or frees the nbuf if none are registered), releases the peer reference, and returns the descriptor to the pool.
+
+This establishes two important constraints:
+
+1. Descriptor ID zero is a normal, valid MGMT_TXRX descriptor. A special-case test for zero diverts a legitimate completion and is unequivocally incorrect.
+2. A descriptor ID outside the MGMT_TXRX pool cannot be passed through the ordinary completion handler. A custom injection completion path must be isolated before the ordinary handler, with a strictly disjoint identifier space and independent ownership bookkeeping.
+
+## Stage 1 findings — completion is the blocking design issue
+
+The candidate's own WMA comments state that the hidden STA helper-vdev path does not receive firmware TX-completion events because its per-vdev completion callback is null in firmware context. The candidate therefore introduces a periodic cache reaper that frees buffers based on age.
+
+That is not a safe completion model. The baseline WMI completion path demonstrates how the driver normally couples a firmware descriptor ID to a live host descriptor, nbuf, callback, and peer reference. The hidden helper-vdev path bypasses that host-managed descriptor lifecycle, and the candidate does not establish a firmware guarantee that a timed-out buffer is no longer being accessed.
+
+**Decision:** do not implement a timer-based cleanup workaround and do not simply reserve a different descriptor range. The descriptor collision can be fixed mechanically, but doing so does not solve the absence of a reliable completion/quiescence signal.
+
+Before any injection code is written, the transport must be redesigned around one of these demonstrable options:
+
+- Use a host-managed vdev/peer and the existing MGMT_TXRX descriptor and completion lifecycle, if the target's monitor-mode architecture can safely provide the required object-manager peer and firmware TX behavior.
+- Identify and verify a firmware-supported completion/cancellation mechanism for the chosen injection transport, including the exact event registration and firmware behavior on the target device.
+- If neither is available, do not enable this injection path on this target.
+
+No source change to the existing management TX completion path is justified at this stage. It is working baseline infrastructure and should remain untouched until the transport design is proven.
