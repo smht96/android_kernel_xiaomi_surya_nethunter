@@ -180,3 +180,18 @@ The ordinary MGMT_TXRX path is compatible with that object shape at the API leve
 4. The management TX parameter mapping, channel selection, frame ownership on synchronous submission failure, and completion callback behavior must be checked for this route.
 
 **Next step:** finish tracing the MLME self-peer-create invocation and monitor teardown ordering. If those are sound, design a minimal prototype that uses the monitor vdev's existing self-peer and MGMT_TXRX descriptors, without adding a hidden vdev or custom descriptor IDs. Firmware/hardware validation remains a separate mandatory gate.
+
+
+### Stage 1 follow-up — monitor MLME callback wiring remains unresolved
+
+Inspection of `wlan_mlme_vdev_mgr_interface.c` confirms that `mlme_vdev_self_peer_create()` is a wrapper around `wma_vdev_self_peer_create()`, but the monitor-specific `mon_mlme_ops` table does not register a self-peer-create callback. The STA and AP operation tables likewise do not expose that function as a member of their visible callback table.
+
+This means the existence of the WMA self-peer creation routine is not enough to prove it runs during monitor startup. It may be invoked by a separate generic vdev lifecycle hook, but that call site has not yet been identified. Do not treat the monitor self-peer as guaranteed at injection time until that generic invocation is found and its ordering is verified.
+
+The route remains **promising but gated**:
+- The WMA routine can create a real object-manager self-peer for a monitor vdev.
+- The ordinary MGMT_TXRX path can carry that peer and own the descriptor/nbuf lifecycle.
+- The monitor MLME callback table does not itself demonstrate when the peer is created.
+- Firmware acceptance of WMI management TX on a monitor vdev is still unverified.
+
+No kernel source code has been changed. The next source task is to locate the generic vdev lifecycle caller of `mlme_vdev_self_peer_create()` (or establish that none exists on this baseline), then verify peer deletion relative to monitor stop. Only after that should a minimal host-managed transport prototype be considered.
