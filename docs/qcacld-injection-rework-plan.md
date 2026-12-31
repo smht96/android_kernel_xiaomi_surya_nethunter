@@ -475,3 +475,22 @@ No security policy was weakened, no kernel settings were changed, and no WLAN in
 **Stage 1 outcome remains blocked:** available device inspection cannot expose the runtime peer table or correlate monitor-vdev management-TX submissions with firmware completions. The next meaningful evidence would require either authoritative documentation for this exact WLAN firmware build or a separately built, instrumented test kernel with a controlled validation plan. Do not proceed by guessing at a self-peer creation call, using the candidate helper-vdev/cache-reaper design, or freeing DMA buffers on timeout.
 
 No kernel source files have been changed.
+
+### Stage 1 follow-up — public WCN3990 evidence reveals a possible completion route
+
+A public device log from a separate SM7150/WCN3990 system reports the same WLAN build identifier found on the surya device: `WLAN.HL.3.2.2-00947-QCAHLSWMTPLZ-1`. That log also reports the firmware feature string `mgmt-tx-by-reference` and WMI API 5. This is useful corroborating evidence that this firmware family exposes the WCN3990 management-TX-by-reference capability; it is not proof that the surya device uses the same board data, exact binary image, driver configuration, or vdev behavior.
+
+The upstream ath10k history provides a concrete protocol lead:
+
+- The WCN3990 HL1.0 management-TX-by-reference support uses a dedicated WMI management-TX-send command and passes a DMA address, frame length, buffer length, and vdev ID. The host maps the frame for DMA-to-device before submission.
+- A separate upstream WCN3990 change adds handling for the firmware management-TX completion event. The event supplies a descriptor ID/status; the host looks up the outstanding packet, unmaps the DMA mapping with `DMA_TO_DEVICE`, and releases the packet only after the firmware status arrives.
+- A later upstream fix corrected the DMA unmap direction during cleanup/restart, demonstrating that teardown/restart ownership must be handled explicitly.
+- A 2026 upstream ath10k fix addresses a bundled management-completion status parsing bug observed on WCN3990, further corroborating that this firmware family can emit bundled management-TX completion reports in at least some operating conditions.
+
+Sources: ath10k WMI management-TX-by-reference patch (2017-11-29); WCN3990 management-TX completion change (2018-07-30); DMA-direction cleanup fix (2020-02-21); bundled completion status fix (2026-09-27).
+
+**Interpretation:** this is the first credible alternative to the candidate's hidden helper-vdev/cache-reaper workaround. It suggests that the firmware protocol may have a real completion event for a management-TX-by-reference command. It does not establish that QCACLD's existing `wma_mgmt_unified_cmd_send()` uses that command format, that its registered completion handler handles the same event for monitor vdevs, or that the candidate's hidden helper-vdev route triggers it. The public ath10k path also has its own descriptor table and DMA ownership logic; it cannot be transplanted by copying only the command send.
+
+**Next source task:** compare the ath10k WCN3990 command/event definitions and lifecycle with this repository's WMI TLV command map, management-TX send function, service-ready event registration, normal/bundled completion handlers, and restart cleanup. Specifically determine whether this QCACLD branch supports the dedicated by-reference send command or only the ordinary MGMT_TX command, and whether the completion event carries the same descriptor/status contract. Only after that comparison should we decide whether an existing QCACLD transport can be adapted safely.
+
+**Gate remains closed:** do not modify kernel source yet. Do not assume that the matching firmware build string proves identical firmware behavior across devices, and do not enable injection or reclaim buffers by timeout. The branch remains documentation-only.
