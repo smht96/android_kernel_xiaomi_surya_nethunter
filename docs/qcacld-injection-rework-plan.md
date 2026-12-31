@@ -324,3 +324,19 @@ The monitor-specific WMA start-continue path therefore does not fill the missing
 This is not yet proof that no lower-level vdev attach/detach hook creates or removes a peer. That remains the last source-level avenue to inspect. Until such a hook is identified and its completion contract is clear, the MGMT_TXRX route stays blocked.
 
 No kernel source files have been changed.
+
+
+
+### Stage 1 follow-up — monitor start bypasses the BSS peer-creation sequence
+
+The dedicated LIM start functions were located and compared:
+
+- The monitor MLME start callback, `lim_mon_mlme_vdev_start_send()`, validates its PE session and calls `lim_send_switch_chnl_params()`. It does not call `wma_pre_vdev_start_setup()` or `wma_create_peer()`.
+- The separate `lim_mlm_add_bss()` path does call `wma_pre_vdev_start_setup()`, which creates a peer before issuing the ordinary BSS vdev-start command. This is a different BSS-start sequence and must not be generalized to monitor mode.
+- The monitor WMA start-continue callback only processes the channel-switch response. It does not add a peer.
+
+This closes the main suspected indirect path: the inspected monitor-specific START flow is a channel-switch setup, not the BSS-add path that creates a peer. It still leaves the HDD comment about `wma_vdev_attach -> wma_create_peer` to reconcile against the WMA vdev-create/attach implementation. The vdev-delete path does contain monitor self-peer deletion logic, but deletion code alone does not prove where or when a matching peer is created.
+
+**Assessment:** there is now strong source evidence that the normal monitor START/START-CONTINUE sequence does not create the self-peer required by MGMT_TXRX. The remaining possibility is a separate WMA vdev attach/create hook. That hook must be found and traced before concluding the peer is absent or designing an explicit create operation.
+
+No kernel source files have been changed.
