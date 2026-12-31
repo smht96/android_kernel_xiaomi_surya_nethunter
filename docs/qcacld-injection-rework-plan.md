@@ -443,3 +443,18 @@ Read-only inspection of the running surya device established the following:
 **Evidence boundary:** the exact WLAN firmware build is now identified, but the selected `bdwlan.*` variant is not. More importantly, identifying the binary and board-data files does not prove monitor-vdev management-TX acceptance, completion-event behavior, or DMA quiescence. No firmware was modified and no runtime injection test was performed.
 
 **Decision unchanged:** the candidate patch remains rejected, and the injection transport remains blocked pending authoritative firmware documentation or controlled runtime evidence of peer readiness, management-TX acceptance, completion, and safe teardown. The rework branch remains documentation-only; no kernel source files have been changed.
+
+
+### Stage 1 follow-up — running driver diagnostics checked
+
+Further read-only inspection was performed on the target device:
+
+- `iw dev` shows `wlan0` and `wlan1` in managed mode, plus P2P-device and NAN interfaces. No monitor interface was active during this inspection.
+- `iw phy` advertises monitor as a supported interface mode. This proves cfg80211 capability advertisement only; it does not prove monitor-vdev management-TX acceptance or completion behavior.
+- `/sys/kernel/debug` was not mounted as debugfs, and the searched debugfs paths exposed no WLAN, peer, vdev, HTT, or WMI diagnostics.
+- `/sys/module/wlan` is present. Its exposed parameters include connection mode, firmware path, regulatory and QDF logging settings, but no peer-table, monitor self-peer, management-TX completion, or injection diagnostic interface. `con_mode=0`; `fwpath` is empty.
+- Both `wlan0` and `wlan1` resolve through the `icnss` platform driver. Their sysfs uevent files identify them as WLAN netdevices.
+
+**Evidence boundary:** these diagnostics confirm that the loaded Qualcomm WLAN driver advertises monitor support and is bound through ICNSS, but they do not expose the runtime object-manager peer state or correlate management-TX submissions with firmware completions. No monitor interface was created and no live Wi-Fi configuration was changed.
+
+**Decision unchanged:** runtime sysfs/debugfs inspection has not supplied the missing completion or DMA-quiescence guarantee. Do not infer a safe injection transport from monitor capability advertisement. The candidate patch remains rejected, and the rework branch remains documentation-only pending authoritative firmware evidence or a controlled, instrumented test that can prove peer readiness, completion, and safe teardown.
