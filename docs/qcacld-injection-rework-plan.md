@@ -896,3 +896,16 @@ Traced the data-path peer-map and peer-unmap handling:
 **Design constraint:** a safe monitor lifecycle repair would need a bounded wait/notification tied to the exact vdev ID and self MAC, cancellation on peer-unmap/vdev teardown, and error handling for timeout or map rejection. It must not poll or infer readiness from a successful WMI send. No such monitor-specific waiter is currently established in the inspected source, so do not add a speculative hook yet.
 
 No kernel source or device settings changed.
+## Stage 1 follow-up — firmware peer-map/unmap event semantics
+
+Traced the datapath peer-map handlers and WMA peer response handlers:
+
+- WMA registers WMI_PEER_ASSOC_CONF_EVENTID to wma_peer_assoc_conf_handler() and WMI_PEER_DELETE_RESP_EVENTID to wma_peer_delete_handler(). The association-confirm handler only completes outstanding WMA_ADD_STA_REQ or WMA_ADD_BSS_REQ transactions; it is not a generic notification for every WMI_PEER_CREATE.
+- wma_vdev_self_peer_create() uses the generic wma_create_peer() path, which submits WMI_PEER_CREATE but does not create a WMA target request waiting for PEER_ASSOC_CONF. Thus the existing association-confirm handler is not a readiness completion for this self-peer helper.
+- The firmware peer-map event enters dp_rx_peer_map_handler(). For a directly associated peer, DP looks up/creates the DP peer-ID association using the already-created peer object, associates firmware peer ID and AST state, and then continues AST mapping. The source comment explicitly places responsibility for successful directly-associated peer creation on control plane and firmware; DP expects the peer to exist.
+- The peer-unmap event removes the peer-ID mapping, resets flow-queue mapping, calls the registered datapath unmap callback, and drops the DP peer reference. It is a teardown/data-path synchronization event, not a WMA peer-create acknowledgement.
+- The peer-map handler has no generic WMA callback or success result returned to the caller of wma_vdev_self_peer_create(). A possible readiness design would need an explicit correlation mechanism for the target vdev ID and self MAC, and must signal only after DP has successfully associated the peer map. That mechanism does not currently exist in the inspected helper path.
+
+**Conclusion:** firmware peer-map is the relevant indication that the datapath has learned the firmware peer ID, but the current WMA self-peer create path does not wait for or expose it. Peer-association confirmation cannot be repurposed as a generic substitute. A monitor self-peer readiness hook would require deliberate cross-layer event correlation and timeout/rollback handling; this is still a non-trivial lifecycle change, not a safe one-line callback registration.
+
+No kernel source or device settings changed.
