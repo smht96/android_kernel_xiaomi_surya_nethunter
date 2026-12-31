@@ -218,7 +218,6 @@ No kernel source code has been changed.
 The HDD monitor setup contains the comment:
 
 `/* peer is created wma_vdev_attach->wma_create_peer */`
-
 However, the current baseline source inspection has not located a corresponding `wma_vdev_attach()` definition or a direct call from the monitor MLME start path. The WMA function `wma_pre_vdev_start_setup()` does call `wma_create_peer()`, but it is a separate pre-BSS-start routine and its monitor invocation has not been established either.
 
 This comment is useful evidence of intended datapath peer setup, but it does not prove that a host object-manager peer is created on the active monitor vdev. The source-level facts remain:
@@ -428,3 +427,19 @@ A firmware binary by itself would not settle these questions without a trustwort
 **Stage 1 outcome:** the host-source investigation has reached its evidence boundary. No further speculative host-side peer or completion code should be written. The rework branch remains documentation-only and based on the clean baseline. The next meaningful step requires target-device evidence: exact WLAN firmware build/version, runtime object-manager peer state during monitor operation, and correlated WMI submit/completion results. If those cannot be obtained, the safe decision is to stop this injection implementation for this target rather than ship a path with unproven DMA lifetime.
 
 No kernel source files have been changed.
+
+### Stage 1 follow-up — target device firmware build identified
+
+Read-only inspection of the running surya device established the following:
+
+- `ro.board.platform=sm6150`, `ro.soc.model=SM7150`, and `ro.boot.product.hardware.sku=surya`.
+- `vendor.wlan.driver.version=5.2.022.12B`.
+- `vendor.wlan.firmware.version=FW:3.2.2.0.947.1 HW:HW_VERSION=40090000.`.
+- `/vendor/firmware_mnt/verinfo/ver_info.txt` identifies the WLAN image build as `WLAN.HL.3.2.2-00947-QCAHLSWMTPLZ-1`, with metabuild `SM7150.LA.3.1-00022-STD.PROD-1` and timestamp `2023-06-19 15:05:18`.
+- The firmware partition is mounted read-only at `/vendor/firmware_mnt` from `/dev/block/sde4`. It contains `wlanmdsp.mbn`, multiple `bdwlan.*` board-data variants, `bdf_j20g.bin`, `bdf_j20i.bin`, and `regdb.bin`.
+- `/vendor/firmware/wlan/qca_cld/` contains only symlinks to `WCNSS_qcom_cfg.ini` and the persistent WLAN MAC file. The inspected configuration grep found no explicit board-data selection.
+- The available kernel/system log excerpts show ordinary WLAN suspend/resume and scan activity, but no firmware-load or board-data selection messages. They contain no monitor-vdev management-TX or completion evidence.
+
+**Evidence boundary:** the exact WLAN firmware build is now identified, but the selected `bdwlan.*` variant is not. More importantly, identifying the binary and board-data files does not prove monitor-vdev management-TX acceptance, completion-event behavior, or DMA quiescence. No firmware was modified and no runtime injection test was performed.
+
+**Decision unchanged:** the candidate patch remains rejected, and the injection transport remains blocked pending authoritative firmware documentation or controlled runtime evidence of peer readiness, management-TX acceptance, completion, and safe teardown. The rework branch remains documentation-only; no kernel source files have been changed.
