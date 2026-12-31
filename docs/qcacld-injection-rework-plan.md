@@ -552,3 +552,17 @@ Thus, the extension-capability bit is specifically gating the DMA unmap during p
 Source paths inspected: `core/wma/src/wma_mgmt.c` (normal completion and drain callback); `core/wma/src/wma_main.c` (tx-op registration and service-ready handling); `umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_utils_api.c` (pdev-close drain); `wmi/src/wmi_unified_tlv.c` (DMA mapping and WMI command); `umac/cmn_services/obj_mgr/inc/wlan_objmgr_psoc_obj.h` (capability bit and accessors).
 
 **Next gate:** identify the capability-bit producer across the target-interface/firmware-capability code and verify the device's runtime value if an existing diagnostic exposes it. In parallel, retain the monitor self-peer lifecycle as the separate prerequisite. No kernel source modifications.
+
+### Stage 1 follow-up — management-reference capability producer located
+
+A broader target-interface audit located the producer for `WLAN_SOC_CEXT_WMI_MGMT_REF` in `qca-wifi-host-cmn/target_if/init_deinit/src/init_event_handler.c`, in the firmware service-ready processing path:
+
+- When `wmi_service_mgmt_tx_wmi` is enabled, the handler sets `WLAN_SOC_CEXT_WMI_MGMT_REF` and logs that the WMI management service is enabled.
+- When the service bit is absent, it explicitly clears `WLAN_SOC_CEXT_WMI_MGMT_REF` and logs that the service is disabled.
+- This occurs in the same service-ready flow that processes the firmware event; it is not a board-specific constant or an unexplained default bit.
+
+This corrects the earlier open question about the capability-bit producer. The bit mirrors the firmware's `wmi_service_mgmt_tx_wmi` advertisement. It does not independently prove that the running surya firmware advertises the bit; nor does it prove that management TX is accepted on a monitor vdev. It also does not change the distinction already recorded above: the normal completion handler unmaps each completed frame, while the capability bit gates the separate MGMT_TXRX pdev-close drain callback's unmap operation.
+
+The monitor self-peer search was also extended across the vdev-manager core state machine, vdev-manager dispatcher, MLME vdev dispatcher, MLME object-manager vdev lifecycle, and the WMA source directory. Those inspected files contain no additional call to `mlme_vdev_self_peer_create()` or `wma_vdev_self_peer_create()`; the only confirmed implementation reference remains the wrapper and the WMA implementation. This is evidence that the callback is not wired through those generic vdev-manager files, but it is not a mathematical proof that no indirect or platform-specific caller exists elsewhere in the full tree.
+
+**Updated status:** the capability producer is resolved at source level. The monitor object-manager self-peer creation call site and target firmware behavior remain unproven. No kernel source files have been changed; the rework branch remains documentation-only.
