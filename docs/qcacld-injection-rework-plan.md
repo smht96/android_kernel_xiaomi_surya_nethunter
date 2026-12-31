@@ -121,3 +121,18 @@ This proves that monitor mode has a CDP datapath peer registration. It does **no
 The existing `wlan_mgmt_txrx_mgmt_frame_tx()` API explicitly requires a non-NULL `struct wlan_objmgr_peer *`, obtains its vdev via `wlan_peer_get_vdev()`, takes a peer reference, and stores that peer in the management descriptor. Therefore the next required check is to trace whether monitor-session setup creates or exposes an object-manager peer, and whether that peer is valid for arbitrary raw management frames. Until that is demonstrated, the host-managed MGMT_TXRX route remains **unproven**, not available.
 
 No kernel source files have been changed. This remains an architecture investigation only.
+
+
+### Follow-up — SME monitor session is a separate PE session request
+
+The implementation of `sme_create_mon_session()` in `core/sme/src/common/sme_api.c` allocates a `sir_create_session`, sets its message type to `eWNI_SME_MON_INIT_SESSION`, copies the BSSID and vdev ID, and posts it to the MAC message queue. This is a PE/SME session request; it is not itself an object-manager peer creation call.
+
+The monitor setup chain is therefore now clear through these layers:
+
+1. HDD registers a CDP datapath vdev and CDP peer.
+2. HDD posts a separate PE monitor-session initialization message.
+3. The MGMT_TXRX send API still requires an object-manager peer.
+
+The PE message handler and any object-manager peer lifecycle coupled to it still need to be traced. No conclusion is made yet that a monitor object-manager peer does or does not exist. The important result is that the CDP peer registration and SME session request cannot be used as proof of that requirement.
+
+**Next investigation:** trace `eWNI_SME_MON_INIT_SESSION` from MAC message dispatch through session initialization, and independently trace object-manager peer create notifications for the monitor vdev. Only if those paths establish a valid `wlan_objmgr_peer` should we prototype MGMT_TXRX submission.
