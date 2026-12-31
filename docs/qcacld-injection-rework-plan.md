@@ -227,3 +227,16 @@ This comment is useful evidence of intended datapath peer setup, but it does not
 - HDD's `cdp_peer_register()` registers the datapath peer; it does not itself create the MGMT_TXRX object-manager peer.
 
 The transport decision is therefore still blocked on proving the actual call chain, not on the existence of a peer-creation helper. Next investigation should trace the WMA vdev attach/start callback registration and any indirect callback table that may invoke `wma_pre_vdev_start_setup()`. Do not add a peer-create call until it is clear whether firmware already creates the peer and how duplicate creation is prevented.
+
+
+### Stage 1 follow-up — peer helper documentation is not monitor-TX evidence
+
+The public WMA declaration for `wma_vdev_self_peer_create()` describes its purpose as creating the self-peer for **beaconing vdevs**. The implementation's predicate also includes monitor and OCB vdev types, but that only defines what the helper would do if invoked; it does not prove the helper is invoked for monitor vdevs.
+
+The monitor-specific MLME start path remains separate, and no firmware-side source is available in this repository to establish that a WMI management-TX command on a monitor vdev is accepted and completed in the required way.
+
+**Current transport decision:** no injection implementation yet. The host-managed route remains a research candidate, not an established design. The hidden helper-vdev/cache-reaper route remains rejected. The next acceptable evidence would be either:
+- a concrete baseline call chain that creates and maintains the monitor object-manager self-peer and a verified firmware TX/completion contract; or
+- a different transport with an explicit firmware completion/cancellation guarantee.
+
+A source-only guess is not enough to justify buffer ownership or DMA cleanup code. No kernel source code has been changed.
