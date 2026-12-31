@@ -356,3 +356,23 @@ The WMA vdev-create/post-create path inspected so far records the vdev and appli
 **Current result:** all identified monitor START/START-CONTINUE callbacks are channel/start-state operations, while the explicit self-peer creation helper is not wired into the monitor MLME table. The host-managed MGMT_TXRX route remains blocked until an actual call site is found or a deliberate peer-creation design is justified with firmware acknowledgement and rollback semantics.
 
 No kernel source files have been changed.
+
+
+
+### Stage 1 follow-up — vdev create/attach path does not establish the self-peer
+
+The WMA/MLME vdev create path was inspected to reconcile the old HDD comment:
+
+- `vdev_mgr_create_send()` builds vdev parameters and dispatches `tgt_vdev_mgr_create_send()`.
+- `tgt_vdev_mgr_create_send()` invokes the registered LMAC `vdev_create_send` operation, then attaches the vdev to CDP. This is vdev/datapath attachment, not peer creation.
+- `wma_post_vdev_create_setup()` records the vdev in the WMA interface table and configures aggregation and vdev parameters. The inspected body does not call `wma_vdev_self_peer_create()` or `wma_create_peer()`.
+- `mlme_vdev_self_peer_create()` is a thin exported wrapper to `wma_vdev_self_peer_create()`. In the source files inspected, it has a definition but no identified caller. GitHub's code-search endpoint returned no indexed matches, so this is not proof that no indirect or out-of-tree caller exists.
+- `wma_cleanup_vdev()` detaches CDP and clears the WMA interface entry; it does not perform a peer-create operation.
+
+This makes the HDD comment `peer is created wma_vdev_attach->wma_create_peer` inconsistent with the current visible create/attach implementation. It may refer to another version or a separate legacy path. We should not rely on it without locating the actual call site.
+
+**Stage 1 conclusion:** the inspected monitor create, start, start-continue, and CDP attach paths do not demonstrate creation of the host object-manager self-peer required by the ordinary MGMT_TXRX descriptor path. The explicit self-peer helper exists, but its invocation for monitor vdevs remains unproven. The transport is therefore still blocked; no source change is justified yet.
+
+The next step is to inspect the LMAC vdev-create callback registration and the complete vdev lifecycle operation table for a hidden peer-create hook. If that does not resolve the call site, the source-level route is exhausted and the remaining question must be answered with target firmware/runtime evidence rather than more speculative host changes.
+
+No kernel source files have been changed.
