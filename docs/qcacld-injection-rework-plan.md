@@ -880,3 +880,19 @@ Traced the firmware-to-datapath peer-map path in qca-wifi-host-cmn:
 **Decision remains unchanged:** no monitor self-peer hook or injection transport should be added yet. Continue by locating the concrete `ol_if_ops` callback registration/implementation and checking whether a monitor self-peer gets the required AST entry and map notification in this firmware/driver combination.
 
 No kernel source or device settings changed.
+## Stage 1 follow-up — firmware peer-map readiness signal
+
+Traced the data-path peer-map and peer-unmap handling:
+
+- WMA creates the object-manager peer, attaches the CDP peer, then sends WMI_PEER_CREATE. The source comment explicitly explains this order: it prevents an HTT peer-map event arriving before the data-path peer exists.
+- Firmware peer-map notifications arrive through HTT (`HTT_T2H_MSG_TYPE_PEER_MAP`) and are dispatched to `ol_rx_peer_map_handler()` in `htt_t2h.c`.
+- The non-HL `ol_rx_peer_map_handler()` calls `ol_txrx_peer_find_add_id()`. That function finds the peer by MAC, inserts the firmware peer ID into the peer-ID map, increments map references, and clears `peer->fw_create_pending` when it is set.
+- The HL path performs the same peer-map insertion and clears `fw_create_pending`; its `tx_ready` handling is separate. This is evidence that peer-map arrival is a real host data-path readiness transition, not merely the WMI command-send return.
+- Peer-unmap is separately dispatched to `ol_rx_peer_unmap_handler()`, which removes firmware peer-ID mappings and releases the map reference. Optional peer-unmap confirmation support sends a confirmation only after the configured unmap count is reached.
+- The WMA `wmi_peer_assoc_conf_event_id` handler is an association-confirmation event, not a general peer-create/map acknowledgement. It must not be substituted as the monitor self-peer readiness signal.
+
+**What this establishes:** there is a concrete firmware-originated signal that the peer has been mapped into the host data path: HTT peer-map. However, the current inspected path only updates internal CDP peer state and clears `fw_create_pending`; it does not expose a dedicated monitor self-peer-ready callback to MLME/HDD. Nor does map arrival by itself prove every firmware TX condition is satisfied.
+
+**Design constraint:** a safe monitor lifecycle repair would need a bounded wait/notification tied to the exact vdev ID and self MAC, cancellation on peer-unmap/vdev teardown, and error handling for timeout or map rejection. It must not poll or infer readiness from a successful WMI send. No such monitor-specific waiter is currently established in the inspected source, so do not add a speculative hook yet.
+
+No kernel source or device settings changed.
