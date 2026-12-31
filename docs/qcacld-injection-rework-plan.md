@@ -410,3 +410,21 @@ The baseline WMA management-TX implementation and firmware service-ready registr
 **Important distinction:** this baseline does have a real WMI management-TX completion event path. The unresolved question is not whether the driver knows how to register such an event; it does. The unresolved question is whether a submitted frame on the proposed monitor/self-peer transport is guaranteed to produce that event with the same descriptor semantics, and whether the object-manager peer exists and is ready. A global service-ready bit and a successful WMI command submission do not answer either question.
 
 **Gate remains closed:** do not use the candidate helper-vdev path, and do not add a monitor self-peer creation call based only on these host sources. The remaining proof requires target firmware/runtime evidence (or authoritative firmware documentation) for monitor-vdev management-TX acceptance and completion, plus confirmation of the actual peer lifecycle. No kernel source files have been changed.
+
+
+### Stage 1 follow-up — firmware evidence is not present in this kernel repository
+
+The repository's tracked top-level `firmware/` directory contains only its `.gitignore` and `Makefile`; no WLAN firmware image, firmware source tree, or target-specific completion documentation is tracked there. The surya build configuration identifies the kernel build target, but it does not pin or provide the exact WLAN firmware image installed by the Android vendor/ROM.
+
+This means the repository can establish the host-side WMI command and event-handler wiring, but it cannot establish the firmware-side behavior needed to approve injection on a monitor vdev. In particular, there is no in-repository evidence for:
+
+- whether the target firmware accepts the management-TX command for `WMI_VDEV_TYPE_MONITOR`;
+- whether it emits the ordinary management-TX completion event for such submissions, including error and teardown cases;
+- whether the monitor self-peer is actually created and ready on the running device; or
+- what firmware reset/stop sequence guarantees that DMA access to an outstanding TX buffer has ceased.
+
+A firmware binary by itself would not settle these questions without a trustworthy matching specification, symbols, or controlled runtime traces. The exact firmware build must first be identified from the running surya system, then its behavior must be validated through authoritative documentation or carefully instrumented hardware tests. Any such test must prove completion/quiescence before buffer reclamation; a successful command submission or a timeout is insufficient.
+
+**Stage 1 outcome:** the host-source investigation has reached its evidence boundary. No further speculative host-side peer or completion code should be written. The rework branch remains documentation-only and based on the clean baseline. The next meaningful step requires target-device evidence: exact WLAN firmware build/version, runtime object-manager peer state during monitor operation, and correlated WMI submit/completion results. If those cannot be obtained, the safe decision is to stop this injection implementation for this target rather than ship a path with unproven DMA lifetime.
+
+No kernel source files have been changed.
