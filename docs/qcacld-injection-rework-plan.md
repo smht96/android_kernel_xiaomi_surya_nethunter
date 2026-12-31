@@ -156,3 +156,27 @@ A further source trace found an important possible bridge:
 - `mlme_vdev_self_peer_create()` in `components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c` forwards to `wma_vdev_self_peer_create()`.
 
 This is a concrete implementation capable of creating the object-manager peer MGMT_TXRX needs. However, the call site that invokes `mlme_vdev_self_peer_create()` for a monitor vdev still needs to be confirmed, as do peer readiness and teardown ordering relative to monitor-open/close. Therefore the host-managed route is now a credible candidate, but is not yet approved for use. The next check is the vdev MLME create/start state-machine hook that invokes this callback, followed by confirmation that the self peer remains valid while management frames are submitted.
+
+
+### Stage 1 follow-up — monitor self-peer is an object-manager peer
+
+The WMA source now confirms that the monitor self-peer is not merely a CDP registration:
+
+- `wma_vdev_uses_self_peer()` returns true for `WMI_VDEV_TYPE_MONITOR`.
+- `wma_vdev_self_peer_create()` handles that case by calling `wma_create_peer()` with the monitor vdev's own MAC address.
+- `wma_create_peer()` calls `wma_create_objmgr_peer()` before `cdp_peer_create()` and before sending the firmware peer-create command.
+- `wma_create_objmgr_peer()` obtains the host object-manager vdev and calls `wlan_objmgr_peer_obj_create()`. For the self MAC, `wma_get_obj_mgr_peer_type()` selects `WLAN_PEER_SELF`.
+- The monitor peer therefore has a real host object-manager representation in this WMA path, not just a datapath peer.
+
+The ordinary MGMT_TXRX path is compatible with that object shape at the API level: `wlan_mgmt_txrx_mgmt_frame_tx()` takes a reference on the supplied object-manager peer, obtains its vdev, stores the peer and descriptor ID in the descriptor pool, and calls the registered `mgmt_tx_send` operation. WMA registers `wma_mgmt_unified_cmd_send()` for that operation. It places the descriptor ID in the WMI parameters and submits the management command; the ordinary completion path can then reclaim the same descriptor and nbuf.
+
+**Updated assessment:** the host-managed MGMT_TXRX route is now technically plausible and is preferable to the candidate's hidden helper-vdev/cache-reaper transport. It would avoid the candidate's out-of-range descriptor scheme and its timeout-based buffer reclamation, provided the actual monitor self-peer is created, remains valid for the full submission/completion interval, and the target firmware accepts management TX on a monitor vdev.
+
+**Still unproven — do not implement yet:**
+
+1. The precise monitor-vdev state-machine call site and ordering for `mlme_vdev_self_peer_create()` must be verified against the monitor open/start path. A function existing in WMA is not proof that every monitor start reaches it successfully.
+2. The selected monitor self-peer must be looked up safely and held by reference at the injection entry point. The candidate must not cache a raw peer pointer across monitor stop/restart.
+3. Target firmware behavior for WMI management TX on `WMI_VDEV_TYPE_MONITOR` remains unverified. Source-level acceptance of a vdev pointer is not proof of over-the-air transmission.
+4. The management TX parameter mapping, channel selection, frame ownership on synchronous submission failure, and completion callback behavior must be checked for this route.
+
+**Next step:** finish tracing the MLME self-peer-create invocation and monitor teardown ordering. If those are sound, design a minimal prototype that uses the monitor vdev's existing self-peer and MGMT_TXRX descriptors, without adding a hidden vdev or custom descriptor IDs. Firmware/hardware validation remains a separate mandatory gate.
