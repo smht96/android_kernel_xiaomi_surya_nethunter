@@ -909,3 +909,18 @@ Traced the datapath peer-map handlers and WMA peer response handlers:
 **Conclusion:** firmware peer-map is the relevant indication that the datapath has learned the firmware peer ID, but the current WMA self-peer create path does not wait for or expose it. Peer-association confirmation cannot be repurposed as a generic substitute. A monitor self-peer readiness hook would require deliberate cross-layer event correlation and timeout/rollback handling; this is still a non-trivial lifecycle change, not a safe one-line callback registration.
 
 No kernel source or device settings changed.
+## Stage 1 follow-up — firmware peer-map/unmap readiness semantics
+
+Traced the target peer-map event into the host data path:
+
+- In the legacy OL_TXRX path, `ol_rx_peer_map_handler()` calls `ol_txrx_peer_find_add_id()`. That routine finds the already-created host peer by MAC, inserts the firmware peer ID into the peer-ID map, and clears `peer->fw_create_pending` under the peer-map lock.
+- In the newer DP path, `dp_rx_peer_map_handler()` resolves the firmware peer ID to the host peer, updates the peer-ID/AST mappings, and records the map. The source comment says successful peer creation is the responsibility of control plane and firmware; DP expects a valid map event for directly associated peers.
+- The corresponding unmap handlers remove peer-ID mappings and release the peer references. The legacy path can also send peer-unmap confirmation when the firmware service is enabled; this is a separate delete/quiescence handshake, not a create-ready notification.
+- The inspected map handler does not invoke a dedicated monitor-self-peer-ready callback. The visible legacy signal is internal state (`fw_create_pending` cleared and a valid peer ID installed); newer DP records the map in its peer-ID map. These are data-path internals, not a stable WMA lifecycle callback.
+- `wma_create_peer()` already creates the host object/CDP peer before sending WMI peer-create, specifically because the HTT peer-map event can arrive before host peer creation if ordering is reversed. The map event is therefore the point where firmware's peer ID becomes associated with the pre-existing host peer, not a substitute for the initial create request.
+
+**Assessment:** this provides a plausible *internal* indication that firmware has assigned a peer ID, but the source inspected does not expose a supported completion callback to `wma_vdev_self_peer_create()` or MLME. Polling private peer fields or adding a cross-layer callback would introduce new synchronization and teardown obligations. Also, an unmap event is not necessarily a safe-to-free signal for arbitrary in-flight management TX DMA; it only updates peer mapping/refcount state and may participate in the configured unmap-confirm protocol.
+
+**Decision:** do not implement a monitor peer-ready poll or callback yet. First establish the exact active datapath implementation and peer-map event route for this target build (legacy OL_TXRX vs newer DP), then define how MGMT_TXRX submissions are blocked until mapping exists and drained before peer deletion. This remains a source-level finding; runtime firmware behavior has not been tested.
+
+No kernel source or device settings changed.
