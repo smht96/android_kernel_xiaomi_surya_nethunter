@@ -643,3 +643,19 @@ This closes the most obvious HDD-level alternatives for the missing creation cal
 The detach-side expectation remains important: WMA classifies monitor vdevs as self-peer users and calls `wma_remove_peer()` on detach. That removal expects a corresponding peer count and object-manager peer; otherwise it returns an error and may trigger recovery.
 
 No kernel source files have been changed.
+
+
+### Stage 1 follow-up — WMA post-vdev-create path does not close the peer gap
+
+The WMA create/setup helpers were checked directly:
+
+- `wma_post_vdev_create_setup()` records the WMA vdev reference, marks the interface active, copies the vdev type/subtype, and applies per-vdev configuration. Its complete body contains no call to `wma_vdev_self_peer_create()` and no direct `wma_create_peer()` call.
+- `wma_vdev_self_peer_create()` remains a separate helper. The MLME wrapper `mlme_vdev_self_peer_create()` simply forwards to it; the monitor operation table inspected earlier does not wire that wrapper into monitor start/up.
+- The generic WMA pre-vdev-start helper `wma_pre_vdev_start_setup()` does create a peer, but it is driven by the BSS-start path and derives the peer MAC from the BSS parameters. The monitor start path inspected earlier is a different channel-switch flow and does not call this helper.
+- The normal vdev create setup and monitor start paths therefore do not provide evidence of monitor self-peer creation. The teardown path still classifies monitor vdevs as self-peer users and attempts to remove that peer.
+
+**Updated conclusion:** we have now ruled out the obvious WMA post-create setup and normal BSS pre-start helpers as the missing monitor peer-creation step. The call site remains unidentified in the inspected source paths. This is enough to keep MGMT_TXRX integration blocked; it is not enough to assert that every possible indirect or target-specific creation path in the entire repository has been excluded.
+
+Next source milestone is to inspect the remaining generic vdev lifecycle registration/callback chain and verify whether any external target-interface callback invokes the self-peer helper. If no such path exists, the rework must design and test a complete monitor peer lifecycle before any management-frame injection work proceeds.
+
+No kernel source files have been changed.
