@@ -121,8 +121,19 @@ enum mgmt_txrx_desc_state {
  * @state:             enum mgmt_txrx_desc_state, pool-lock protected
  * @submitting:        ACTIVE but mgmt_tx_send() has not returned
  *                     yet; synthetic (vdev-drain / closed-pool)
- *                     claims must reject it, a firmware claim may
- *                     still win. Pool-lock protected.
+ *                     claims must reject it. Pool-lock protected.
+ * @send_started:      submitter has verified this incarnation
+ *                     and is about to enter mgmt_tx_send(), the
+ *                     first point at which the desc_id can reach
+ *                     firmware (sole send op is WMI-only, HTT
+ *                     fail-closed). A firmware claim while
+ *                     @submitting && !@send_started is therefore
+ *                     provably a duplicate/stale completion for
+ *                     a previous incarnation and must be
+ *                     rejected, or it would free the new
+ *                     incarnation's nbuf/context before the
+ *                     submitter sends them. Pool-lock protected;
+ *                     reset on get/put/claim/init.
  * @submit_seq:        incarnation counter, bumped by desc_get;
  *                     lets the submitter clear @submitting and
  *                     retire on synchronous submission failure
@@ -143,6 +154,7 @@ struct mgmt_txrx_desc_elem_t {
 	uint8_t vdev_id;
 	enum mgmt_txrx_desc_state state;
 	bool submitting;
+	bool send_started;
 	uint32_t submit_seq;
 };
 
@@ -192,8 +204,24 @@ struct mgmt_txrx_desc_elem_t {
  * @fetch_drained:        signalled (wake-all) when fetch_refs
  *                        reaches zero; reset by deinit under the
  *                        pool lock before waiting (only waiter)
- * @wakelock_held:        runtime-PM/wakelock transition flag;
- *                        acquire/release only on its edges
+ * @wakelock_held:        desired runtime-PM/wakelock state:
+ *                        true while any descriptor is
+ *                        outstanding. Pool-lock protected.
+ * @wakelock_pm_applied:  state actually applied to the
+ *                        runtime-PM lock/wakelock by
+ *                        mgmt_txrx_pool_wakelock_sync();
+ *                        claimed under both locks before the
+ *                        PM calls, which run under
+ *                        @wakelock_pm_lock only.
+ * @wakelock_pm_lock:     serializes PM/wakelock transition
+ *                        application (prevent/allow, timeout
+ *                        acquire/relax) against rechecking
+ *                        @wakelock_held, so a delayed allow
+ *                        can never overtake a newer prevent.
+ *                        Lock order: wakelock_pm_lock ->
+ *                        desc_pool_lock (brief recheck only);
+ *                        never the reverse, and desc_pool_lock
+ *                        is never held across a PM call.
  */
 struct mgmt_desc_pool_t {
 	qdf_list_t free_list;
@@ -209,6 +237,8 @@ struct mgmt_desc_pool_t {
 	uint32_t fetch_refs;
 	qdf_event_t fetch_drained;
 	bool wakelock_held;
+	bool wakelock_pm_applied;
+	qdf_spinlock_t wakelock_pm_lock;
 };
 
 /**
@@ -432,6 +462,25 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 			void *context, uint32_t *submit_seq);
 
 /*
+ * Mark send_started immediately before entering mgmt_tx_send(),
+ * atomically verifying under the pool lock that the descriptor
+ * is still the caller's ACTIVE submitting incarnation
+ * (submit_seq match). Until this returns true, firmware claims
+ * reject the descriptor: no legitimate completion can exist
+ * before the desc_id enters the WMI command inside the send
+ * path, so an earlier claim can only be a duplicate/stale
+ * completion for a previous incarnation. Returns false if the
+ * incarnation was already claimed/retired/reallocated; the
+ * submitter must then not call mgmt_tx_send() at all (the claim
+ * winner owns nbuf/context/peer reference) and must report
+ * success-equivalent, exactly as for a claim that won during a
+ * failed send. Caller must hold a pool lifetime reference.
+ */
+bool wlan_mgmt_txrx_desc_mark_send_started(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id, uint32_t submit_seq);
+
+/*
  * desc_get publishes the descriptor ACTIVE with submitting set,
  * before mgmt_tx_send() runs. On send success the submitter
  * must call this once the send call returns (the helper path
@@ -488,11 +537,17 @@ void wlan_mgmt_txrx_desc_put(
 			uint32_t desc_id);
 
 /*
- * Single-winner completion claim: under desc_pool_lock, succeeds
- * only for an ACTIVE descriptor; transitions it to COMPLETING
- * and snapshots contents for lock-free callback execution by the
- * winner. Caller must hold a pool lifetime reference, which the
- * snapshot then owns until retire.
+ * Single-winner firmware completion claim: under desc_pool_lock,
+ * succeeds only for an ACTIVE descriptor whose send has started
+ * (or already returned); a still-submitting descriptor with
+ * send_started clear is rejected, because no legitimate
+ * completion can precede the desc_id entering the WMI command
+ * in the send path -- such a claim is a duplicate/stale
+ * completion for a previous incarnation and must not free this
+ * incarnation's nbuf/context before it is sent. Transitions to
+ * COMPLETING and snapshots contents for lock-free callback
+ * execution by the winner. Caller must hold a pool lifetime
+ * reference, which the snapshot then owns until retire.
  */
 QDF_STATUS wlan_mgmt_txrx_desc_claim(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,

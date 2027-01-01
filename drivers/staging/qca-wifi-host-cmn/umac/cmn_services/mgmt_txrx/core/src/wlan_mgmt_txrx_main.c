@@ -536,6 +536,8 @@ QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 					MGMT_DESC_POOL_MAX);
 	qdf_spinlock_create(
 		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	qdf_spinlock_create(
+		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_pm_lock);
 	qdf_event_create(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 	qdf_event_create(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_drained);
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined = 0;
@@ -546,6 +548,7 @@ QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.closers = 0;
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_refs = 0;
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held = false;
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_pm_applied = false;
 
 	for (i = 0; i < MGMT_DESC_POOL_MAX; i++) {
 		struct mgmt_txrx_desc_elem_t *desc =
@@ -560,6 +563,7 @@ QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 		desc->context = NULL;
 		desc->vdev_id = WLAN_UMAC_VDEV_ID_MAX;
 		desc->submitting = false;
+		desc->send_started = false;
 		desc->submit_seq = 0;
 		if (mgmt_txrx_desc_id_quarantined(
 			wlan_objmgr_pdev_get_pdev_id(mgmt_txrx_pdev_ctx->pdev),
@@ -688,6 +692,14 @@ void wlan_mgmt_txrx_desc_pool_deinit(
 
 	qdf_event_destroy(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 	qdf_event_destroy(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_drained);
+	/*
+	 * No wakelock sync can be in flight here: every sync caller
+	 * (desc_get, desc_put, desc_put_submitting) holds a pool
+	 * lifetime or fetch reference, and both drains above waited
+	 * for those to reach zero.
+	 */
+	qdf_spinlock_destroy(
+		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_pm_lock);
 	qdf_spinlock_destroy(
 		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 }
@@ -703,19 +715,21 @@ static void mgmt_txrx_desc_clear_locked(struct mgmt_txrx_desc_elem_t *desc)
 	desc->tx_ota_cmpl_cb = NULL;
 	desc->vdev_id = WLAN_UMAC_VDEV_ID_MAX;
 	desc->submitting = false;
+	desc->send_started = false;
 }
 
 /*
  * Caller holds desc_pool_lock. Returns true exactly once, on
- * the wakelock_held true->false transition when no descriptor
- * remains outstanding (all FREE or QUARANTINED); the caller
- * must then run mgmt_txrx_pool_wakelock_release() after
- * dropping the lock. Repeated retirement at zero pending (e.g.
- * every descriptor quarantined) must not repeatedly allow
- * suspend / relax, and every path that can make the last
- * descriptor non-outstanding -- desc_put, desc_put_submitting
- * and the desc_get corruption quarantine -- must check here,
- * or the runtime-PM prevent leaks.
+ * the wakelock_held (desired state) true->false transition
+ * when no descriptor remains outstanding (all FREE or
+ * QUARANTINED); the caller must then run
+ * mgmt_txrx_pool_wakelock_sync() after dropping the lock.
+ * Repeated retirement at zero pending (e.g. every descriptor
+ * quarantined) must not repeatedly allow suspend / relax, and
+ * every path that can make the last descriptor
+ * non-outstanding -- desc_put, desc_put_submitting and the
+ * desc_get corruption quarantine -- must check here, or the
+ * runtime-PM prevent leaks.
  */
 static bool mgmt_txrx_pool_wakelock_release_locked(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
@@ -730,13 +744,79 @@ static bool mgmt_txrx_pool_wakelock_release_locked(
 	return false;
 }
 
-static void mgmt_txrx_pool_wakelock_release(
+/*
+ * Apply the desired wakelock_held state to the runtime-PM lock
+ * and wakelock, serialized by wakelock_pm_lock. Caller must
+ * not hold desc_pool_lock (lock order is wakelock_pm_lock ->
+ * desc_pool_lock for the brief recheck below, never reverse)
+ * and must hold a pool lifetime/fetch reference.
+ *
+ * Why this exists: applying transitions after dropping the
+ * pool lock, as the edge detector alone did, lets a delayed
+ * allow/relax overtake a newer submission -- the new
+ * prevent_suspend no-ops because the HIF runtime lock is still
+ * active, then the delayed allow clears it, leaving
+ * wakelock_held=true with protection off. Here the applier
+ * rechecks desired vs applied under both locks and claims the
+ * transition before making the PM calls, still holding
+ * wakelock_pm_lock, so appliers are totally ordered: a stale
+ * release applier either runs before the new submission sets
+ * wakelock_held (its allow completes, the later prevent really
+ * activates) or after (it observes desired=true and does not
+ * allow/relax). The timeout acquire is likewise inside the
+ * serialization, or a delayed relax could clear a newer
+ * submission's timeout; it is refreshed on every sync that
+ * observes desired=true, and skipped if the frame already
+ * retired before this sync ran.
+ *
+ * A mutex cannot be used: sleepability is not proven for every
+ * retire path (desc_put is reachable from the HTT ack
+ * completion handler, a DP callback that may run in softirq,
+ * as well as WMI completion and synthetic retirement). The PM
+ * calls are atomic-safe: on SNOC (surya) prevent/allow are
+ * no-op stubs (FEATURE_RUNTIME_PM is PCI-only in Kbuild); the
+ * PCI implementation itself calls them under spin_lock_bh,
+ * including from its timer callback, over async
+ * pm_runtime_get()/pm_runtime_put_autosuspend(). The timeout
+ * acquire is pm_wakeup_ws_event() and the relax is
+ * __pm_relax() plus host-diag logging whose allocation is
+ * atomic-aware (qdf_mem_malloc_flags, dev_alloc_skb,
+ * MSG_DONTWAIT netlink) and which desc_put already invoked
+ * from the same potentially atomic contexts. desc_pool_lock
+ * is never held across these calls.
+ */
+static void mgmt_txrx_pool_wakelock_sync(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
-	qdf_runtime_pm_allow_suspend(
-		&mgmt_txrx_pdev_ctx->wakelock_tx_runtime_cmp);
-	qdf_wake_lock_release(&mgmt_txrx_pdev_ctx->wakelock_tx_cmp,
-			      MGMT_TXRX_WAKELOCK_REASON_TX_CMP);
+	bool desired;
+	bool applied;
+
+	qdf_spin_lock_bh(
+		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_pm_lock);
+	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	desired = mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held;
+	applied = mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_pm_applied;
+	if (desired != applied)
+		mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_pm_applied =
+			desired;
+	qdf_spin_unlock_bh(
+		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+
+	if (desired) {
+		qdf_wake_lock_timeout_acquire(
+			&mgmt_txrx_pdev_ctx->wakelock_tx_cmp,
+			MGMT_TXRX_WAKELOCK_TIMEOUT_TX_CMP);
+		if (!applied)
+			qdf_runtime_pm_prevent_suspend(
+				&mgmt_txrx_pdev_ctx->wakelock_tx_runtime_cmp);
+	} else if (applied) {
+		qdf_runtime_pm_allow_suspend(
+			&mgmt_txrx_pdev_ctx->wakelock_tx_runtime_cmp);
+		qdf_wake_lock_release(&mgmt_txrx_pdev_ctx->wakelock_tx_cmp,
+				      MGMT_TXRX_WAKELOCK_REASON_TX_CMP);
+	}
+	qdf_spin_unlock_bh(
+		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_pm_lock);
 }
 
 struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
@@ -751,7 +831,6 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 	QDF_STATUS status;
 	qdf_list_node_t *desc_node;
 	struct mgmt_txrx_desc_elem_t *mgmt_txrx_desc;
-	bool acquire_wakelock = false;
 	bool release_wakelock = false;
 
 	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
@@ -805,6 +884,7 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 		qdf_spin_unlock_bh(&mgmt_txrx_quarantine_lock);
 		mgmt_txrx_desc->state = MGMT_TXRX_DESC_QUARANTINED;
 		mgmt_txrx_desc->submitting = false;
+		mgmt_txrx_desc->send_started = false;
 		mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined++;
 		release_wakelock =
 			mgmt_txrx_pool_wakelock_release_locked(
@@ -812,7 +892,7 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 		qdf_spin_unlock_bh(
 			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 		if (release_wakelock)
-			mgmt_txrx_pool_wakelock_release(mgmt_txrx_pdev_ctx);
+			mgmt_txrx_pool_wakelock_sync(mgmt_txrx_pdev_ctx);
 		return NULL;
 	}
 
@@ -830,38 +910,64 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 	mgmt_txrx_desc->context = context;
 	/*
 	 * Published ACTIVE before mgmt_tx_send() runs, so mark it
-	 * submitting: synthetic claims must not retire it while
-	 * firmware ownership is still unproven. The submitter
-	 * clears this via wlan_mgmt_txrx_desc_submitted() once
-	 * the send returns; submit_seq identifies this
-	 * incarnation for that clear.
+	 * submitting with send_started clear: synthetic claims
+	 * must not retire it while firmware ownership is still
+	 * unproven, and firmware claims must reject it until the
+	 * submitter marks send_started immediately before the
+	 * send (no legitimate completion can precede that). The
+	 * submitter clears submitting via
+	 * wlan_mgmt_txrx_desc_submitted() once the send returns;
+	 * submit_seq identifies this incarnation for both.
 	 */
 	mgmt_txrx_desc->submitting = true;
+	mgmt_txrx_desc->send_started = false;
 	mgmt_txrx_desc->submit_seq++;
 	if (submit_seq)
 		*submit_seq = mgmt_txrx_desc->submit_seq;
 	mgmt_txrx_desc->state = MGMT_TXRX_DESC_ACTIVE;
-	if (!mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held) {
-		mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held = true;
-		acquire_wakelock = true;
-	}
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held = true;
 
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
 	/*
-	 * Acquire the wakelock when there are pending mgmt tx
-	 * frames. The timeout acquire is refreshed on every
-	 * submission (idempotent in the PM core); the runtime-PM
-	 * prevent is taken only on the held-flag transition so
-	 * it stays balanced with the single release in desc_put.
+	 * Apply/refresh wakelock + runtime-PM protection under
+	 * the PM transition serialization, after dropping the
+	 * pool lock: timeout acquire on every submission,
+	 * prevent only on the applied-state transition, and
+	 * neither if this frame already retired (desired state
+	 * back to false) before the sync ran.
 	 */
-	qdf_wake_lock_timeout_acquire(&mgmt_txrx_pdev_ctx->wakelock_tx_cmp,
-				      MGMT_TXRX_WAKELOCK_TIMEOUT_TX_CMP);
-	if (acquire_wakelock)
-		qdf_runtime_pm_prevent_suspend(
-			&mgmt_txrx_pdev_ctx->wakelock_tx_runtime_cmp);
+	mgmt_txrx_pool_wakelock_sync(mgmt_txrx_pdev_ctx);
 
 	return mgmt_txrx_desc;
+}
+
+bool wlan_mgmt_txrx_desc_mark_send_started(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id, uint32_t submit_seq)
+{
+	struct mgmt_txrx_desc_elem_t *desc;
+	bool started = false;
+
+	if (!mgmt_txrx_pdev_ctx || desc_id >= MGMT_DESC_POOL_MAX)
+		return false;
+
+	desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
+	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	/*
+	 * Only the submitting incarnation may open the firmware
+	 * claim gate, and only once: a state/sequence mismatch
+	 * means a claim already owns (or owned) this incarnation,
+	 * so the caller must not enter mgmt_tx_send() with an
+	 * nbuf/context the claim winner may already have freed.
+	 */
+	if (desc->state == MGMT_TXRX_DESC_ACTIVE && desc->submitting &&
+	    !desc->send_started && desc->submit_seq == submit_seq) {
+		desc->send_started = true;
+		started = true;
+	}
+	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	return started;
 }
 
 void wlan_mgmt_txrx_desc_submitted(
@@ -950,7 +1056,7 @@ void wlan_mgmt_txrx_desc_put(
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
 	if (release_wakelock)
-		mgmt_txrx_pool_wakelock_release(mgmt_txrx_pdev_ctx);
+		mgmt_txrx_pool_wakelock_sync(mgmt_txrx_pdev_ctx);
 }
 
 bool wlan_mgmt_txrx_desc_put_submitting(
@@ -1001,7 +1107,7 @@ bool wlan_mgmt_txrx_desc_put_submitting(
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
 	if (release_wakelock)
-		mgmt_txrx_pool_wakelock_release(mgmt_txrx_pdev_ctx);
+		mgmt_txrx_pool_wakelock_sync(mgmt_txrx_pdev_ctx);
 	return true;
 }
 
@@ -1012,6 +1118,7 @@ static void mgmt_txrx_desc_snapshot_locked(
 {
 	desc->state = MGMT_TXRX_DESC_COMPLETING;
 	desc->submitting = false;
+	desc->send_started = false;
 	snapshot->desc_id = desc->desc_id;
 	snapshot->tx_dwnld_cmpl_cb = desc->tx_dwnld_cmpl_cb;
 	snapshot->tx_ota_cmpl_cb = desc->tx_ota_cmpl_cb;
@@ -1042,11 +1149,19 @@ static QDF_STATUS mgmt_txrx_desc_claim_internal(
 	 * Synthetic claims (reject_submitting) must not retire a
 	 * descriptor whose mgmt_tx_send() has not returned: the
 	 * submitter may still hand it to firmware. A firmware
-	 * claim proves ownership, so it accepts submitting
-	 * descriptors (completion can race the send return).
+	 * claim accepts a submitting descriptor only once
+	 * send_started is set (completion can race the send
+	 * return): before that the desc_id cannot have entered
+	 * the WMI command in the sole, WMI-only send path (HTT
+	 * is fail-closed), so no legitimate completion exists
+	 * yet and the claim can only be a duplicate/stale
+	 * completion for a previous incarnation. Rejecting it
+	 * keeps it from freeing this incarnation's nbuf/context
+	 * before the submitter sends them.
 	 */
 	if (desc->state != MGMT_TXRX_DESC_ACTIVE ||
-	    (reject_submitting && desc->submitting) ||
+	    (desc->submitting &&
+	     (reject_submitting || !desc->send_started)) ||
 	    (match_vdev && (desc->vdev != match_vdev ||
 			    desc->vdev_id != wlan_vdev_get_id(match_vdev)))) {
 		qdf_spin_unlock_bh(

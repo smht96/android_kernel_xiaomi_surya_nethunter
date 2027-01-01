@@ -461,6 +461,31 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 		goto submit_failed;
 	}
 
+	/*
+	 * Open the firmware-claim gate immediately before the
+	 * send, verifying this incarnation is still ACTIVE and
+	 * submitting. Until here a firmware claim is rejected as
+	 * a duplicate/stale completion for a previous incarnation
+	 * (the desc_id cannot have reached firmware yet: the sole
+	 * send op is WMI-only, HTT fail-closed), so it cannot free
+	 * buf/context out from under this submission. If the
+	 * incarnation was nevertheless already claimed, the claim
+	 * winner owns buf, context and the descriptor's peer
+	 * reference: do not enter the send with freed state, do
+	 * not release the peer reference, and report
+	 * success-equivalent so callers (helper reservation,
+	 * P2P, WMA) do not free what the winner's callback frees
+	 * -- the same H8 contract as a claim during a failed send
+	 * below.
+	 */
+	if (!wlan_mgmt_txrx_desc_mark_send_started(txrx_ctx, desc_id,
+						   submit_seq)) {
+		mgmt_txrx_err("desc %u claimed before send started, completion owns it",
+			      desc_id);
+		wlan_mgmt_txrx_ctx_put(txrx_ctx);
+		return QDF_STATUS_SUCCESS;
+	}
+
 	if (psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.mgmt_tx_send(
 			vdev, buf, desc_id, mgmt_tx_params)) {
 		mgmt_txrx_err("Mgmt send fail for peer %pK psoc %pK pdev: %pK",

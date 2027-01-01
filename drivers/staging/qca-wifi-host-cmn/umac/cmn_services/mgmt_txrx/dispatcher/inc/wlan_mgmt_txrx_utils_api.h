@@ -894,9 +894,12 @@ QDF_STATUS wlan_mgmt_txrx_deinit(void);
  * callback sequence releases them; the caller must not free or
  * reuse either. That includes the case where the southbound
  * send reports synchronous failure but a firmware completion
- * already claimed the descriptor during the send: ownership
- * has transferred to the claim winner, so success is reported
- * rather than an error that would double-free. On error the
+ * already claimed the descriptor during the send, and the
+ * defensive case where the incarnation was already claimed
+ * before the send started (the send is then not entered at
+ * all): ownership has transferred to the claim winner, so
+ * success is reported rather than an error that would
+ * double-free. On error the
  * descriptor was retired synchronously before any claim, no
  * callback will run for this submission, and the caller
  * retains @buf/@context and must free them. This relies on

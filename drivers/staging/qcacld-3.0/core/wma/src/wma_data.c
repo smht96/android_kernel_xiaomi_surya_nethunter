@@ -2866,6 +2866,17 @@ QDF_STATUS wma_tx_packet(void *wma_context, void *tx_frame, uint16_t frmLen,
 		peer = wlan_objmgr_get_peer(psoc, pdev_id, mac_addr,
 					WLAN_MGMT_NB_ID);
 	}
+	if (!peer) {
+		/*
+		 * Neither address resolves to a peer. Do not call
+		 * mgmt_frame_tx (it would only reject the NULL peer)
+		 * or peer_release_ref (it asserts on NULL): this
+		 * caller still owns tx_frame and frees it once.
+		 */
+		WMA_LOGE("%s: no peer for mgmt tx", __func__);
+		qdf_nbuf_free((qdf_nbuf_t)tx_frame);
+		goto error;
+	}
 
 	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, wma_handle->mac_context,
 					      (qdf_nbuf_t)tx_frame, NULL,
@@ -2875,29 +2886,18 @@ QDF_STATUS wma_tx_packet(void *wma_context, void *tx_frame, uint16_t frmLen,
 
 	wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 	if (status != QDF_STATUS_SUCCESS) {
+		/*
+		 * Caller retains tx_frame on error and frees it
+		 * exactly once here. The download callback is not
+		 * invoked for it: doing so with
+		 * WMA_TX_FRAME_BUFFER_FREE would free it a second
+		 * time. (A former second if (status) block below
+		 * this one was unreachable -- QDF_STATUS_SUCCESS
+		 * is 0 and every error already went to error --
+		 * and has been removed.)
+		 */
 		WMA_LOGE("%s: mgmt tx failed", __func__);
 		qdf_nbuf_free((qdf_nbuf_t)tx_frame);
-		goto error;
-	}
-
-	/*
-	 * Failed to send Tx Mgmt Frame
-	 */
-	if (status) {
-	/* Call Download Cb so that umac can free the buffer */
-		uint32_t rem;
-
-		if (tx_frm_download_comp_cb)
-			tx_frm_download_comp_cb(wma_handle->mac_context,
-						tx_frame,
-						WMA_TX_FRAME_BUFFER_FREE);
-		rem = qdf_do_div_rem(wma_handle->tx_fail_cnt,
-				     MAX_PRINT_FAILURE_CNT);
-		if (!rem)
-			WMA_LOGE("%s: Failed to send Mgmt Frame", __func__);
-		else
-			WMA_LOGD("%s: Failed to send Mgmt Frame", __func__);
-		wma_handle->tx_fail_cnt++;
 		goto error;
 	}
 
