@@ -47,18 +47,33 @@ static QDF_STATUS mlme_mgmt_tx_helper_state_init(
 		return status;
 
 	status = qdf_event_create(&vdev_mlme->mgmt_tx_helper_idle);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		qdf_spinlock_destroy(&vdev_mlme->mgmt_tx_helper_lock);
-		return status;
-	}
+	if (QDF_IS_STATUS_ERROR(status))
+		goto destroy_lock;
+
+	status = qdf_event_create(&vdev_mlme->mgmt_tx_helper_ready);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto destroy_idle;
+
+	status = qdf_event_create(&vdev_mlme->mgmt_tx_helper_stopped);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto destroy_ready;
 
 	qdf_atomic_init(&vdev_mlme->mgmt_tx_helper_inflight);
 	qdf_atomic_set(&vdev_mlme->mgmt_tx_helper_inflight, 0);
 	vdev_mlme->mgmt_tx_helper_closing = false;
 	vdev_mlme->mgmt_tx_helper_initialized = true;
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+	qdf_event_set(&vdev_mlme->mgmt_tx_helper_stopped);
 
 	return QDF_STATUS_SUCCESS;
+
+destroy_ready:
+	qdf_event_destroy(&vdev_mlme->mgmt_tx_helper_ready);
+destroy_idle:
+	qdf_event_destroy(&vdev_mlme->mgmt_tx_helper_idle);
+destroy_lock:
+	qdf_spinlock_destroy(&vdev_mlme->mgmt_tx_helper_lock);
+	return status;
 }
 
 static void mlme_mgmt_tx_helper_state_deinit(
@@ -67,6 +82,8 @@ static void mlme_mgmt_tx_helper_state_deinit(
 	if (!vdev_mlme->mgmt_tx_helper_initialized)
 		return;
 
+	qdf_event_destroy(&vdev_mlme->mgmt_tx_helper_stopped);
+	qdf_event_destroy(&vdev_mlme->mgmt_tx_helper_ready);
 	qdf_event_destroy(&vdev_mlme->mgmt_tx_helper_idle);
 	qdf_spinlock_destroy(&vdev_mlme->mgmt_tx_helper_lock);
 	vdev_mlme->mgmt_tx_helper_initialized = false;
@@ -115,6 +132,115 @@ void wlan_vdev_mgmt_tx_helper_tx_complete(struct wlan_objmgr_vdev *vdev)
 
 	if (qdf_atomic_dec_and_test(&vdev_mlme->mgmt_tx_helper_inflight))
 		qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+}
+
+void wlan_vdev_mgmt_tx_helper_mark_ready(struct wlan_objmgr_vdev *vdev)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (vdev_mlme && vdev_mlme->mgmt_tx_helper_initialized)
+		qdf_event_set(&vdev_mlme->mgmt_tx_helper_ready);
+}
+
+void wlan_vdev_mgmt_tx_helper_mark_stopped(struct wlan_objmgr_vdev *vdev)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return;
+
+	qdf_event_set(&vdev_mlme->mgmt_tx_helper_ready);
+	qdf_event_set(&vdev_mlme->mgmt_tx_helper_stopped);
+}
+
+QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
+		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+	QDF_STATUS status;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return QDF_STATUS_E_INVAL;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return QDF_STATUS_E_FAILURE;
+
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	if (vdev_mlme->mgmt_tx_helper_closing) {
+		qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+		return QDF_STATUS_E_CANCELED;
+	}
+	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_ready);
+	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+
+	status = wlan_vdev_mlme_sm_deliver_evt(vdev, WLAN_VDEV_SM_EV_START,
+					       0, NULL);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	status = qdf_wait_for_event_completion(&vdev_mlme->mgmt_tx_helper_ready,
+					       timeout_ms);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	if (vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_START ||
+	    vdev->vdev_mlme.mlme_substate !=
+					WLAN_VDEV_SS_START_CONN_PROGRESS)
+		return QDF_STATUS_E_FAILURE;
+
+	return QDF_STATUS_SUCCESS;
+}
+
+QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
+		struct wlan_objmgr_vdev *vdev, uint32_t tx_timeout_ms,
+		uint32_t stop_timeout_ms)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+	QDF_STATUS status;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return QDF_STATUS_E_INVAL;
+
+	status = wlan_vdev_mgmt_tx_helper_close_and_wait(vdev, tx_timeout_ms);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
+		return QDF_STATUS_SUCCESS;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return QDF_STATUS_E_FAILURE;
+
+	if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
+	    vdev->vdev_mlme.mlme_substate ==
+					WLAN_VDEV_SS_START_CONN_PROGRESS) {
+		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		status = wlan_vdev_mlme_sm_deliver_evt(
+				vdev, WLAN_VDEV_SM_EV_CONNECTION_FAIL, 0, NULL);
+		if (QDF_IS_STATUS_ERROR(status))
+			return status;
+	} else if (vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_STOP) {
+		return QDF_STATUS_E_BUSY;
+	}
+
+	status = qdf_wait_for_event_completion(&vdev_mlme->mgmt_tx_helper_stopped,
+					       stop_timeout_ms);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	return vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT ?
+		QDF_STATUS_SUCCESS : QDF_STATUS_E_FAILURE;
 }
 
 QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
