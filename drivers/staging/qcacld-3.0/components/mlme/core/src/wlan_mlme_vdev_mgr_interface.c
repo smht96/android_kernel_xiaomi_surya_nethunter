@@ -25,6 +25,7 @@
 #include "lim_types.h"
 #include <include/wlan_mlme_cmn.h>
 #include <../../core/src/vdev_mgr_ops.h>
+#include <../../core/src/vdev_mlme_sm.h>
 #include "wlan_psoc_mlme_api.h"
 #include "wlan_crypto_global_api.h"
 
@@ -1395,9 +1396,9 @@ static QDF_STATUS mgmt_tx_helper_stop_continue(
 				struct vdev_mlme_obj *vdev_mlme,
 				uint16_t data_len, void *data)
 {
-	return wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
-					     WLAN_VDEV_SM_EV_MLME_DOWN_REQ,
-					     data_len, data);
+	return mlme_vdev_sm_deliver_event(vdev_mlme,
+						 WLAN_VDEV_SM_EV_MLME_DOWN_REQ,
+						 data_len, data);
 }
 
 static QDF_STATUS mgmt_tx_helper_down_send(struct vdev_mlme_obj *vdev_mlme,
