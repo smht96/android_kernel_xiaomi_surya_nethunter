@@ -19746,7 +19746,9 @@ static void csr_update_score_params(struct mac_context *mac_ctx,
 uint8_t csr_get_roam_enabled_sta_sessionid(struct mac_context *mac_ctx)
 {
 	struct csr_roam_session *session;
+	struct wlan_objmgr_vdev *vdev;
 	uint8_t i;
+	bool is_helper;
 
 	for (i = 0; i < WLAN_MAX_VDEVS; i++) {
 		session = CSR_GET_SESSION(mac_ctx, i);
@@ -19754,6 +19756,15 @@ uint8_t csr_get_roam_enabled_sta_sessionid(struct mac_context *mac_ctx)
 			continue;
 		if (!session->pCurRoamProfile ||
 		    session->pCurRoamProfile->csrPersona != QDF_STA_MODE)
+			continue;
+
+		vdev = wlan_objmgr_get_vdev_by_id_from_psoc(mac_ctx->psoc, i,
+							    WLAN_LEGACY_MAC_ID);
+		if (!vdev)
+			continue;
+		is_helper = wlan_vdev_is_mgmt_tx_helper(vdev);
+		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_MAC_ID);
+		if (is_helper)
 			continue;
 
 		if (MLME_IS_ROAM_INITIALIZED(mac_ctx->psoc, i))
