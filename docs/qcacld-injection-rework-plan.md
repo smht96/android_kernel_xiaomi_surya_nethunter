@@ -1100,3 +1100,20 @@ The WMA monitor-vdev deletion path was inspected from the vdev-delete request th
 **Next evidence required:** inspect the exact vdev-delete request producer and monitor adapter close path, then establish whether another component invokes peer creation indirectly before deletion. If repository-wide call-site evidence remains inconclusive, a narrowly scoped read-only runtime trace of monitor open/close and WMA peer-count/peer-create logs is needed before any source change. Do not trigger monitor teardown merely to test this on the user's daily device.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — HDD monitor deletion and WMA vdev-delete request traced (2027-01-01)
+
+The monitor adapter close path and the exact WMA vdev-delete request route were traced:
+
+- `wlan_hdd_is_session_type_monitor()` returns true only when packet capture is enabled, the conparam is **not** `QDF_GLOBAL_MONITOR_MODE`, and the adapter session type is `QDF_MONITOR_MODE`. The two monitor modes must not be conflated.
+- For that packet-capture monitor case, `wlan_hdd_del_virtual_intf()` calls `wlan_hdd_del_monitor()`. That helper releases the interface address, calls `hdd_stop_adapter()`, then `hdd_close_adapter()`, and reopens the P2P interface. It does not call `hdd_deinit_adapter()` directly.
+- The `QDF_MONITOR_MODE` case in `hdd_stop_adapter()` aborts scans, deregisters TX flow control, checks monitor vdev status, calls `sme_delete_mon_session()`, and calls `hdd_vdev_destroy()`.
+- `hdd_vdev_destroy()` calls `sme_vdev_delete()`, waits for the vdev-destroy completion, and then destroys the object-manager vdev. `sme_vdev_delete()` calls `csr_roam_vdev_delete()`; the PE/LIM message handler `lim_process_vdev_delete()` then calls `wma_vdev_detach()`. This is the exact ordinary HDD-to-WMA delete chain.
+- In global monitor mode, `wlan_hdd_is_session_type_monitor()` deliberately returns false, so the special packet-capture `wlan_hdd_del_monitor()` branch is not selected. The generic virtual-interface deletion branch calls stop, deinit, and close. WMA's explicit monitor DOWN transition in `wma_handle_vdev_detach()` is conditioned separately on `cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE`.
+
+**What this resolves:** the previous teardown finding is not based on an assumed generic close path. Both the packet-capture monitor deletion and global-monitor deletion routes have distinct HDD handling, while the actual vdev delete converges through SME/CSR/LIM to WMA. The WMA detach routine then applies the self-peer deletion predicate to monitor vdevs in either case; the global-monitor conparam only changes the explicit DOWN transition.
+
+**What remains unresolved:** the source still contains a callable `wma_vdev_self_peer_create()` / `mlme_vdev_self_peer_create()` implementation, but the inspected monitor post-create/start hooks do not invoke it. The deletion request is now traced end-to-end, but this does not reveal a corresponding creation call. A repository-wide reference check and exact monitor creation path remain necessary before any proposed lifecycle change. Do not trigger monitor open/close on the user's daily device just to test this.
+
+No kernel source files or device settings were changed.
