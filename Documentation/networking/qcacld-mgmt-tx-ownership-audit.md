@@ -278,3 +278,71 @@ kernel not ready yet); validation is source reasoning plus
 `git diff --check`. Compilation, firmware completion emission,
 monitor RX non-interference, SSR and DMA quiescence remain
 unverified; SNOC `hif_reset_soc` dummy verdict unchanged.
+
+### Review follow-up: ctx_put drain-event lifetime race
+
+`wlan_mgmt_txrx_ctx_put()` decremented `active_users` under
+`desc_pool_lock`, unlocked, and only then called
+`qdf_event_set(users_drained)`. That split was a lifetime race:
+teardown could observe zero users and proceed (up to event/pool
+destruction in deinit) while the old `ctx_put()` had not yet
+touched the event, and a delayed signal could cross a
+close/reopen/close sequence and wake the second teardown while
+a new user was still active.
+
+Fix: the zero-transition `qdf_event_set()` now executes inside
+the same `desc_pool_lock` critical section, immediately after
+the decrement. Safety of signalling under the spinlock is
+proven from source: `qdf_event_set()` (`qdf/linux/src/
+qdf_event.c`) stores `done=true` and calls `complete()`;
+`complete()` (`kernel/sched/completion.c`) is
+`spin_lock_irqsave` on the completion wait lock, a counter
+increment and `__wake_up_locked()` — non-sleeping, no
+allocation, IRQ-safe. QDF itself already calls
+`qdf_event_set()` under a spinlock in
+`qdf_complete_wait_events()`. Lock order is pool lock ->
+completion wait lock; event waiters never hold the pool lock,
+so no reverse ordering exists. `ctx_put()` callers (WMA
+completion, submission, drain, accessors) may run in softirq
+context; `complete()` is safe there and the pool lock is
+already taken with `_bh` variants.
+
+Interleaving analysis (why the reported sequence is now
+impossible): old final user exits -> first close completes ->
+pool reopens -> new user enters -> second close begins -> old
+signal arrives. The signal is no longer a separate step that
+can be delayed: it executes before `ctx_put()` releases the
+pool lock, and close, reopen, reset and detach all require
+that same lock. Hence the signal is totally ordered before
+reopen can even begin; by the time a new user is admitted the
+old signal has already been delivered, and the second close's
+open->closing reset (under the lock) clears it before any
+signal belonging to the second cycle can occur. There is no
+pending old signal left to arrive late. Symmetrically,
+teardown observing zero users under the lock implies the final
+`ctx_put()` critical section — signal included — has already
+completed, so deinit cannot destroy the event under a
+still-signalling user; and the woken teardown must still take
+the pool lock (close_complete/reopen/deinit) before touching
+pool state.
+
+`pool_close_and_drain()` audit: reset only on the
+open->closing transition under the lock; `wait_needed` sampled
+under the lock; if users were already zero while closing, the
+final signal was delivered inside that user's critical section
+before the lock was released, so skipping the wait is correct;
+if users remain, the cycle's signal cannot precede the reset
+(it requires `closing` observed under the lock) and cannot be
+lost. `ctx_detach()` audit: same reset discipline under ctx ->
+pool lock order, `teardown_in_progress` set so the pool never
+reopens; deinit re-enters `pool_close_and_drain()` (closing
+already set, no second reset), waits, then takes the pool lock
+before freeing pool/event/lock — serialized after the final
+`ctx_put()`.
+
+No runnable concurrency test exists in-tree for this protocol
+and no build was authorised for this follow-up; validation is
+the interleaving analysis above plus `git diff --check`.
+Compilation and runtime behaviour remain unverified. DMA
+policy unchanged: orphans/quarantine retained, no timeout
+freeing, SNOC dummy-reset verdict unchanged.
