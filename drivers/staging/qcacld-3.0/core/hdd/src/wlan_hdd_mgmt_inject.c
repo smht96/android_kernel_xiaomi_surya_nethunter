@@ -300,6 +300,16 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 
 	if (!mutex_trylock(&hdd_mgmt_inject.lock))
 		goto drop;
+	if (!cds_is_target_ready()) {
+		/* SSR: firmware helper vdev is gone; never submit stale */
+		if (hdd_mgmt_inject.helper_vdev &&
+		    !hdd_mgmt_inject.teardown_pending) {
+			hdd_mgmt_inject.teardown_pending = true;
+			hdd_mgmt_inject.pending_adapter = NULL;
+			schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
+		}
+		goto drop_locked;
+	}
 	if (atomic_read(&hdd_mgmt_inject.inflight) >=
 	    HDD_MGMT_INJECT_MAX_INFLIGHT)
 		goto drop_locked;
@@ -399,6 +409,17 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 			hdd_mgmt_inject.teardown_pending = true;
 			schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
 		}
+	}
+	mutex_unlock(&hdd_mgmt_inject.lock);
+}
+
+void hdd_mon_mgmt_inject_ssr_invalidate(void)
+{
+	mutex_lock(&hdd_mgmt_inject.lock);
+	hdd_mgmt_inject.pending_adapter = NULL;
+	if (hdd_mgmt_inject.helper_vdev) {
+		hdd_mgmt_inject.teardown_pending = true;
+		schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
 	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }

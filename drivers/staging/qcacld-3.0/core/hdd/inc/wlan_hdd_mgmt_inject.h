@@ -49,6 +49,16 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
  * path. Safe to call when no helper was created.
  */
 void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter);
+
+/**
+ * hdd_mon_mgmt_inject_ssr_invalidate() - invalidate helper on SSR
+ *
+ * Firmware restart destroys the firmware helper vdev while host state
+ * survives. Close TX admission and destroy the stale helper from work
+ * context; the next TX after recovery recreates it. Never submit to
+ * a stale helper vdev id.
+ */
+void hdd_mon_mgmt_inject_ssr_invalidate(void);
 #else
 static inline netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 						   struct net_device *dev)
@@ -58,6 +68,10 @@ static inline netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 }
 
 static inline void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
+{
+}
+
+static inline void hdd_mon_mgmt_inject_ssr_invalidate(void)
 {
 }
 #endif /* FEATURE_MONITOR_MODE_SUPPORT */

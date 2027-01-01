@@ -28,6 +28,7 @@
 #include "epping_main.h"
 #include "osif_sync.h"
 #include "wlan_hdd_main.h"
+#include "wlan_hdd_mgmt_inject.h"
 #include "wlan_hdd_power.h"
 #include "wlan_logging_sock_svc.h"
 #include "wma_api.h"
@@ -872,6 +873,7 @@ static void hdd_soc_recovery_cleanup(void)
 		return;
 	}
 
+	hdd_mon_mgmt_inject_ssr_invalidate();
 	hdd_psoc_shutdown_notify(hdd_ctx);
 }
 
