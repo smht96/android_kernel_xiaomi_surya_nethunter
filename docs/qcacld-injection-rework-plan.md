@@ -1150,3 +1150,18 @@ A focused re-check of the actual callback wiring confirms:
 **Runtime evidence limitation:** the previously attempted debugfs mount was unavailable on the running phone, and the earlier runtime inspection did not expose peer-map state. Do not repeat debugfs mount attempts. A useful runtime check needs an already-available, read-only driver/firmware diagnostic exposing vdev peer state; otherwise request a small read-only diagnostic from the user only after identifying a supported interface. Do not create/delete monitor interfaces solely as a probe on the daily device.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — build manifest confirms the inspected WMA/MLME objects are linked (2027-01-01)
+
+The branch's actual `drivers/staging/qcacld-3.0/Kbuild` manifest was checked to make sure the lifecycle findings were not based on source files that are omitted from the normal module build:
+
+- `WMA_OBJS` explicitly includes `core/wma/src/wma_dev_if.o`, `wma_main.o`, and the other core WMA objects.
+- `MLME_OBJS` explicitly includes `components/mlme/core/src/wlan_mlme_vdev_mgr_interface.o` and `wlan_mlme_main.o`.
+- The common vdev-manager state-machine and target-interface objects are also part of the aggregate object lists.
+
+This confirms that the WMA self-peer constructor and MLME wrapper examined above are part of the normal qcacld module build, rather than dead files excluded by Kbuild. It does **not** establish that a caller exists, nor does it prove which optional feature branches are enabled in the exact installed device build. The earlier GitHub code-search response remains incomplete, so a repository-wide negative call-site claim is still not justified.
+
+**Assessment unchanged:** monitor self-peer creation is still not demonstrated in the visible monitor lifecycle, while teardown expects it. The next source boundary to check is the common vdev-manager state-machine and any target-interface callback that could indirectly invoke the wrapper. Do not add a creation call until that route and firmware peer-map readiness are established.
+
+No kernel source or device settings changed.
