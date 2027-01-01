@@ -32,6 +32,7 @@ static struct vdev_mlme_ops sta_mlme_ops;
 static struct vdev_mlme_ops ap_mlme_ops;
 static struct vdev_mlme_ops mon_mlme_ops;
 static struct mlme_ext_ops ext_ops;
+static struct vdev_mlme_ops mgmt_tx_helper_mlme_ops;
 
 bool mlme_is_vdev_in_beaconning_mode(enum QDF_OPMODE vdev_opmode)
 {
@@ -76,7 +77,9 @@ QDF_STATUS mlme_register_vdev_mgr_ops(struct vdev_mlme_obj *vdev_mlme)
 
 	vdev = vdev_mlme->vdev;
 
-	if (mlme_is_vdev_in_beaconning_mode(vdev->vdev_mlme.vdev_opmode))
+	if (wlan_vdev_is_mgmt_tx_helper(vdev))
+		vdev_mlme->ops = &mgmt_tx_helper_mlme_ops;
+	else if (mlme_is_vdev_in_beaconning_mode(vdev->vdev_mlme.vdev_opmode))
 		vdev_mlme->ops = &ap_mlme_ops;
 	else if (vdev->vdev_mlme.vdev_opmode == QDF_MONITOR_MODE)
 		vdev_mlme->ops = &mon_mlme_ops;
@@ -1355,6 +1358,125 @@ QDF_STATUS vdevmgr_mlme_ext_post_hdl_create(struct vdev_mlme_obj *vdev_mlme)
  * @mlme_vdev_notify_down_complete:     callback to notify VDEV MLME on moving
  *                                      to INIT state
  */
+
+/*
+ * The hidden management TX VDEV is a real STA VDEV, but it is deliberately
+ * parked after firmware START.  It must not enter the legacy STA connection,
+ * BSS-peer, UP, or channel-switch paths.
+ */
+static QDF_STATUS mgmt_tx_helper_start_send(struct vdev_mlme_obj *vdev_mlme,
+					    uint16_t data_len, void *data)
+{
+	return vdev_mgr_start_send(vdev_mlme, false);
+}
+
+static QDF_STATUS mgmt_tx_helper_start_continue(
+				struct vdev_mlme_obj *vdev_mlme,
+				uint16_t data_len, void *data)
+{
+	/* Keep the helper in START_CONN_PROGRESS; never issue VDEV_UP. */
+	return QDF_STATUS_SUCCESS;
+}
+
+static QDF_STATUS mgmt_tx_helper_start_req_failed(
+				struct vdev_mlme_obj *vdev_mlme,
+				uint16_t data_len, void *data)
+{
+	return QDF_STATUS_SUCCESS;
+}
+
+static QDF_STATUS mgmt_tx_helper_stop_send(struct vdev_mlme_obj *vdev_mlme,
+					   uint16_t data_len, void *data)
+{
+	return vdev_mgr_stop_send(vdev_mlme);
+}
+
+static QDF_STATUS mgmt_tx_helper_stop_continue(
+				struct vdev_mlme_obj *vdev_mlme,
+				uint16_t data_len, void *data)
+{
+	return wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+					     WLAN_VDEV_SM_EV_MLME_DOWN_REQ,
+					     data_len, data);
+}
+
+static QDF_STATUS mgmt_tx_helper_down_send(struct vdev_mlme_obj *vdev_mlme,
+					   uint16_t data_len, void *data)
+{
+	QDF_STATUS status;
+
+	status = vdev_mgr_down_send(vdev_mlme);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		mlme_err("mgmt TX helper VDEV_DOWN send failed: %d", status);
+		wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+					      WLAN_VDEV_SM_EV_DOWN_FAIL,
+					      data_len, data);
+	} else {
+		/*
+		 * VDEV_DOWN has no response event in this target path.  The
+		 * synchronous DELETE response remains the firmware teardown
+		 * confirmation; this event only advances the host MLME SM.
+		 */
+		wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+					      WLAN_VDEV_SM_EV_DOWN_COMPLETE,
+					      data_len, data);
+	}
+
+	return QDF_STATUS_SUCCESS;
+}
+
+static QDF_STATUS mgmt_tx_helper_notify_down_complete(
+				struct vdev_mlme_obj *vdev_mlme,
+				uint16_t data_len, void *data)
+{
+	return QDF_STATUS_SUCCESS;
+}
+
+static QDF_STATUS mgmt_tx_helper_ext_start_rsp(
+				struct vdev_mlme_obj *vdev_mlme,
+				struct vdev_start_response *rsp)
+{
+	enum wlan_vdev_sm_evt event;
+
+	if (!rsp)
+		return QDF_STATUS_E_INVAL;
+
+	event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
+		WLAN_VDEV_SM_EV_START_RESP :
+		WLAN_VDEV_SM_EV_START_REQ_FAIL;
+
+	return wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev, event,
+					     sizeof(*rsp), rsp);
+}
+
+static QDF_STATUS mgmt_tx_helper_ext_stop_rsp(
+				struct vdev_mlme_obj *vdev_mlme,
+				struct vdev_stop_response *rsp)
+{
+	enum wlan_vdev_sm_evt event;
+
+	if (!rsp)
+		return QDF_STATUS_E_INVAL;
+
+	event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
+		WLAN_VDEV_SM_EV_STOP_RESP : WLAN_VDEV_SM_EV_STOP_FAIL;
+
+	return wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev, event,
+					     sizeof(*rsp), rsp);
+}
+
+static struct vdev_mlme_ops mgmt_tx_helper_mlme_ops = {
+	.mlme_vdev_start_send = mgmt_tx_helper_start_send,
+	.mlme_vdev_start_continue = mgmt_tx_helper_start_continue,
+	.mlme_vdev_start_req_failed = mgmt_tx_helper_start_req_failed,
+	.mlme_vdev_stop_send = mgmt_tx_helper_stop_send,
+	.mlme_vdev_stop_continue = mgmt_tx_helper_stop_continue,
+	.mlme_vdev_down_send = mgmt_tx_helper_down_send,
+	.mlme_vdev_notify_down_complete = mgmt_tx_helper_notify_down_complete,
+	.mlme_vdev_ext_start_rsp = mgmt_tx_helper_ext_start_rsp,
+	.mlme_vdev_ext_stop_rsp = mgmt_tx_helper_ext_stop_rsp,
+};
+
 static struct vdev_mlme_ops sta_mlme_ops = {
 	.mlme_vdev_start_send = sta_mlme_vdev_start_send,
 	.mlme_vdev_restart_send = sta_mlme_vdev_restart_send,
