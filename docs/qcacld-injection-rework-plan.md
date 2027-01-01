@@ -1290,3 +1290,16 @@ The timing distinction is important: `wma_create_peer()` creates the object-mana
 A rollback defect is also visible in the exceptional `wma_create_peer()` branch: if `cdp_get_vdev_mac_addr()` returns NULL after WMI peer-create submission and `cdp_peer_setup()`, the function returns `QDF_STATUS_E_FAULT` without deleting the peer or decrementing `peer_count`. `sme_vdev_create()` then rolls back CSR and calls `wma_cleanup_vdev()`; that cleanup detaches the CDP vdev and releases its WMA reference, but does not remove this newly created peer. This is a concrete error-path leak if that NULL condition is reachable. It is separate from the normal monitor peer creation sequence and should be fixed with a narrowly scoped rollback after confirming the expected CDP vdev-MAC contract.
 
 Next: inspect the peer-map-to-TX relationship for monitor mode and the target's explicit monitor TX restrictions. Do not add polling, a timer, or a second peer creation call. No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — monitor datapath peer representation audited (2027-01-01)
+
+The current DP Wi-Fi 3.0 implementation clarifies why the explicit WMA self-peer creation is necessary:
+
+- `dp_vdev_attach_wifi3()` has a special monitor branch: it installs the monitor vdev in `soc->vdev_id_map`, assigns `pdev->monitor_vdev`, and returns early. It skips the ordinary vdev-list/TX setup tail and the automatic self-peer creation call, which is STA-only.
+- The explicit `wma_create_peer()` path calls `cdp_peer_create()`, which dispatches to `dp_peer_create_wifi3()`. That function allocates/inserts a DP peer in the vdev peer list and MAC hash, initializes its peer-ID slots to `HTT_INVALID_PEER`, and marks it as `vap_bss_peer` when its MAC equals the vdev MAC on a non-STA vdev (including monitor). The STA-only `vap_self_peer` assignment does not apply to monitor.
+- The HTT peer-map handler later fills a peer-ID slot. Until then, the host peer exists and can be found by MAC, but it has no firmware peer ID. The peer-map event path clears `fw_create_pending`; it does not provide a completion primitive in the inspected code.
+- This confirms the host-side monitor peer is intentionally represented as a BSS peer in DP, not as the STA-specific `vap_self_peer`. It does not prove that firmware peer mapping has completed before a given monitor operation.
+- The DP data TX path uses peer-ID state for peer-based transmission. The management WMI TX path is separate and sends its management descriptor/frame using the vdev and descriptor context; whether the target firmware accepts the intended monitor-mode management TX remains a target-specific question, not established by host peer creation alone.
+
+Updated direction: keep the existing SME/WMA self-peer lifecycle. Investigate whether monitor management TX is supported by this firmware and whether its completion/ownership semantics are reliable. Do not add another peer, force a peer ID, or use a guessed delay. No kernel source files or device settings were changed.
