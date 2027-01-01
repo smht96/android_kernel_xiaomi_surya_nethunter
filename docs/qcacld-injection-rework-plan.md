@@ -953,3 +953,18 @@ Inspected the concrete datapath peer-map handler and peer attach implementation:
 **Conclusion:** the firmware map event is observable internally by the datapath, but this code does not provide a safe monitor-peer readiness wait to WMA/HDD. The event is matched by MAC in a pdev-wide hash rather than explicitly correlated by the passed vdev_id. A new waiter would require a lifecycle-safe per-peer completion API and careful handling of duplicate/late map events, peer deletion, and monitor TX restrictions. Do not use polling of fw_create_pending or peer_ids[] as a substitute for a designed API, and do not infer raw monitor injection support from peer mapping.
 
 No kernel source or device settings changed.
+
+## Stage 1 follow-up — monitor datapath TX restriction versus WMI management TX
+
+Compared the monitor-specific datapath guard with the existing WMA/WMI management-frame path:
+
+- In core/dp/txrx/ol_txrx.c, ol_rx_peer_map_handler() ultimately registers the peer in the datapath. When QDF_GLOBAL_MONITOR_MODE is active, the first mapped peer is assigned to pdev->self_peer. The adjacent source comment is explicit: "No Tx in monitor mode, otherwise results in target assert." This warns against ordinary datapath TX through the monitor self-peer; it is not proof that the separate WMI management-frame command is also blocked.
+- The datapath separately records the monitor vdev in pdev->monitor_vdev when a vdev is created under QDF_GLOBAL_MONITOR_MODE.
+- WMA's wma_mgmt_unified_cmd_send() selects the WMI management TX route when wmi_service_mgmt_tx_wmi is enabled. Otherwise it submits through cdp_mgmt_send_ext(). Both routes receive the MGMT_TXRX descriptor ID; the CDP route stores that ID in the nbuf control block.
+- The WMI TLV implementation in drivers/staging/qca-wifi-host-cmn/wmi/src/wmi_unified_tlv.c sends WMI_MGMT_TX_SEND_CMDID with vdev_id, desc_id, channel frequency, frame length, and frame contents. In the non-HL implementation it DMA-maps the original nbuf and places its physical address in the command; the HL implementation copies the frame into the WMI command buffer.
+- This WMI command implementation does not call the ordinary ol_txrx data-send function and does not directly consult pdev->self_peer. Therefore, the monitor-mode "no Tx" comment cannot be generalized to say that all management-frame TX is blocked. However, the existence of this command does not establish that target firmware accepts it for a monitor vdev.
+- The host MGMT_TXRX API still requires a valid object-manager peer before WMA is reached, and it allocates/owns the standard MGMT_TXRX descriptor. The WMI command is not an independent injection API or independent descriptor/completion namespace. The firmware service bit must also be enabled on the actual target; that has not been established from the running device.
+
+**Conclusion:** a narrow research lead remains: the WMI management-TX route may avoid the ordinary datapath TX path that carries the monitor self-peer assert warning. But it still depends on a legitimate host peer and the normal MGMT_TXRX lifecycle, and monitor-vdev firmware support is unproven. Do not bypass the peer requirement, fabricate descriptor IDs, or treat the WMI service's presence in source as proof it is enabled by surya firmware. Next evidence needed is the actual target service-ready capability and a source-backed, lifecycle-correct monitor peer creation path; only then could a controlled build/test be justified.
+
+No kernel source or device settings changed.
