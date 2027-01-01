@@ -22,6 +22,9 @@
 #define _WLAN_VDEV_MLME_API_H_
 
 #include <wlan_ext_mlme_obj_types.h>
+
+struct wlan_objmgr_vdev;
+struct wlan_channel;
 /**
  * wlan_vdev_mlme_get_cmpt_obj - Retrieves MLME component object
  * from VDEV object
