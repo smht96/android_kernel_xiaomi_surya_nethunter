@@ -1485,3 +1485,14 @@ The installed device kernel was checked for the candidate injection functions an
 The exact source revision used for the installed kernel remains unidentified. The runtime symbol check suggests the candidate injection implementation is absent, but we must establish the actual build provenance before attributing that to a particular branch or checkout. The next useful evidence is the precise source commit and working-tree state used for the installed image, or the build log/artifact corresponding to its distinct build banner.
 
 No kernel source or device settings were changed during this checkpoint.
+
+
+## Legacy management callback ownership audit
+
+The legacy OL datapath exposes `txrx_mgmt_tx_cb_set` through the CDP operations table. Its implementation, `ol_txrx_mgmt_tx_cb_set()` in `core/dp/txrx/ol_tx.c`, writes a single pdev-wide tuple: `download_cb`, `ota_ack_cb`, and `ctxt`. It does not provide per-vdev, per-frame, or injection-specific callback registration, and the assignments are not protected by a lock in this implementation.
+
+The legacy management-send path consults the shared `ota_ack_cb` to decide whether to request target TX completion. On descriptor cleanup, a non-null OTA callback receives the management nbuf; otherwise the ordinary completion cleanup frees it. Thus callback registration changes both completion behavior and buffer ownership. An injection implementation must not overwrite this pdev-wide tuple or assume it owns the callback's nbuf without an explicit integration contract.
+
+The callback setter is exposed in the OL ops table and wrapped by `cdp_mgmt_tx_cb_set()`. Repository code search did not return any call sites for `cdp_mgmt_tx_cb_set`, `ol_txrx_mgmt_tx_cb_set`, `txrx_mgmt_tx_cb_set`, `ota_ack_cb`, or `tx_mgmt_cb`. This is not sufficient proof that no call site exists: the available code-search index may be incomplete. Registration and teardown ownership therefore remain unresolved. Do not conclude that the callback is unused or safe to claim until a repository-wide source search or direct call-site trace confirms it.
+
+**Audit consequence:** the legacy callback route is not currently an approved injection design. Continue tracing registration and teardown, and separately verify whether ordinary management TX requests target completion and who owns the nbuf on each completion/error path. No kernel source changes are authorized by this finding.
