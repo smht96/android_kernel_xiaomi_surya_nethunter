@@ -114,3 +114,193 @@ teardown waits are bounded but can hold the HDD lifecycle mutex
 through FW timer chains in firmware-dead cases; create quarantine
 is conservative (objmgr-create failure quarantines even if FW
 create was never sent) and blocks injection until SSR/module stop.
+
+## Stages 11+12 final independent audit (2027-01-01)
+
+Scope: full diff `c5052ae77..54f9a2d99` (Groups A/B/C, 19 files,
++1949/-388 including this ledger), audited as if not the author:
+ledger claims vs source, prototypes/signatures, header visibility,
+conditional compilation, Kconfig/Kbuild inclusion, symbol linkage,
+API compatibility of changed files, checkpatch and
+`git diff --check`, unrelated changes. No build, flash or TX test
+was run (not authorised). One small confirmed defect was fixed:
+`%p` -> `%pK` for the helper START diagnostic pointers in
+`wma_dev_if.c` (4802bb56f->b488fc4f9), matching the surrounding
+convention. Totals vs `c5052ae77` including that fix: 19 files
+before this docs commit, 19 with it (ledger already counted).
+
+### Confirmed (source-verified in this audit)
+
+- H7/H8/M14/M15: `teardown_refs` count + never-cleared `detached`
+  gate reopen/admission; `desc_put_submitting` state+`submit_seq`
+  arbitration with success-equivalent return on claim-won;
+  `delete_attempted`/`teardown_in_progress` have zero references;
+  shared wakelock transition-release used by `desc_put`,
+  `desc_put_submitting` and the `desc_get` corruption quarantine.
+  The only `pool_close_complete` caller pairs with
+  `pool_close_and_drain`; deinit deliberately never drops its
+  reference (context freed, detach pins admission closed).
+- H10/M16/M17/L5/L6: xmit takes no mutex, allocates nothing beyond
+  a possible `skb_linearize`, enqueues the original skb on a
+  32-frame/64KiB FIFO under `spin_trylock_irqsave`, drop-tail
+  counted; worker batch <=16, inflight cap 16 with
+  `atomic_dec_if_positive` guard; frame cap 2350, radiotap cap 256,
+  FCS/reserved-subtype/ToDS/FromDS rejected, no default frequency,
+  frequency snapshot revalidated in the worker; per-reason counters
+  and netdev `tx_dropped`/`tx_packets`/`tx_bytes` accounting.
+  Work is scheduled under the queue lock only while admission is
+  open; teardown/SSR/shutdown close admission and bump the epoch
+  before cancelling work without the lifecycle mutex.
+- H11/H12/M13/M20/M21: shutdown hook in `hdd_wlan_stop_modules`
+  after the idle-stop `-EAGAIN` abort and before
+  `cds_post_disable`/`cds_close`; HDD own `WLAN_HDD_ID_OBJ_MGR`
+  reference with pointer cleared under the lock before exactly-once
+  release; per-delete generation carried through
+  `del_vdev_params.sme_ctx` with pending+ID+generation callback
+  match, pending checked before stopping a second helper;
+  recreation blocked while a delete is pending or create
+  quarantine is set; helper MAC scanned unused across vdev and
+  peer MACs; ready key includes adapter, frequency and monitor
+  MAC; ensure re-checks shutdown/epoch after create and after
+  start; both `sme_vdev_delete_mgmt_tx_helper` callers pass the new
+  `delete_timeout_ms` argument.
+- M18/M19/M22 (with the suspected caveats below): helper START
+  branch resolves before generic psoc/res_cfg/ratemask failures
+  and FW-started-but-unusable drives DOWN + CONNECTION_FAIL so FW
+  STOP precedes INIT; defensive helper STOP_RESP branch in the
+  stop handler; waits START 11s / STOP 19s / DELETE 17s exceed the
+  FW timers (START 6000+4000, STOP/DELETE/peer-hold 4000+4000 with
+  `FEATURE_RUNTIME_PM` unconditional in Kbuild); explicit helper
+  restart/disconnect ops; `stop_and_wait` drives DOWN through
+  RESTART/SUSPEND/UP/DFS substates, only unknown state `E_BUSY`.
+- Linkage/conditional compilation: every new symbol has a matching
+  declaration and definition (`hdd_mon_mgmt_inject_admission_open`,
+  `hdd_mon_mgmt_inject_shutdown` incl. `FEATURE_MONITOR_MODE_SUPPORT`
+  stubs, `sme_mgmt_tx_helper_recreate_blocked`,
+  `sme_mgmt_tx_helper_quarantine_clear`,
+  `csr_roam_vdev_delete_with_cb_ctx`,
+  `wlan_mgmt_txrx_desc_put_submitting`); all changed objects are
+  already in `drivers/staging/qcacld-3.0/Kbuild` (inject object
+  unconditional, body gated; SME symbols unconditional);
+  `del_vdev_params.sme_callback_ctx` is set on the sole allocation
+  path (`csr_issue_vdev_del_req`). No unrelated files changed; the
+  only generic-path behaviour changes are the WMA ratemask/DFS
+  ordering and CSR delete-common refactor, both documented in
+  source. `git diff --check` clean; checkpatch on the full diff:
+  0 errors, 0 warnings, 66 CHECKs (uint*_t types, lines ending
+  with an open parenthesis), matching existing file conventions.
+
+### Suspected (mechanism shown, reachability/impact not proven)
+
+- M18 wording: "every helper exit delivers an SM event" excludes
+  the pre-identification exits (no WMA context, `vdev_id` out of
+  range, `iface->vdev` NULL in the START handler; NULL
+  `vdev_mlme` in the STOP handler), where no event can be
+  delivered. Those rely on wholesale teardown, as the source
+  comments state.
+- M22: disconnect completion in the SUSPEND_RESTART/HOST_RESTART
+  substates drives the generic SM toward restart/UP rather than
+  STOP; helper TX admission is closed by the op, but the FW vdev
+  can remain started until a later `stop_and_wait`. Reachability
+  of generic restart/down reaching the helper remains suspected.
+- Shutdown/invalidate clears SME delete/create quarantine before
+  generic module shutdown completes; if a stop path after the hook
+  were aborted without FW/host vdev destruction, recreation could
+  be unblocked while a FW delete is still unconfirmed. No such
+  abort path was found after the hook in `hdd_wlan_stop_modules`
+  (UNINITIALIZED/CLOSED goto done implies state already gone).
+- Long teardown waits can hold the HDD lifecycle mutex through FW
+  timer chains in firmware-dead cases (bounded: TX 3s, STOP 19s,
+  DELETE 17s, 5 retries); create quarantine is conservative and
+  blocks injection until SSR/module stop.
+
+### Disproven (checked, not defects)
+
+- Mixed declarations after statements: none in the added code
+  (all new declarations are at block start), so
+  `-Wdeclaration-after-statement` should not fire on this diff.
+- Unused statics/counters: every new static function has a caller;
+  counters have no reader yet but are struct fields, not unused
+  variables. `sme_helper_quarantine_mac` is read by the clear log.
+- Restart refusal stranding: RESTART_REQ_FAIL in
+  RESTART_PROGRESS transitions to SUSPEND and re-delivers, driving
+  SUSPEND_DOWN -> disconnect -> STOP -> FW STOP, i.e. stronger
+  than the M22 table text implies. SM event re-delivery from ops
+  callbacks is the established pattern in this SM.
+- Format specifiers: added logs use `%d`/`%u`/`%pK` consistently
+  after the `%pK` fix above; no width/type mismatch found.
+
+### Blocked (unchanged, by design or assumption)
+
+- C2 DMA quiescence unprovable (orphan + quarantine retained).
+- H9 duplicate/late FW completion: assumes FW completes each
+  accepted descriptor exactly once and never completes a
+  synchronously failed send; no host generation exists.
+- H13 helper create rollback FW leak: quarantine mitigation only;
+  true FW rollback not implemented (invasive, half-torn-down CSR/
+  WMA state at the rollback label).
+- M11 HTC async flush/cancel wedge: needs HTC/WMI contract change.
+- L4 channel width / FW channel confirmation still open
+  (suspected/open; stale-frequency frames now drop).
+
+### Validation not performed
+
+- No kernel build, no flash, no monitor-mode TX test, no SSR or
+  channel-change device test in Groups A/B/C or this audit. The
+  previous successful build at `15f918e03` does not cover any of
+  `c5052ae77..HEAD`. Nothing in this ledger is "validated".
+- Firmware completion emission for helper submissions, monitor RX
+  non-interference, and all runtime/lifetime properties above are
+  source-level arguments only.
+
+### Ledger status counts
+
+43 entries: 2 Critical, 13 High, 22 Medium, 6 Low.
+37 fixed-source, 4 blocked (C2, H9, H13, M11), 1 superseded
+(M12 by H10), 1 suspected/open (L4). Zero validated.
+
+## Build-readiness report (Stages 11+12)
+
+Compile-risk list, ranked (no hard error found by inspection):
+
+1. Medium-low: first compilation of ~1950 added lines; any missed
+   implicit declaration or signature drift would surface here.
+   All new prototypes were cross-checked against definitions and
+   call sites, and header visibility verified, so residual risk
+   is mainly in files with heavy conditional compilation
+   (`wma_dev_if.c` FEATURE_AP_MCC_CH_AVOIDANCE block,
+   `wlan_hdd_mgmt_inject.c` FEATURE_MONITOR_MODE_SUPPORT body).
+2. Low: `-Wdeclaration-after-statement` / format warnings
+   (none found by inspection; checkpatch 0 errors/0 warnings).
+3. Low: unused-symbol warnings if a config variant compiles a
+   caller out (SME quarantine symbols are unconditional; HDD
+   inject callers use header stubs when monitor support is off).
+
+Proposed build commands (exact, NOT run; authorisation required):
+
+```sh
+cd ~/workspace/surya-kernel/impl
+make O=out ARCH=arm64 nethunter_surya_defconfig
+make -j$(nproc --all) O=out ARCH=arm64 CC=clang LD=ld.lld \
+  AS=llvm-as AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
+  OBJDUMP=llvm-objdump STRIP=llvm-strip \
+  CROSS_COMPILE=aarch64-linux-gnu- \
+  CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+  LLVM=1 LLVM_IAS=1 Image.gz dtb.img dtbo.img
+```
+
+This matches the previously authorised build (Clang/LLD 23.1.8,
+`nethunter_surya_defconfig`, LLVM=1 LLVM_IAS=1). After a build,
+verify config invariants (KSU/SUSFS/RTL8188EU/CAN_SLCAN/
+CAN_EMS_USB/ANDROID_SIMPLE_LMK/QCA_CLD_WLAN =y, zero =m,
+LOCALVERSION=-Nethunter, CONFIG_FEATURE_MONITOR_MODE_SUPPORT=y
+via qcacld default_defconfig) and helper/inject symbols in
+System.map. Build authorisation is explicitly requested from the
+user before running any of this; flash and TX tests need separate
+authorisation after a clean build.
+
+Stage status: Stages 11+12 audit complete at source level.
+Remaining blockers are the blocked entries above plus build and
+device validation. Exact next authorised action: user authorises
+(or declines) the build commands above on branch
+`qcacld-hidden-sta-hardening-2`.
