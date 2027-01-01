@@ -1049,3 +1049,15 @@ Verified implementation chain:
 This resolves the stale-comment question: `cdp_peer_register()` cannot fill the missing creation step. It assumes the datapath peer already exists. The comment is consistent with the older WMA attach architecture but is not evidence that the current monitor lifecycle invokes an equivalent creation helper. The current-source monitor self-peer creation callsite remains unidentified.
 
 **Impact:** monitor RX setup can only register the peer if a prior WMA/CDP path has already created the matching datapath peer. This strengthens the lifecycle asymmetry finding but does not by itself prove monitor RX fails at runtime. For injection, MGMT_TXRX still requires a valid object-manager peer and the corresponding datapath/firmware peer lifecycle; do not add a speculative self-peer creation call until the correct lifecycle point and rollback ordering are established.
+
+
+## Datapath peer creation versus monitor-vdev attach (2027-01-01)
+
+Further tracing establishes where the expected monitor datapath peer could be created, and what the ordinary vdev attach path does not do:
+
+- `wma_create_peer()` creates the object-manager peer first, calls `cdp_peer_create()` to create the datapath peer, then sends `WMI_PEER_CREATE` to firmware and calls `cdp_peer_setup()`. This is the coordinated host/firmware creation path and is the correct lifecycle family to investigate for a monitor self-peer.
+- The CDP peer-create operation is wired to `dp_peer_create_wifi3()` in `dp_main.c`. That function allocates/inserts the datapath peer into the vdev peer list and MAC hash, marks it valid, and allocates a local peer ID.
+- However, `dp_vdev_attach_wifi3()` has a special monitor branch: after placing the monitor vdev in `soc->vdev_id_map` and assigning `pdev->monitor_vdev`, it returns immediately. It does not execute the ordinary vdev-list/DP setup tail, and crucially it does not invoke the later STA-only automatic `dp_peer_create_wifi3()` call. The automatic self-peer creation at attach therefore applies to STA, not monitor.
+- The explicit `wma_vdev_self_peer_create()` helper would call `wma_create_peer()` for vdev types selected by `wma_vdev_uses_self_peer()`, including monitor. But the prior scoped WMA/MLME callsite audit found only its definition and no caller in the inspected current source.
+
+**Conclusion:** the normal datapath vdev-attach path does not create the monitor self-peer. A monitor self-peer can be established through the coordinated WMA `wma_create_peer() -> cdp_peer_create() -> dp_peer_create_wifi3()` path, but no current monitor lifecycle callsite for that path has been identified. The outstanding issue is now specifically the missing invocation/lifecycle wiring, not an inability of the datapath peer constructor to allocate a peer for a monitor vdev. Do not insert the helper call speculatively: the correct point must ensure vdev registration, firmware state, peer-map ordering, and teardown symmetry.
