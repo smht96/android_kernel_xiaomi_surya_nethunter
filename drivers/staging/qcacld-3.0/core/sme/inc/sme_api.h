@@ -417,7 +417,14 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
  * @mac_handle: SME handle
  * @vdev: hidden management TX VDEV
  * @tx_timeout_ms: maximum wait for real management TX completions
- * @stop_timeout_ms: maximum wait for VDEV STOP/DOWN completion
+ * @stop_timeout_ms: maximum wait for VDEV STOP/DOWN completion; must
+ *	exceed the FW response timers it waits on (START_RESPONSE_TIMER
+ *	plus STOP_RESPONSE_TIMER when DOWN is delivered while START is
+ *	still outstanding)
+ * @delete_timeout_ms: maximum wait for the CSR/WMA delete chain
+ *	(self-peer delete hold plus FW vdev-delete response timer) and
+ *	for a previous helper delete still pending; must exceed that
+ *	chain or the wait manufactures an unconfirmed-delete wedge
  *
  * Prevents new helper TX, waits for every accepted descriptor completion,
  * stops the parked STA helper, then posts the normal CSR VDEV delete,
@@ -433,7 +440,31 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
  */
 QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		mac_handle_t mac_handle, struct wlan_objmgr_vdev *vdev,
-		uint32_t tx_timeout_ms, uint32_t stop_timeout_ms);
+		uint32_t tx_timeout_ms, uint32_t stop_timeout_ms,
+		uint32_t delete_timeout_ms);
+
+/**
+ * sme_mgmt_tx_helper_recreate_blocked() - may a new helper be created?
+ *
+ * True while a previous helper delete is still unconfirmed (its FW
+ * peer may still exist and collide with a replacement helper MAC) or
+ * a helper create failed after the FW vdev/peer may have been
+ * created with no FW rollback posted (create quarantine). Callers
+ * must not create a helper while this is true.
+ *
+ * Return: true if helper recreation is blocked
+ */
+bool sme_mgmt_tx_helper_recreate_blocked(void);
+
+/**
+ * sme_mgmt_tx_helper_quarantine_clear() - drop helper quarantine state
+ *
+ * Only for SSR/module stop, where firmware and host vdev state is
+ * destroyed wholesale: clears the create quarantine and any pending
+ * delete correlation (bumping the delete generation so a late
+ * response cannot complete a future delete reusing the vdev id).
+ */
+void sme_mgmt_tx_helper_quarantine_clear(void);
 
 /**
  * sme_cleanup_session() -  clean up sme session info for vdev

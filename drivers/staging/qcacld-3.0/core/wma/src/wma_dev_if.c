@@ -1213,38 +1213,25 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 
 	wma = cds_get_context(QDF_MODULE_ID_WMA);
 	if (!wma) {
+		/*
+		 * No WMA context means shutdown/SSR already tore the
+		 * interface table down; there is no vdev to deliver an
+		 * SM event to. Generic and helper alike rely on that
+		 * teardown, not on this response.
+		 */
 		wma_err("wma wma is NULL for VDEV_%d", rsp->vdev_id);
 		return QDF_STATUS_E_FAILURE;
 	}
 	psoc = wma->psoc;
-	if (!psoc) {
-		WMA_LOGE("%s: psoc is NULL", __func__);
-		return QDF_STATUS_E_FAILURE;
-	}
-
-	mlme_psoc_obj = mlme_get_psoc_ext_obj(psoc);
-	ratemask_cfg = &mlme_psoc_obj->cfg.ratemask_cfg;
-
-#ifdef FEATURE_AP_MCC_CH_AVOIDANCE
-	if (!mac_ctx) {
-		WMA_LOGE("%s: Failed to get mac_ctx", __func__);
-		return QDF_STATUS_E_FAILURE;
-	}
-#endif /* FEATURE_AP_MCC_CH_AVOIDANCE */
-
-	wlan_res_cfg = lmac_get_tgt_res_cfg(psoc);
-	if (!wlan_res_cfg) {
-		WMA_LOGE("%s: Wlan resource config is NULL", __func__);
-		return QDF_STATUS_E_FAILURE;
-	}
+	mlme_psoc_obj = psoc ? mlme_get_psoc_ext_obj(psoc) : NULL;
+	ratemask_cfg = mlme_psoc_obj ?
+			&mlme_psoc_obj->cfg.ratemask_cfg : NULL;
+	wlan_res_cfg = psoc ? lmac_get_tgt_res_cfg(psoc) : NULL;
 
 	if (rsp->vdev_id >= wma->max_bssid) {
 		WMA_LOGE("Invalid vdev id received from firmware");
 		return QDF_STATUS_E_FAILURE;
 	}
-
-	if (wma_is_vdev_in_ap_mode(wma, rsp->vdev_id))
-		tgt_dfs_radar_enable(wma->pdev, 0, 0, true);
 
 	iface = &wma->interfaces[rsp->vdev_id];
 	if (!iface->vdev) {
@@ -1260,56 +1247,81 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 	if (wlan_vdev_is_mgmt_tx_helper(iface->vdev)) {
 		struct vdev_mlme_obj *helper_mlme;
 		enum wlan_vdev_sm_evt event;
+		bool fw_started_unusable = false;
 
 		/*
-		 * Every failure below must still deliver START_REQ_FAIL:
-		 * start_and_wait()/stop_and_wait() wait on the ready/
-		 * stopped events that only the MLME transition to INIT
-		 * signals, so a bare error return would strand them
-		 * until timeout with the SM stuck in START_PROGRESS.
+		 * The target_if response timer bit is already cleared
+		 * by the time this runs, so no timer expiry will ever
+		 * synthesize another response: every exit below must
+		 * deliver an SM event, or start_and_wait()/
+		 * stop_and_wait() strand until their (longer) waits
+		 * expire with the SM stuck in START_PROGRESS.
+		 *
+		 * Unlike a normal STA, the helper intentionally never
+		 * sends VDEV_UP. Release the START wakelock on every
+		 * response path.
 		 */
+		if (psoc)
+			target_if_wake_lock_timeout_release(psoc,
+							    START_WAKELOCK);
 
-		/*
-		 * Unlike a normal STA, the helper intentionally never sends
-		 * VDEV_UP. Release the START wakelock on every response path.
-		 */
-		target_if_wake_lock_timeout_release(psoc, START_WAKELOCK);
+		helper_mlme = wlan_vdev_mlme_get_cmpt_obj(iface->vdev);
+		if (helper_mlme)
+			helper_mlme->mgmt.generic.tx_pwrlimit =
+				rsp->max_allowed_tx_power;
 
 		if (QDF_IS_STATUS_SUCCESS(rsp->status)) {
 			iface->tx_streams = rsp->cfgd_tx_streams;
-			if (wlan_res_cfg->use_pdev_id) {
-				if (rsp->mac_id == OL_TXRX_PDEV_ID) {
-					wma_err("soc level id received for helper mac id");
-					return wlan_vdev_mlme_sm_deliver_evt(
-						iface->vdev,
-						WLAN_VDEV_SM_EV_START_REQ_FAIL,
-						sizeof(*rsp), rsp);
-				}
-				iface->mac_id = WMA_PDEV_TO_MAC_MAP(rsp->mac_id);
+			if (!psoc || !wlan_res_cfg || !helper_mlme) {
+				wma_err("helper START ok, bad psoc/cfg/mlme %p %p %p",
+					psoc, wlan_res_cfg, helper_mlme);
+				fw_started_unusable = true;
+			} else if (wlan_res_cfg->use_pdev_id &&
+				   rsp->mac_id == OL_TXRX_PDEV_ID) {
+				wma_err("soc level id received for helper mac id");
+				fw_started_unusable = true;
+			} else if (!iface->vdev->vdev_mlme.bss_chan ||
+				   !iface->vdev->vdev_mlme.des_chan) {
+				wma_err("helper START rsp ok but chan missing");
+				fw_started_unusable = true;
 			} else {
-				iface->mac_id = rsp->mac_id;
+				if (wlan_res_cfg->use_pdev_id)
+					iface->mac_id =
+						WMA_PDEV_TO_MAC_MAP(rsp->mac_id);
+				else
+					iface->mac_id = rsp->mac_id;
+				qdf_mem_copy(iface->vdev->vdev_mlme.bss_chan,
+					     iface->vdev->vdev_mlme.des_chan,
+					     sizeof(struct wlan_channel));
 			}
-			if (!iface->vdev->vdev_mlme.bss_chan ||
-			    !iface->vdev->vdev_mlme.des_chan)
-				return wlan_vdev_mlme_sm_deliver_evt(
-					iface->vdev,
-					WLAN_VDEV_SM_EV_START_REQ_FAIL,
-					sizeof(*rsp), rsp);
-			qdf_mem_copy(iface->vdev->vdev_mlme.bss_chan,
-				     iface->vdev->vdev_mlme.des_chan,
-				     sizeof(struct wlan_channel));
 		}
 
-		helper_mlme = wlan_vdev_mlme_get_cmpt_obj(iface->vdev);
-		if (!helper_mlme)
+		if (fw_started_unusable) {
+			/*
+			 * Firmware started the vdev but host parameters
+			 * are unusable. START_REQ_FAIL would move the
+			 * SM straight to INIT and the delete chain
+			 * would then delete a still-started FW vdev
+			 * with no STOP. Treat it as started: DOWN
+			 * moves START_PROGRESS to DISCONN_PROGRESS
+			 * (which no longer waits for this consumed
+			 * START response), then CONNECTION_FAIL drives
+			 * STOP -> FW STOP -> DOWN -> INIT, signalling
+			 * the waiters at INIT. Admission was never
+			 * opened (ready is only marked on START_RESP
+			 * continue), so no TX can slip in.
+			 */
+			wlan_vdev_mlme_sm_deliver_evt(
+					iface->vdev, WLAN_VDEV_SM_EV_DOWN,
+					sizeof(*rsp), rsp);
 			return wlan_vdev_mlme_sm_deliver_evt(
-				iface->vdev, WLAN_VDEV_SM_EV_START_REQ_FAIL,
-				sizeof(*rsp), rsp);
-		helper_mlme->mgmt.generic.tx_pwrlimit =
-			rsp->max_allowed_tx_power;
+					iface->vdev,
+					WLAN_VDEV_SM_EV_CONNECTION_FAIL,
+					sizeof(*rsp), rsp);
+		}
 
 		/* Keep the helper's firmware rate policy aligned with its STA VDEV. */
-		if (QDF_IS_STATUS_SUCCESS(rsp->status) &&
+		if (QDF_IS_STATUS_SUCCESS(rsp->status) && ratemask_cfg &&
 		    (ratemask_cfg->type > WLAN_MLME_RATEMASK_TYPE_NO_MASK) &&
 		    (ratemask_cfg->type < WLAN_MLME_RATEMASK_TYPE_MAX)) {
 			struct wmi_unified *wmi_handle = wma->wmi_handle;
@@ -1342,6 +1354,35 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 		return wlan_vdev_mlme_sm_deliver_evt(iface->vdev, event,
 						     sizeof(*rsp), rsp);
 	}
+
+	/*
+	 * Generic path only from here. Its early returns below (bad
+	 * mac_id, missing MLME/BSS peer, ratemask wmi_handle) deliver
+	 * no SM event; that is pre-existing generic behaviour whose
+	 * waiters are the legacy LIM/CSR paths, and changing it is
+	 * out of scope for the helper. The helper branch above must
+	 * not share it: its waiters only wake on SM transitions.
+	 */
+	if (!psoc) {
+		WMA_LOGE("%s: psoc is NULL", __func__);
+		return QDF_STATUS_E_FAILURE;
+	}
+#ifdef FEATURE_AP_MCC_CH_AVOIDANCE
+	if (!mac_ctx) {
+		WMA_LOGE("%s: Failed to get mac_ctx", __func__);
+		return QDF_STATUS_E_FAILURE;
+	}
+#endif /* FEATURE_AP_MCC_CH_AVOIDANCE */
+	if (!wlan_res_cfg) {
+		WMA_LOGE("%s: Wlan resource config is NULL", __func__);
+		return QDF_STATUS_E_FAILURE;
+	}
+	if (!ratemask_cfg) {
+		WMA_LOGE("%s: MLME psoc object is NULL", __func__);
+		return QDF_STATUS_E_FAILURE;
+	}
+	if (wma_is_vdev_in_ap_mode(wma, rsp->vdev_id))
+		tgt_dfs_radar_enable(wma->pdev, 0, 0, true);
 
 	if (rsp->status == QDF_STATUS_SUCCESS) {
 		wma->interfaces[rsp->vdev_id].tx_streams =
@@ -2518,6 +2559,27 @@ QDF_STATUS wma_vdev_stop_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 	tp_wma_handle wma;
 	struct wma_txrx_node *iface = NULL;
 	QDF_STATUS status = QDF_STATUS_E_FAILURE;
+
+	/*
+	 * Helper-scoped: the helper normally reaches STOP_RESP through
+	 * mgmt_tx_helper_ext_stop_rsp(), but if it ever lands here the
+	 * event must still be delivered -- the target_if timer bit is
+	 * already cleared, so a bare error return (WMA gone, bad id)
+	 * would strand stop_and_wait() with no synthesized response
+	 * coming. Deliver from the vdev object, which the caller
+	 * holds a reference on, without touching the WMA table.
+	 */
+	if (vdev_mlme && wlan_vdev_is_mgmt_tx_helper(vdev_mlme->vdev)) {
+		struct wlan_objmgr_psoc *psoc =
+				wlan_vdev_get_psoc(vdev_mlme->vdev);
+
+		if (psoc)
+			target_if_wake_lock_timeout_release(psoc,
+							    STOP_WAKELOCK);
+		return wlan_vdev_mlme_sm_deliver_evt(
+				vdev_mlme->vdev, WLAN_VDEV_SM_EV_STOP_RESP,
+				sizeof(*rsp), rsp);
+	}
 
 	wma = cds_get_context(QDF_MODULE_ID_WMA);
 	if (!wma) {

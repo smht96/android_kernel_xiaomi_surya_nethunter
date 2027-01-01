@@ -281,6 +281,84 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
 		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
 			return QDF_STATUS_SUCCESS;
+	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
+		   vdev->vdev_mlme.mlme_substate ==
+				WLAN_VDEV_SS_START_RESTART_PROGRESS) {
+		/*
+		 * A generic restart reached the helper (its restart op
+		 * refuses and delivers RESTART_REQ_FAIL, but a restart
+		 * response may also be outstanding). DOWN moves
+		 * RESTART_PROGRESS to DISCONN_PROGRESS; the pending
+		 * RESTART_RESP/RESTART_REQ_FAIL then drives SUSPEND.
+		 * If that already happened synchronously, drive the
+		 * SUSPEND exit now (as in the SUSPEND branch below)
+		 * instead of waiting out the stop timeout first;
+		 * otherwise wait for INIT and let the caller's
+		 * bounded retry take the SUSPEND branch. Never
+		 * strand with E_BUSY.
+		 */
+		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		status = wlan_vdev_mlme_sm_deliver_evt(
+				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
+		if (QDF_IS_STATUS_ERROR(status))
+			return status;
+		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_SUSPEND) {
+			status = wlan_vdev_mlme_sm_deliver_evt(
+					vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
+			if (QDF_IS_STATUS_ERROR(status))
+				return status;
+			if (vdev->vdev_mlme.mlme_state ==
+			    WLAN_VDEV_S_SUSPEND) {
+				status = wlan_vdev_mlme_sm_deliver_evt(
+						vdev, WLAN_VDEV_SM_EV_DOWN,
+						0, NULL);
+				if (QDF_IS_STATUS_ERROR(status))
+					return status;
+			}
+		}
+		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
+			return QDF_STATUS_SUCCESS;
+	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_SUSPEND) {
+		/*
+		 * SUSPEND (restart refused/failed, or DOWN from UP):
+		 * DOWN transitions to SUSPEND_DOWN and the helper
+		 * disconnect op completes immediately, driving
+		 * STOP -> FW STOP -> INIT. From the SUSPEND_RESTART /
+		 * HOST_RESTART / CSA substates DOWN only transitions
+		 * to SUSPEND_DOWN without delivering the event, so
+		 * deliver DOWN again if still suspended; the second
+		 * delivery runs the disconnect. Bounded: at most two
+		 * deliveries, then wait.
+		 */
+		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		status = wlan_vdev_mlme_sm_deliver_evt(
+				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
+		if (QDF_IS_STATUS_ERROR(status))
+			return status;
+		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_SUSPEND) {
+			status = wlan_vdev_mlme_sm_deliver_evt(
+					vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
+			if (QDF_IS_STATUS_ERROR(status))
+				return status;
+		}
+		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
+			return QDF_STATUS_SUCCESS;
+	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_UP ||
+		   vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_DFS_CAC_WAIT) {
+		/*
+		 * The helper should never reach UP/DFS (START_SUCCESS
+		 * and DFS_CAC_WAIT are refused for it in the SM), but
+		 * if a generic path forced it there, DOWN is the
+		 * defined exit (UP -> SUSPEND, DFS -> STOP); a retry
+		 * then takes the SUSPEND/STOP branch. Do not E_BUSY.
+		 */
+		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		status = wlan_vdev_mlme_sm_deliver_evt(
+				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
+		if (QDF_IS_STATUS_ERROR(status))
+			return status;
+		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
+			return QDF_STATUS_SUCCESS;
 	} else {
 		return QDF_STATUS_E_BUSY;
 	}

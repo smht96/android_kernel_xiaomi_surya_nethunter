@@ -721,6 +721,7 @@ struct del_vdev_params {
 	uint8_t vdev_id;
 	uint32_t status;
 	csr_session_close_cb sme_callback;
+	csr_session_close_cb_ctx sme_callback_ctx;
 	void *sme_ctx;
 };
 

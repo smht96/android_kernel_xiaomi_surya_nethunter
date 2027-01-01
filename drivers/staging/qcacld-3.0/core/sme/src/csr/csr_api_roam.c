@@ -17687,12 +17687,16 @@ QDF_STATUS csr_process_vdev_del_rsp(struct mac_context *mac_ctx,
 	 */
 	csr_cleanup_vdev_session(mac_ctx, vdev_id);
 
-	if (rsp->sme_callback) {
+	if (rsp->sme_callback || rsp->sme_callback_ctx) {
 		status = sme_release_global_lock(&mac_ctx->sme);
 		if (!QDF_IS_STATUS_SUCCESS(status))
 			sme_debug("Failed to Release Lock");
 		else {
-			rsp->sme_callback(rsp->vdev_id);
+			if (rsp->sme_callback_ctx)
+				rsp->sme_callback_ctx(rsp->vdev_id,
+						      rsp->sme_ctx);
+			else
+				rsp->sme_callback(rsp->vdev_id);
 			status = sme_acquire_global_lock(&mac_ctx->sme);
 			if (!QDF_IS_STATUS_SUCCESS(status))
 				return status;
@@ -17706,6 +17710,7 @@ static QDF_STATUS
 csr_issue_vdev_del_req(struct mac_context *mac_ctx, uint8_t vdev_id,
 		       tSirMacAddr session_mac_addr,
 		       csr_session_close_cb callback,
+		       csr_session_close_cb_ctx callback_ctx,
 		       void *context)
 {
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
@@ -17721,6 +17726,7 @@ csr_issue_vdev_del_req(struct mac_context *mac_ctx, uint8_t vdev_id,
 
 	del_vdev_req->vdev_id = vdev_id;
 	del_vdev_req->sme_callback = callback;
+	del_vdev_req->sme_callback_ctx = callback_ctx;
 	del_vdev_req->sme_ctx = context;
 	msg.type = eWNI_SME_VDEV_DELETE_REQ;
 	msg.reserved = 0;
@@ -17766,9 +17772,10 @@ void csr_cleanup_vdev_session(struct mac_context *mac, uint8_t vdev_id)
 	}
 }
 
-QDF_STATUS csr_roam_vdev_delete_with_cb(struct mac_context *mac_ctx,
-					uint8_t vdev_id,
-					csr_session_close_cb callback)
+static QDF_STATUS
+csr_roam_vdev_delete_common(struct mac_context *mac_ctx, uint8_t vdev_id,
+			    csr_session_close_cb callback,
+			    csr_session_close_cb_ctx callback_ctx, void *ctx)
 {
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	struct csr_roam_session *session;
@@ -17792,14 +17799,31 @@ QDF_STATUS csr_roam_vdev_delete_with_cb(struct mac_context *mac_ctx,
 	 * as expected by firmware and should not be flushed.
 	 */
 	csr_purge_vdev_all_scan_ser_cmd_list(mac_ctx, vdev_id);
-	if (!callback) {
+	if (!callback && !callback_ctx) {
 		sme_err("no close session callback registered");
 		return QDF_STATUS_E_FAILURE;
 	}
 	status = csr_issue_vdev_del_req(mac_ctx, vdev_id,
 					session->self_mac_addr.bytes,
-					callback, NULL);
+					callback, callback_ctx, ctx);
 	return status;
+}
+
+QDF_STATUS csr_roam_vdev_delete_with_cb(struct mac_context *mac_ctx,
+					uint8_t vdev_id,
+					csr_session_close_cb callback)
+{
+	return csr_roam_vdev_delete_common(mac_ctx, vdev_id, callback,
+					   NULL, NULL);
+}
+
+QDF_STATUS csr_roam_vdev_delete_with_cb_ctx(struct mac_context *mac_ctx,
+					    uint8_t vdev_id,
+					    csr_session_close_cb_ctx callback,
+					    void *ctx)
+{
+	return csr_roam_vdev_delete_common(mac_ctx, vdev_id, NULL,
+					   callback, ctx);
 }
 
 QDF_STATUS csr_roam_vdev_delete(struct mac_context *mac_ctx,

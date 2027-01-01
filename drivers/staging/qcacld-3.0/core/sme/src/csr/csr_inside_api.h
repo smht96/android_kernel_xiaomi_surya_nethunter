@@ -401,6 +401,18 @@ QDF_STATUS csr_roam_vdev_delete_with_cb(struct mac_context *mac_ctx,
 					csr_session_close_cb callback);
 
 /*
+ * csr_roam_vdev_delete_with_cb_ctx() - as above, but the callback also
+ * receives @ctx (carried in del_vdev_params.sme_ctx through WMA), so a
+ * caller can correlate the response with one specific delete request
+ * instead of the vdev id alone. Used by the hidden mgmt TX helper with
+ * a delete generation as @ctx.
+ */
+QDF_STATUS csr_roam_vdev_delete_with_cb_ctx(struct mac_context *mac_ctx,
+					    uint8_t vdev_id,
+					    csr_session_close_cb_ctx callback,
+					    void *ctx);
+
+/*
  * csr_cleanup_vdev_session() - CSR api to cleanup vdev
  * @mac_ctx: pointer to mac context
  * @vdev_id: vdev id to be deleted.

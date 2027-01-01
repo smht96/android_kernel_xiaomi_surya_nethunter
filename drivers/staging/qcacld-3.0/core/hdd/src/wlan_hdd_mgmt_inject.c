@@ -85,13 +85,33 @@
 #include "wlan_vdev_mlme_api.h"
 #include "cds_api.h"
 
-#define HDD_MGMT_INJECT_START_TIMEOUT_MS 3000
+/*
+ * Helper waits must exceed the firmware response timers they wait
+ * on, or the wait expires first and manufactures a wedge while the
+ * response (or its timer-expiry synthesis, which triggers
+ * self-recovery) is still coming. With FEATURE_RUNTIME_PM (defined
+ * unconditionally in qcacld Kbuild) those timers include
+ * PMO_RESUME_TIMEOUT (4000): START_RESPONSE_TIMER 6000+4000,
+ * STOP/DELETE_RESPONSE_TIMER 4000+4000, and the WMA self-peer
+ * delete hold WMA_DELETE_STA_TIMEOUT 4000+4000. Hence, bounded:
+ * START 11s; STOP 19s (DOWN delivered while START is outstanding
+ * can wait out the START timer and then the STOP timer in one
+ * stop_and_wait); DELETE 17s (peer-delete hold, then FW
+ * vdev-delete response). TX completions have no FW timer; 3s with
+ * bounded teardown retry is unchanged.
+ */
+#define HDD_MGMT_INJECT_START_TIMEOUT_MS 11000
 #define HDD_MGMT_INJECT_TX_TIMEOUT_MS 3000
-#define HDD_MGMT_INJECT_STOP_TIMEOUT_MS 3000
+#define HDD_MGMT_INJECT_STOP_TIMEOUT_MS 19000
+#define HDD_MGMT_INJECT_DELETE_TIMEOUT_MS 17000
 #define HDD_MGMT_INJECT_MAX_INFLIGHT 16
 #define HDD_MGMT_INJECT_TEARDOWN_RETRY_MS 500
-/* Bounded teardown retries: ~20 attempts, each already waits for TX/STOP. */
-#define HDD_MGMT_INJECT_TEARDOWN_MAX_RETRIES 20
+/*
+ * Bounded teardown retries. Each attempt already waits out the TX
+ * and STOP/DELETE timers above, so a handful of retries is ample;
+ * more would only extend a firmware-dead teardown.
+ */
+#define HDD_MGMT_INJECT_TEARDOWN_MAX_RETRIES 5
 #define IEEE80211_MGMT_HDR_LEN 24
 /* See DOC above: 24-byte header + 2304-byte body + PMF allowance. */
 #define HDD_MGMT_INJECT_MAX_FRAME_LEN 2350
@@ -411,7 +431,8 @@ static QDF_STATUS hdd_mgmt_inject_destroy_helper_locked(void)
 		hdd_mgmt_inject.mac_handle,
 		hdd_mgmt_inject.helper_vdev,
 		HDD_MGMT_INJECT_TX_TIMEOUT_MS,
-		HDD_MGMT_INJECT_STOP_TIMEOUT_MS);
+		HDD_MGMT_INJECT_STOP_TIMEOUT_MS,
+		HDD_MGMT_INJECT_DELETE_TIMEOUT_MS);
 	if (status == QDF_STATUS_E_PENDING) {
 		hdd_err("helper delete attempted but unconfirmed; "
 			"dropping helper without retry");

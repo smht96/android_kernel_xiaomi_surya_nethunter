@@ -1397,15 +1397,62 @@ static QDF_STATUS mgmt_tx_helper_start_req_failed(
 	return QDF_STATUS_SUCCESS;
 }
 
+static QDF_STATUS mgmt_tx_helper_restart_send(struct vdev_mlme_obj *vdev_mlme,
+					      uint16_t data_len, void *data)
+{
+	/*
+	 * The helper is pinned to its caller-selected channel and must
+	 * never restart in place (channel change recreates it). With
+	 * no restart op the SM would sit in RESTART_PROGRESS waiting
+	 * for a response nobody sends; fail the restart explicitly
+	 * instead. RESTART_REQ_FAIL moves RESTART_PROGRESS to
+	 * SUSPEND (and DISCONN_PROGRESS likewise), from where
+	 * stop_and_wait() drives DOWN -> STOP -> INIT; it never
+	 * reopens TX admission, which stays closed once closing.
+	 */
+	mlme_err("mgmt tx helper restart refused vdev %d",
+		 wlan_vdev_get_id(vdev_mlme->vdev));
+	wlan_vdev_mgmt_tx_helper_close_admission(vdev_mlme->vdev);
+	mlme_vdev_sm_deliver_event(vdev_mlme,
+				   WLAN_VDEV_SM_EV_RESTART_REQ_FAIL,
+				   data_len, data);
+	return QDF_STATUS_E_NOSUPPORT;
+}
+
+static QDF_STATUS mgmt_tx_helper_disconnect_peers(
+					struct vdev_mlme_obj *vdev_mlme,
+					uint16_t data_len, void *data)
+{
+	/*
+	 * The helper has no BSS peer to disconnect; its only peer is
+	 * the firmware self-peer, deleted by the delete chain, not
+	 * here. SUSPEND substates wait for DISCONNECT_COMPLETE after
+	 * calling this op, so deliver it immediately instead of
+	 * stranding the SM (previously no op: the inline wrapper
+	 * returned success and nobody completed the disconnect).
+	 */
+	wlan_vdev_mgmt_tx_helper_close_admission(vdev_mlme->vdev);
+	mlme_vdev_sm_deliver_event(vdev_mlme,
+				   WLAN_VDEV_SM_EV_DISCONNECT_COMPLETE,
+				   data_len, data);
+	return QDF_STATUS_SUCCESS;
+}
+
 static QDF_STATUS mgmt_tx_helper_stop_send(struct vdev_mlme_obj *vdev_mlme,
 					   uint16_t data_len, void *data)
 {
 	QDF_STATUS status;
 
-	/* Also close admission for teardown initiated outside the SME wrapper. */
+	/*
+	 * Also close admission for teardown initiated outside the SME
+	 * wrapper. If that fails (helper state already gone), still
+	 * send the FW STOP: returning here would strand the SM in
+	 * STOP_PROGRESS with firmware still started.
+	 */
 	status = wlan_vdev_mgmt_tx_helper_close_admission(vdev_mlme->vdev);
 	if (QDF_IS_STATUS_ERROR(status))
-		return status;
+		mlme_err("helper close admission failed %d; stopping anyway",
+			 status);
 
 	status = vdev_mgr_stop_send(vdev_mlme);
 	if (QDF_IS_STATUS_ERROR(status))
@@ -1488,6 +1535,8 @@ static QDF_STATUS mgmt_tx_helper_ext_stop_rsp(
 
 static struct vdev_mlme_ops mgmt_tx_helper_mlme_ops = {
 	.mlme_vdev_start_send = mgmt_tx_helper_start_send,
+	.mlme_vdev_restart_send = mgmt_tx_helper_restart_send,
+	.mlme_vdev_disconnect_peers = mgmt_tx_helper_disconnect_peers,
 	.mlme_vdev_start_continue = mgmt_tx_helper_start_continue,
 	.mlme_vdev_start_req_failed = mgmt_tx_helper_start_req_failed,
 	.mlme_vdev_stop_send = mgmt_tx_helper_stop_send,
