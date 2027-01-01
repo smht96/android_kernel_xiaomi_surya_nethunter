@@ -21404,6 +21404,7 @@ csr_find_session_by_type(struct mac_context *mac_ctx, enum QDF_OPMODE type)
 	uint32_t i, session_id = WLAN_UMAC_VDEV_ID_MAX;
 	struct csr_roam_session *session_ptr;
 	struct wlan_objmgr_vdev *vdev;
+	bool is_helper;
 
 	for (i = 0; i < WLAN_MAX_VDEVS; i++) {
 		if (!CSR_IS_SESSION_VALID(mac_ctx, i))
@@ -21411,13 +21412,13 @@ csr_find_session_by_type(struct mac_context *mac_ctx, enum QDF_OPMODE type)
 
 		vdev = wlan_objmgr_get_vdev_by_id_from_psoc(mac_ctx->psoc, i,
 							    WLAN_LEGACY_MAC_ID);
-		if (vdev) {
-			bool is_helper = wlan_vdev_is_mgmt_tx_helper(vdev);
+		if (!vdev)
+			continue;
 
-			wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_MAC_ID);
-			if (is_helper)
-				continue;
-		}
+		is_helper = wlan_vdev_is_mgmt_tx_helper(vdev);
+		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_MAC_ID);
+		if (is_helper)
+			continue;
 
 		session_ptr = CSR_GET_SESSION(mac_ctx, i);
 		if (type == session_ptr->bssParams.bssPersona) {
