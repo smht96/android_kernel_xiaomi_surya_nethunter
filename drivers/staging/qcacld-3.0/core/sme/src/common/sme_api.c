@@ -4597,7 +4597,7 @@ sme_vdev_create_mgmt_tx_helper(mac_handle_t mac_handle,
 	qdf_mem_copy(&helper_params, vdev_params, sizeof(helper_params));
 	helper_params.flags &= ~(WLAN_VDEV_C_IBSS | WLAN_VDEV_C_HOSTAP |
 				    WLAN_VDEV_C_AHDEMO | WLAN_VDEV_C_MONITOR |
-				    WLAN_VDEV_C_WDS);
+				    WLAN_VDEV_C_WDS | WLAN_VDEV_C_BGSCAN);
 	helper_params.flags |= WLAN_VDEV_C_MGMT_TX_HELPER;
 
 	return sme_vdev_create(mac_handle, &helper_params);
