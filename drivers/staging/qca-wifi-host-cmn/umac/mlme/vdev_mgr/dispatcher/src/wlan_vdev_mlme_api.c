@@ -194,6 +194,13 @@ QDF_STATUS wlan_vdev_chan_config_valid(struct wlan_objmgr_vdev *vdev)
 }
 
 qdf_export_symbol(wlan_vdev_chan_config_valid);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_tx_begin);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_tx_complete);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_close_and_wait);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_start_and_wait);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_stop_and_wait);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_mark_ready);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_mark_stopped);
 
 QDF_STATUS wlan_vdev_mlme_is_csa_restart(struct wlan_objmgr_vdev *vdev)
 {
