@@ -17594,7 +17594,7 @@ QDF_STATUS csr_setup_vdev_session(struct vdev_mlme_obj *vdev_mlme)
 				   &session->roamingTimerInfo);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		sme_err("cannot allocate memory for Roaming timer");
-		return status;
+		goto rollback_session;
 	}
 
 	status = qdf_mc_timer_init(&session->roaming_offload_timer,
@@ -17603,12 +17603,8 @@ QDF_STATUS csr_setup_vdev_session(struct vdev_mlme_obj *vdev_mlme)
 				   &session->roamingTimerInfo);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		sme_err("mem fail for roaming timer");
-		return status;
-	}
-
-	if (QDF_IS_STATUS_ERROR(status)) {
-		sme_err("timer init failed for join failure timer");
-		return status;
+		qdf_mc_timer_destroy(&session->hTimerRoaming);
+		goto rollback_session;
 	}
 
 	ht_cap_info = &mac_ctx->mlme_cfg->ht_caps.ht_cap_info;
@@ -17660,6 +17656,20 @@ QDF_STATUS csr_setup_vdev_session(struct vdev_mlme_obj *vdev_mlme)
 		wlan_mlme_update_oce_flags(mac_ctx->pdev);
 	}
 
+	return status;
+
+rollback_session:
+	/*
+	 * Timer-init failure after sessionActive/FT were set:
+	 * roll back inside this function. The early MAC/session
+	 * conflict returns above must not clean up (that session
+	 * belongs to another vdev), and the SME caller cannot
+	 * distinguish them, so without this the session wedges
+	 * active forever and every later create for this
+	 * MAC/vdev_id fails.
+	 */
+	sme_ft_close(MAC_HANDLE(mac_ctx), session->sessionId);
+	session->sessionActive = false;
 	return status;
 }
 

@@ -915,7 +915,16 @@ void wlan_mgmt_txrx_desc_put(
 		 */
 		desc->state = MGMT_TXRX_DESC_FREE;
 		mgmt_txrx_desc_clear_locked(desc);
-		qdf_list_insert_front(
+		/*
+		 * FIFO reuse (insert back, allocate front): a
+		 * duplicate/late FW completion for this ID then
+		 * almost certainly lands while it is still FREE
+		 * and is rejected, instead of claiming the very
+		 * next submission under LIFO reuse. Mitigation
+		 * only -- completion carries no generation, so
+		 * exactly-once remains a FW contract (H9).
+		 */
+		qdf_list_insert_back(
 			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list,
 			&desc->entry);
 		break;
@@ -984,8 +993,9 @@ bool wlan_mgmt_txrx_desc_put_submitting(
 	/* Still our incarnation: retire it exactly once. */
 	desc->state = MGMT_TXRX_DESC_FREE;
 	mgmt_txrx_desc_clear_locked(desc);
-	qdf_list_insert_front(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list,
-			      &desc->entry);
+	/* FIFO reuse: see desc_put() (H9 mitigation). */
+	qdf_list_insert_back(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list,
+			     &desc->entry);
 	release_wakelock =
 		mgmt_txrx_pool_wakelock_release_locked(mgmt_txrx_pdev_ctx);
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
