@@ -32,6 +32,7 @@
 #include "wlan_objmgr_peer_obj.h"
 #include "qdf_nbuf.h"
 #include "wlan_lmac_if_api.h"
+#include "wlan_mgmt_txrx_tgt_api.h"
 
 /**
  * wlan_mgmt_txrx_psoc_obj_create_notification() - called from objmgr when psoc
@@ -881,8 +882,13 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 		 * so helper inflight refs and caller contexts are also released.
 		 */
 		if (is_helper) {
-			mgmt_txrx_tx_completion_handler(pdev, index,
-							QDF_STATUS_E_FAILURE, NULL);
+			/*
+			 * tx_drain_nbuf_op above has performed the target-side drain.
+			 * Reuse the canonical descriptor retirement callback so the
+			 * helper inflight reservation and caller context are released.
+			 */
+			tgt_mgmt_txrx_tx_completion_handler(pdev, index,
+							   QDF_STATUS_E_FAILURE, NULL);
 		} else {
 			qdf_nbuf_free(mgmt_desc->nbuf);
 			wlan_objmgr_peer_release_ref(mgmt_desc->peer,
