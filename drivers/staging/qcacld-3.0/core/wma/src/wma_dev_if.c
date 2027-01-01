@@ -82,6 +82,7 @@
 #include "wlan_ocb_ucfg_api.h"
 #include "init_deinit_lmac.h"
 #include <target_if.h>
+#include <target_if_psoc_wake_lock.h>
 #include "wlan_policy_mgr_ucfg.h"
 #include "wlan_mlme_public_struct.h"
 #include "wlan_mlme_api.h"
@@ -1257,6 +1258,12 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 	if (wlan_vdev_is_mgmt_tx_helper(iface->vdev)) {
 		struct vdev_mlme_obj *helper_mlme;
 		enum wlan_vdev_sm_evt event;
+
+		/*
+		 * Unlike a normal STA, the helper intentionally never sends
+		 * VDEV_UP. Release the START wakelock on every response path.
+		 */
+		target_if_wake_lock_timeout_release(psoc, START_WAKELOCK);
 
 		if (QDF_IS_STATUS_SUCCESS(rsp->status)) {
 			iface->tx_streams = rsp->cfgd_tx_streams;
