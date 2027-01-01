@@ -672,7 +672,8 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	    hdd_mgmt_inject.adapter == adapter &&
 	    hdd_mgmt_inject.helper_freq == freq &&
 	    !qdf_mem_cmp(hdd_mgmt_inject.monitor_mac,
-			 adapter->mac_addr.bytes, QDF_MAC_ADDR_SIZE))
+			 adapter->mac_addr.bytes, QDF_MAC_ADDR_SIZE) &&
+	    wlan_vdev_mgmt_tx_helper_is_ready(hdd_mgmt_inject.helper_vdev))
 		return QDF_STATUS_SUCCESS;
 
 	if (hdd_mgmt_inject.helper_vdev) {
@@ -869,7 +870,8 @@ static bool hdd_mgmt_inject_helper_ready_locked(struct hdd_adapter *adapter,
 	       hdd_mgmt_inject.adapter == adapter &&
 	       hdd_mgmt_inject.helper_freq == freq &&
 	       !qdf_mem_cmp(hdd_mgmt_inject.monitor_mac,
-			    adapter->mac_addr.bytes, QDF_MAC_ADDR_SIZE);
+			    adapter->mac_addr.bytes, QDF_MAC_ADDR_SIZE) &&
+	       wlan_vdev_mgmt_tx_helper_is_ready(hdd_mgmt_inject.helper_vdev);
 }
 
 enum hdd_mgmt_inject_reject {

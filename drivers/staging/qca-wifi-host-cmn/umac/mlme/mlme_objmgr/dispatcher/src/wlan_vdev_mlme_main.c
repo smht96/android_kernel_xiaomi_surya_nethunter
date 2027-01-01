@@ -117,6 +117,35 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev)
 	return status;
 }
 
+bool wlan_vdev_mgmt_tx_helper_is_ready(struct wlan_objmgr_vdev *vdev)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+	bool ready;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return false;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return false;
+
+	/*
+	 * Same admission predicate as tx_begin(): parked in
+	 * START/CONN_PROGRESS and not closing. A helper driven out
+	 * of that state by a generic restart/disconnect/DOWN must
+	 * not be reported ready, or HDD would keep submitting to a
+	 * dead helper and never recreate it.
+	 */
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	ready = !vdev_mlme->mgmt_tx_helper_closing &&
+		vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
+		vdev->vdev_mlme.mlme_substate ==
+				WLAN_VDEV_SS_START_CONN_PROGRESS;
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+
+	return ready;
+}
+
 void wlan_vdev_mgmt_tx_helper_tx_complete(struct wlan_objmgr_vdev *vdev)
 {
 	struct vdev_mlme_obj *vdev_mlme;
@@ -190,6 +219,23 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
 	qdf_mem_copy(vdev->vdev_mlme.des_chan, channel,
 		     sizeof(struct wlan_channel));
 	wlan_vdev_obj_unlock(vdev);
+
+	/*
+	 * The helper bypasses LIM pre-vdev-start, so nothing sets
+	 * mgmt.generic.phy_mode and VDEV_START would encode
+	 * phy_mode 0 (WMI_HOST_MODE_11A) on every band -- a
+	 * wrong-band mode on 2.4 GHz. The helper always starts
+	 * 20 MHz (see HDD ensure), so encode HT20 for the band:
+	 * WMI_HOST_MODE_11NG_HT20 (5) below 3 GHz,
+	 * WMI_HOST_MODE_11NA_HT20 (4) otherwise. Values are the
+	 * FW phymode encoding stored by lim_set_ch_phy_mode()
+	 * via wma_host_to_fw_phymode().
+	 */
+	vdev_mlme->mgmt.generic.phy_mode =
+		channel->ch_freq < 3000 ? 5 : 4;
+	vdev->vdev_mlme.des_chan->ch_phymode =
+		channel->ch_freq < 3000 ? WLAN_PHYMODE_11NG_HT20 :
+					  WLAN_PHYMODE_11NA_HT20;
 
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	if (vdev_mlme->mgmt_tx_helper_closing) {

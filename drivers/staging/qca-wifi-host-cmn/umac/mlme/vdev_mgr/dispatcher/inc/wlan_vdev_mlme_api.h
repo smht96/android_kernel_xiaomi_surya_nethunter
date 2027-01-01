@@ -235,6 +235,20 @@ QDF_STATUS wlan_vdev_mlme_is_init_state(struct wlan_objmgr_vdev *vdev);
 QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev);
 
 /**
+ * wlan_vdev_mgmt_tx_helper_is_ready() - helper TX admission predicate
+ * @vdev: hidden management TX VDEV
+ *
+ * True only while the helper is parked in START/CONN_PROGRESS and
+ * TX admission is not closing (the tx_begin() predicate). Callers
+ * caching a ready helper must re-check this so a helper driven
+ * out of that state by restart/disconnect/DOWN is recreated
+ * instead of wedging TX.
+ *
+ * Return: true if the helper can accept TX now
+ */
+bool wlan_vdev_mgmt_tx_helper_is_ready(struct wlan_objmgr_vdev *vdev);
+
+/**
  * wlan_vdev_mgmt_tx_helper_close_admission() - reject new helper TX
  * @vdev: hidden management TX VDEV
  *
