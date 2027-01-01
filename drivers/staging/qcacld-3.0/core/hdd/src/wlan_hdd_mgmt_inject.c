@@ -22,7 +22,7 @@
  * Monitor-mode management-frame injection through a hidden STA helper
  * vdev. Firmware discards WMI management TX submitted on a monitor
  * vdev, so frames are submitted through the normal MGMT_TXRX
- * descriptor pool owned by the monitor self-peer while
+ * descriptor pool owned by the helper self-peer while
  * wmi_mgmt_params.vdev_id carries the helper vdev id.
  * wma_mgmt_unified_cmd_send() overwrites only desc_id, and completion
  * dispatch is by descriptor id alone, so the normal unmap/callback/
@@ -73,7 +73,6 @@ struct hdd_mgmt_inject_state {
 	atomic_t inflight;
 	atomic64_t submitted;
 	atomic64_t completed_ok;
-	atomic64_t completed_no_ack;
 	atomic64_t completed_other;
 	atomic64_t rejected;
 };
@@ -85,30 +84,26 @@ static struct hdd_mgmt_inject_state hdd_mgmt_inject = {
 					hdd_mgmt_inject_ensure_work, 0),
 };
 
-struct hdd_mgmt_inject_ctx {
-	struct wlan_objmgr_vdev *helper_vdev;
-};
-
-static QDF_STATUS hdd_mgmt_inject_ota_cb(void *context, qdf_nbuf_t buf,
-					 uint32_t status,
-					 void *tx_compl_params)
+/*
+ * Download completion callback for
+ * wlan_mgmt_txrx_helper_mgmt_frame_tx(). The MGMT_TXRX layer holds
+ * the helper vdev reference and TX reservation until this returns;
+ * no helper pointer is stored here, so nothing can dereference a
+ * deleted helper. @free_buf carries the completion status as a
+ * boolean through tgt_mgmt_txrx_tx_completion_handler():
+ * COMPLETE_OK (0) arrives as false, any other status as true, so
+ * OK vs non-OK is the finest distinction available on this path.
+ */
+static QDF_STATUS hdd_mgmt_inject_download_cb(void *context,
+					      qdf_nbuf_t buf, bool free_buf)
 {
-	struct hdd_mgmt_inject_ctx *ctx = context;
-
-	/* WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK == 0, NO_ACK == 3 */
-	if (status == 0)
+	if (!free_buf)
 		atomic64_inc(&hdd_mgmt_inject.completed_ok);
-	else if (status == 3)
-		atomic64_inc(&hdd_mgmt_inject.completed_no_ack);
 	else
 		atomic64_inc(&hdd_mgmt_inject.completed_other);
 
 	qdf_nbuf_free(buf);
 	atomic_dec(&hdd_mgmt_inject.inflight);
-	if (ctx) {
-		wlan_vdev_mgmt_tx_helper_tx_complete(ctx->helper_vdev);
-		kfree(ctx);
-	}
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -281,9 +276,6 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 				     struct net_device *dev)
 {
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
-	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
-	struct wlan_objmgr_peer *peer = NULL;
-	struct hdd_mgmt_inject_ctx *ctx = NULL;
 	struct wmi_mgmt_params mgmt_param = {0};
 	qdf_nbuf_t nbuf = NULL;
 	uint32_t freq;
@@ -326,30 +318,19 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 		goto drop_locked;
 	}
 
-	/* monitor self-peer owns the MGMT_TXRX descriptor */
-	peer = wlan_objmgr_get_peer(hdd_ctx->psoc,
-			wlan_objmgr_pdev_get_pdev_id(hdd_ctx->pdev),
-			adapter->mac_addr.bytes, WLAN_MGMT_NB_ID);
-	if (!peer || wlan_peer_get_vdev(peer) != adapter->vdev) {
-		hdd_err("monitor self-peer not found");
-		goto drop_locked;
-	}
-
-	ctx = kzalloc(sizeof(*ctx), GFP_ATOMIC);
-	if (!ctx)
-		goto drop_locked;
-	ctx->helper_vdev = hdd_mgmt_inject.helper_vdev;
-
+	/*
+	 * Helper self-peer owns the MGMT_TXRX descriptor. The helper
+	 * API verifies the marker, takes a vdev reference and a TX
+	 * reservation, looks the self-peer up by helper MAC and
+	 * releases all of it only after the download callback
+	 * returns, so teardown/SSR cannot free state an outstanding
+	 * completion still references.
+	 */
 	nbuf = qdf_nbuf_alloc(NULL, frame_len, 0, 4, false);
 	if (!nbuf)
 		goto drop_locked;
 	qdf_mem_copy(qdf_nbuf_put_tail(nbuf, frame_len),
 		     skb->data + offset, frame_len);
-
-	status = wlan_vdev_mgmt_tx_helper_tx_begin(
-					hdd_mgmt_inject.helper_vdev);
-	if (QDF_IS_STATUS_ERROR(status))
-		goto drop_locked;
 
 	mgmt_param.tx_frame = nbuf;
 	mgmt_param.frm_len = frame_len;
@@ -361,35 +342,26 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	mgmt_param.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
 
 	atomic_inc(&hdd_mgmt_inject.inflight);
-	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, ctx, nbuf, NULL,
-					     hdd_mgmt_inject_ota_cb,
-					     WLAN_UMAC_COMP_MLME,
-					     &mgmt_param);
-	wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
-	peer = NULL;
+	status = wlan_mgmt_txrx_helper_mgmt_frame_tx(
+					hdd_mgmt_inject.helper_vdev, NULL,
+					nbuf, hdd_mgmt_inject_download_cb,
+					WLAN_UMAC_COMP_MLME, &mgmt_param);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		atomic_dec(&hdd_mgmt_inject.inflight);
-		wlan_vdev_mgmt_tx_helper_tx_complete(
-					hdd_mgmt_inject.helper_vdev);
 		hdd_err("mgmt tx submit failed status %d", status);
 		goto drop_locked;
 	}
-	/* nbuf/ctx ownership transferred to completion lifecycle */
+	/* nbuf ownership transferred to completion lifecycle */
 	atomic64_inc(&hdd_mgmt_inject.submitted);
 	nbuf = NULL;
-	ctx = NULL;
 	mutex_unlock(&hdd_mgmt_inject.lock);
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 
 drop_locked:
 	atomic64_inc(&hdd_mgmt_inject.rejected);
-	if (peer)
-		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 	if (nbuf)
 		qdf_nbuf_free(nbuf);
-	if (ctx)
-		kfree(ctx);
 	mutex_unlock(&hdd_mgmt_inject.lock);
 drop:
 	dev_kfree_skb_any(skb);
