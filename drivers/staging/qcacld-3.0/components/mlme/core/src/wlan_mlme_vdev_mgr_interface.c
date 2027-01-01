@@ -1453,19 +1453,9 @@ static QDF_STATUS mgmt_tx_helper_ext_start_rsp(
 				struct vdev_mlme_obj *vdev_mlme,
 				struct vdev_start_response *rsp)
 {
-	enum wlan_vdev_sm_evt event;
-
-	if (!rsp)
-		return QDF_STATUS_E_INVAL;
-
-	event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
-		WLAN_VDEV_SM_EV_START_RESP :
-		WLAN_VDEV_SM_EV_START_REQ_FAIL;
-
-	return wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev, event,
-					     sizeof(*rsp), rsp);
+	/* WMA has a helper-only response path with no BSS/assoc lookup. */
+	return wma_vdev_start_resp_handler(vdev_mlme, rsp);
 }
-
 static QDF_STATUS mgmt_tx_helper_ext_stop_rsp(
 				struct vdev_mlme_obj *vdev_mlme,
 				struct vdev_stop_response *rsp)
