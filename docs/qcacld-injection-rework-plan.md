@@ -1272,3 +1272,21 @@ Do not add a second self-peer creation call. The relevant remaining questions fo
 4. Can the exceptional post-WMI error path in `wma_create_peer()` be fixed independently with a proper rollback, if its failure condition is genuinely reachable?
 
 The next source check should trace monitor self-peer creation through datapath peer-map and the first monitor RX/TX consumers, with no speculative lifecycle changes. No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — monitor startup ordering and peer readiness boundary (2027-01-01)
+
+The HDD monitor startup path was connected to the newly discovered SME creation call:
+
+- `hdd_start_station_adapter()` calls `hdd_vdev_create()`.
+- `hdd_vdev_create()` calls `sme_vdev_create()`.
+- `sme_vdev_create()` creates the monitor self-peer through `mlme_vdev_self_peer_create()` before returning the vdev to HDD.
+- The global-monitor open path then calls `hdd_set_mon_rx_cb()`; the SSR restore path for monitor similarly calls `hdd_start_station_adapter()` before `hdd_set_mon_rx_cb()`.
+- `hdd_set_mon_rx_cb()` calls `cdp_vdev_register()`, then `cdp_peer_register()` for the monitor adapter's own MAC, and then `sme_create_mon_session()`. The source comment says the peer was created by the old WMA attach path; the current SME call above is the actual creation route.
+- The previously traced `cdp_peer_register()` resolves an existing DP peer and changes its state; it does not create the peer. Its success therefore confirms that the host DP peer is present, not that firmware peer-ID mapping has completed.
+
+The timing distinction is important: `wma_create_peer()` creates the object-manager and DP peer before sending `WMI_PEER_CREATE`, then calls `cdp_peer_setup()` and returns after command submission. The firmware HTT peer-map event is asynchronous. The existing `fw_create_pending` flag is cleared by that event, but no completion/wait primitive was found in the inspected path. Thus the host monitor RX callback registration can see the DP peer before the firmware peer map arrives. The safe point for management TX remains unproven.
+
+A rollback defect is also visible in the exceptional `wma_create_peer()` branch: if `cdp_get_vdev_mac_addr()` returns NULL after WMI peer-create submission and `cdp_peer_setup()`, the function returns `QDF_STATUS_E_FAULT` without deleting the peer or decrementing `peer_count`. `sme_vdev_create()` then rolls back CSR and calls `wma_cleanup_vdev()`; that cleanup detaches the CDP vdev and releases its WMA reference, but does not remove this newly created peer. This is a concrete error-path leak if that NULL condition is reachable. It is separate from the normal monitor peer creation sequence and should be fixed with a narrowly scoped rollback after confirming the expected CDP vdev-MAC contract.
+
+Next: inspect the peer-map-to-TX relationship for monitor mode and the target's explicit monitor TX restrictions. Do not add polling, a timer, or a second peer creation call. No kernel source files or device settings were changed.
