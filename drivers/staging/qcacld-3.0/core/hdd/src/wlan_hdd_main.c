@@ -13729,6 +13729,20 @@ int hdd_wlan_stop_modules(struct hdd_context *hdd_ctx, bool ftm_mode)
 	}
 
 	hdd_bus_bw_compute_timer_stop(hdd_ctx);
+
+	/*
+	 * Hidden mgmt-TX helper shutdown before any CDS teardown:
+	 * unload/mode-change/idle-stop/SSR-stop reach here without
+	 * __hdd_stop() (hdd_stop_all_adapters() is not ndo_stop),
+	 * and adapter cleanup after cds_close() could only
+	 * invalidate. This closes injection admission, cancels
+	 * deferred ensure/TX work and deletes or invalidates the
+	 * helper while the target may still be ready. Placed after
+	 * the idle-stop -EAGAIN abort above so an aborted stop does
+	 * not tear the helper down. Idempotent.
+	 */
+	hdd_mon_mgmt_inject_shutdown();
+
 	hdd_deregister_policy_manager_callback(hdd_ctx->psoc);
 
 	/* free user wowl patterns */

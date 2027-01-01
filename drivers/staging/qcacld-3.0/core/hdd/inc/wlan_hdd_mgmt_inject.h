@@ -82,6 +82,20 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter);
  * the helper. Never submit to a stale helper vdev id.
  */
 void hdd_mon_mgmt_inject_ssr_invalidate(void);
+
+/**
+ * hdd_mon_mgmt_inject_shutdown() - module-stop helper shutdown
+ *
+ * Called from hdd_wlan_stop_modules() before cds_post_disable()/
+ * cds_close() on every module-stop path (unload, mode change, idle
+ * stop, SSR stop), which bypass __hdd_stop(). Closes admission,
+ * sets the shutdown flag and bumps the epoch, cancels TX/ensure
+ * work without holding the lifecycle mutex, then deletes the
+ * helper if the target is ready or invalidates it if not. No
+ * retry work is left scheduled. Idempotent; the next monitor open
+ * clears shutdown and reopens admission.
+ */
+void hdd_mon_mgmt_inject_shutdown(void);
 #else
 static inline netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 						   struct net_device *dev)
@@ -99,6 +113,10 @@ static inline void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 }
 
 static inline void hdd_mon_mgmt_inject_ssr_invalidate(void)
+{
+}
+
+static inline void hdd_mon_mgmt_inject_shutdown(void)
 {
 }
 #endif /* FEATURE_MONITOR_MODE_SUPPORT */
