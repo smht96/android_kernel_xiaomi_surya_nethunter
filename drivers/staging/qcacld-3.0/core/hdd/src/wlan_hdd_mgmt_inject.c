@@ -496,10 +496,10 @@ static bool hdd_mgmt_inject_shutdown_snapshot(uint32_t *epoch)
 
 static bool hdd_mgmt_inject_epoch_changed(uint32_t epoch)
 {
-	uint32_t current;
+	uint32_t cur_epoch;
 
-	hdd_mgmt_inject_shutdown_snapshot(&current);
-	return current != epoch;
+	hdd_mgmt_inject_shutdown_snapshot(&cur_epoch);
+	return cur_epoch != epoch;
 }
 
 /*
