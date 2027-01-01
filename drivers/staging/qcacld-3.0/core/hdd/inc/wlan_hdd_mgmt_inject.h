@@ -29,11 +29,21 @@ struct hdd_adapter;
  * @skb: radiotap + 802.11 management frame from userspace
  * @dev: monitor net device
  *
- * Validates and strips radiotap, then submits the management frame
- * through the normal MGMT_TXRX descriptor pool with the monitor
- * self-peer owning the descriptor while the WMI command carries the
- * hidden STA helper vdev id (firmware rejects management TX submitted
- * on a monitor vdev). Takes ownership of @skb in all cases.
+ * Atomic context (ndo_start_xmit): validates and strips radiotap,
+ * snapshots the monitor frequency and enqueues the skb on a bounded
+ * FIFO (32 frames / 64 KiB, drop-tail, counted by reason) for a
+ * process-context worker. The worker revalidates admission epoch,
+ * adapter, frequency, target and helper readiness, then submits the
+ * management frame (at most 2350 bytes) through the normal
+ * MGMT_TXRX descriptor pool with the hidden STA helper self-peer
+ * owning the descriptor while the WMI command carries the helper
+ * vdev id (firmware rejects management TX submitted on a monitor
+ * vdev). Radiotap TX parameters other than length/FLAGS are ignored;
+ * a radiotap FCS flag, reserved management subtypes and ToDS/FromDS
+ * are rejected. Frames arriving before the helper is ready, after a
+ * channel change, or with no monitor channel set are dropped and
+ * helper creation is scheduled; injection tools retry. Takes
+ * ownership of @skb in all cases.
  *
  * Return: NETDEV_TX_OK
  */
@@ -41,12 +51,23 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 				     struct net_device *dev);
 
 /**
+ * hdd_mon_mgmt_inject_admission_open() - reopen injection admission
+ *
+ * Called after a successful monitor interface open to undo the
+ * admission close performed by hdd_mon_mgmt_inject_teardown().
+ * Frames queued before that close were purged and stay dropped.
+ */
+void hdd_mon_mgmt_inject_admission_open(void);
+
+/**
  * hdd_mon_mgmt_inject_teardown() - destroy helper for a monitor adapter
  * @adapter: monitor adapter being stopped
  *
- * Closes TX admission, waits for real MGMT_TXRX completions, then
- * stops and deletes the hidden STA helper through the normal SME
- * path. Safe to call when no helper was created.
+ * Closes TX admission, purges queued frames, cancels the TX and
+ * ensure works without holding the lifecycle mutex, waits for real
+ * MGMT_TXRX completions, then stops and deletes the hidden STA
+ * helper through the normal SME path. Safe to call when no helper
+ * was created; admission reopens on the next monitor open.
  */
 void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter);
 
@@ -54,9 +75,11 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter);
  * hdd_mon_mgmt_inject_ssr_invalidate() - invalidate helper on SSR
  *
  * Firmware restart destroys the firmware helper vdev while host state
- * survives. Close TX admission and destroy the stale helper from work
- * context; the next TX after recovery recreates it. Never submit to
- * a stale helper vdev id.
+ * survives. Close TX admission as SSR, purge queued frames, cancel
+ * the TX and ensure works, and drop the stale helper pointers
+ * without dereferencing them; recovery shutdown deletes the host
+ * vdevs. The next TX after recovery reopens admission and recreates
+ * the helper. Never submit to a stale helper vdev id.
  */
 void hdd_mon_mgmt_inject_ssr_invalidate(void);
 #else
@@ -65,6 +88,10 @@ static inline netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 {
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
+}
+
+static inline void hdd_mon_mgmt_inject_admission_open(void)
+{
 }
 
 static inline void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)

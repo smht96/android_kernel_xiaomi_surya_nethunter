@@ -2667,6 +2667,8 @@ static int __hdd_mon_open(struct net_device *dev)
 						 PLD_BUS_WIDTH_VERY_HIGH);
 		pld_request_bus_bandwidth(hdd_ctx->parent_dev,
 					  PLD_BUS_WIDTH_VERY_HIGH);
+		/* Reopen mgmt-injection admission closed by teardown. */
+		hdd_mon_mgmt_inject_admission_open();
 	}
 
 	return ret;
