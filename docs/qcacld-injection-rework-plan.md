@@ -1181,3 +1181,17 @@ This closes the common vdev-manager state-machine/target-response route examined
 **Important scope limit:** this is still a source-path audit, not proof that the running firmware never creates an implicit peer or that no out-of-tree/vendor integration exists. The next decisive evidence would be a safe runtime observation of monitor-vdev peer state, or a complete call-site index from a local source checkout. Do not activate monitor mode on the user's daily device solely for this test without explicit approval. Do not add a speculative call to `wma_vdev_self_peer_create()`.
 
 No kernel source or device settings changed.
+
+
+## Stage 1 follow-up — target vdev-create and WMI command encoder audited (2027-01-01)
+
+The target-interface implementation was traced beyond the common vdev-manager wrapper:
+
+- `target_if_vdev_mgr_create_send()` validates the vdev/parameters, obtains the WMI handle, calls `wmi_unified_vdev_create_send()`, and initializes the vdev response timer after successful command submission.
+- `wmi_unified_vdev_create_send()` dispatches to the WMI operation `send_vdev_create_cmd`.
+- The TLV implementation `send_vdev_create_cmd_tlv()` encodes vdev ID, type, subtype, flags, stream parameters and MAC address, then sends `WMI_VDEV_CREATE_CMDID`. It contains no peer-create operation.
+- Peer creation is a separate WMI operation (`send_peer_create_cmd`), not part of this vdev-create encoder.
+
+This rules out implicit peer creation by the inspected normal host target-interface/WMI vdev-create path. It does not prove that no firmware-internal behavior or other source callsite exists anywhere in the repository. The lifecycle asymmetry remains: monitor teardown explicitly expects a self-peer, but the audited normal create chain has no corresponding peer-create step.
+
+Next: complete a scoped repository-wide callsite inventory for the self-peer and peer-create entry points, including target-interface and legacy WMA/MLME paths. Do not add a speculative call to `wma_vdev_self_peer_create()`; any lifecycle repair still requires a verified creation boundary, peer-map readiness/error handling, and symmetric rollback/teardown. No kernel source files or device settings were changed.
