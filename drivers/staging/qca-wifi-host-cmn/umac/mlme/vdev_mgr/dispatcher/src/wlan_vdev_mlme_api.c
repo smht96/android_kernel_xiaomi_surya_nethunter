@@ -282,10 +282,10 @@ void wlan_vdev_mlme_cmd_unlock(struct wlan_objmgr_vdev *vdev)
 
 QDF_STATUS wlan_vdev_mlme_is_scan_allowed(struct wlan_objmgr_vdev *vdev)
 {
+	enum wlan_vdev_state state;
+
 	if (wlan_vdev_is_mgmt_tx_helper(vdev))
 		return QDF_STATUS_E_FAILURE;
-
-	enum wlan_vdev_state state;
 
 	state = wlan_vdev_mlme_get_state(vdev);
 	if ((state == WLAN_VDEV_S_INIT) ||  (state == WLAN_VDEV_S_UP) ||
