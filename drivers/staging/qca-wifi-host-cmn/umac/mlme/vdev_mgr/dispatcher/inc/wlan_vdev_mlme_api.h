@@ -220,4 +220,36 @@ QDF_STATUS wlan_vdev_mlme_is_scan_allowed(struct wlan_objmgr_vdev *vdev);
  *         FAILURE: otherwise failure
  */
 QDF_STATUS wlan_vdev_mlme_is_init_state(struct wlan_objmgr_vdev *vdev);
+/**
+ * wlan_vdev_mgmt_tx_helper_tx_begin() - reserve one helper TX operation
+ * @vdev: hidden management TX VDEV
+ *
+ * Atomically rejects new TX once teardown has closed the helper and counts
+ * accepted TX operations until their real completion callbacks run.
+ *
+ * Return: QDF_STATUS_SUCCESS or an error if the helper is closing/invalid
+ */
+QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev);
+
+/**
+ * wlan_vdev_mgmt_tx_helper_tx_complete() - retire a completed helper TX
+ * @vdev: hidden management TX VDEV
+ *
+ * Called only after the real MGMT_TXRX completion callback has finished.
+ */
+void wlan_vdev_mgmt_tx_helper_tx_complete(struct wlan_objmgr_vdev *vdev);
+
+/**
+ * wlan_vdev_mgmt_tx_helper_close_and_wait() - close TX admission and wait
+ * @vdev: hidden management TX VDEV
+ * @timeout_ms: maximum wait in milliseconds
+ *
+ * Does not drain or synthesize completions. A timeout leaves admission
+ * closed and the VDEV must not be deleted while any TX remains outstanding.
+ *
+ * Return: QDF_STATUS_SUCCESS only after every accepted TX has completed
+ */
+QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
+		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms);
+
 #endif
