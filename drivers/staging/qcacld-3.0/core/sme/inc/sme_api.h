@@ -378,6 +378,20 @@ sme_nss_chains_update(mac_handle_t mac_handle,
 struct wlan_objmgr_vdev *sme_vdev_create(mac_handle_t mac_handle,
 				  struct wlan_vdev_create_params *vdev_params);
 
+/**
+ * sme_vdev_create_mgmt_tx_helper() - Create the internal management TX STA
+ * @mac_handle: The handle returned by mac_open
+ * @vdev_params: normal STA VDEV parameters with a unique MAC address
+ *
+ * Creates a hidden STA helper through the standard VDEV setup lifecycle.
+ * The returned object must be deleted with sme_vdev_delete().
+ *
+ * Return: newly created VDEV object or NULL on failure
+ */
+struct wlan_objmgr_vdev *
+sme_vdev_create_mgmt_tx_helper(mac_handle_t mac_handle,
+			       const struct wlan_vdev_create_params *vdev_params);
+
 
 /**
  * sme_vdev_delete() - Delete vdev for given id
