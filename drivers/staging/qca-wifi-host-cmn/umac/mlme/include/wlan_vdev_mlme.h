@@ -557,6 +557,8 @@ struct vdev_mlme_obj {
 	qdf_spinlock_t mgmt_tx_helper_lock;
 	qdf_atomic_t mgmt_tx_helper_inflight;
 	qdf_event_t mgmt_tx_helper_idle;
+	qdf_event_t mgmt_tx_helper_ready;
+	qdf_event_t mgmt_tx_helper_stopped;
 	bool mgmt_tx_helper_initialized;
 	bool mgmt_tx_helper_closing;
 };
