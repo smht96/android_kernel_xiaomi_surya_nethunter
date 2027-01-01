@@ -995,3 +995,22 @@ Rechecked the concrete send path and the monitor self-peer assignment/deletion s
 **Decision gate:** stop short of implementing injection. The next evidence should be the actual firmware service-ready log from this device and an authoritative monitor self-peer creation path for this exact source/firmware combination. If either is absent, the safe outcome is to keep the monitor/injection feature disabled rather than introduce a speculative peer or DMA lifecycle.
 
 No kernel source or device settings changed.
+
+
+## Stage 1 follow-up — complete WMA and MLME self-peer call-site audit
+
+The remaining WMA C files were scanned for `wma_vdev_self_peer_create()`, `mlme_vdev_self_peer_create()`, and `wma_create_peer()`. The only monitor self-peer implementation remains in `wma_dev_if.c`; other `wma_create_peer()` calls belong to separate peer workflows, including NAN datapath. No additional WMA caller was found.
+
+The MLME component's C files were also checked. `wlan_mlme_vdev_mgr_interface.c` contains the wrapper `mlme_vdev_self_peer_create()`, which forwards to WMA. The wrapper is not invoked by the other MLME C files inspected.
+
+The decisive lifecycle detail is in that same vdev-manager interface:
+
+- `vdevmgr_mlme_ext_post_hdl_create()`, registered as `.mlme_vdev_ext_hdl_post_create`, is a no-op returning success.
+- The monitor operation table `mon_mlme_ops` registers monitor start/restart, start-continue, up, peer-disconnect, stop, down, and response callbacks. It does not register or call a self-peer-create operation.
+- The monitor start callback path is therefore not shown creating the self-peer through the MLME operations registered here.
+
+This strengthens the previous finding: the code contains a monitor self-peer creation helper and a public MLME wrapper, but the examined WMA/MLME vdev lifecycle does not wire that wrapper into monitor-vdev post-create or monitor start. This is stronger than merely not finding a call in the monitor start function.
+
+**Scope qualification:** this is a source audit of the complete WMA C-file inventory and the MLME C files, together with the previously inspected HDD, monitor, and target-interface lifecycle paths. It is not a formal proof that no indirect caller exists anywhere in every component or through generated/out-of-tree code. Before considering a fix, inspect the complete repository-wide reference set and verify the exact runtime lifecycle on the target. Do not add a speculative call to the no-op post-create hook: peer creation must be ordered against vdev creation, firmware peer-map readiness, monitor open, and peer teardown.
+
+**Decision:** the host-managed MGMT_TXRX injection route remains blocked. The next work is to establish whether any repository-wide indirect caller exists and, if not, document the lifecycle gap as a baseline limitation. No kernel source or device settings changed.
