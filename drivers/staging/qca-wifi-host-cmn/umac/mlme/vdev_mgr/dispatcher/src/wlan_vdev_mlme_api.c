@@ -195,6 +195,7 @@ QDF_STATUS wlan_vdev_chan_config_valid(struct wlan_objmgr_vdev *vdev)
 
 qdf_export_symbol(wlan_vdev_chan_config_valid);
 qdf_export_symbol(wlan_vdev_mgmt_tx_helper_tx_begin);
+qdf_export_symbol(wlan_vdev_mgmt_tx_helper_close_admission);
 qdf_export_symbol(wlan_vdev_mgmt_tx_helper_tx_complete);
 qdf_export_symbol(wlan_vdev_mgmt_tx_helper_close_and_wait);
 qdf_export_symbol(wlan_vdev_mgmt_tx_helper_start_and_wait);
