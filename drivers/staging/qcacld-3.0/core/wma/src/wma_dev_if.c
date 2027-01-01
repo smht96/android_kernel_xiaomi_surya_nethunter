@@ -1249,6 +1249,47 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 		return QDF_STATUS_E_FAILURE;
 	}
 
+	/*
+	 * The hidden management TX STA has no BSS peer or association state.
+	 * Preserve only the common START response bookkeeping, then route the
+	 * response directly to its dedicated MLME state machine callbacks.
+	 */
+	if (wlan_vdev_is_mgmt_tx_helper(iface->vdev)) {
+		struct vdev_mlme_obj *helper_mlme;
+		enum wlan_vdev_sm_evt event;
+
+		if (QDF_IS_STATUS_SUCCESS(rsp->status)) {
+			iface->tx_streams = rsp->cfgd_tx_streams;
+			if (wlan_res_cfg->use_pdev_id) {
+				if (rsp->mac_id == OL_TXRX_PDEV_ID) {
+					wma_err("soc level id received for helper mac id");
+					return QDF_STATUS_E_INVAL;
+				}
+				iface->mac_id = WMA_PDEV_TO_MAC_MAP(rsp->mac_id);
+			} else {
+				iface->mac_id = rsp->mac_id;
+			}
+			if (!iface->vdev->vdev_mlme.bss_chan ||
+			    !iface->vdev->vdev_mlme.des_chan)
+				return QDF_STATUS_E_INVAL;
+			qdf_mem_copy(iface->vdev->vdev_mlme.bss_chan,
+				     iface->vdev->vdev_mlme.des_chan,
+				     sizeof(struct wlan_channel));
+		}
+
+		helper_mlme = wlan_vdev_mlme_get_cmpt_obj(iface->vdev);
+		if (!helper_mlme)
+			return QDF_STATUS_E_INVAL;
+		helper_mlme->mgmt.generic.tx_pwrlimit =
+			rsp->max_allowed_tx_power;
+		event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
+			WLAN_VDEV_SM_EV_START_RESP :
+			WLAN_VDEV_SM_EV_START_REQ_FAIL;
+
+		return wlan_vdev_mlme_sm_deliver_evt(iface->vdev, event,
+						     sizeof(*rsp), rsp);
+	}
+
 	if (rsp->status == QDF_STATUS_SUCCESS) {
 		wma->interfaces[rsp->vdev_id].tx_streams =
 			rsp->cfgd_tx_streams;
