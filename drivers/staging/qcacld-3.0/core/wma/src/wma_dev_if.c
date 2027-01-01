@@ -1273,7 +1273,7 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 		if (QDF_IS_STATUS_SUCCESS(rsp->status)) {
 			iface->tx_streams = rsp->cfgd_tx_streams;
 			if (!psoc || !wlan_res_cfg || !helper_mlme) {
-				wma_err("helper START ok, bad psoc/cfg/mlme %p %p %p",
+				wma_err("helper START ok, bad psoc/cfg/mlme %pK %pK %pK",
 					psoc, wlan_res_cfg, helper_mlme);
 				fw_started_unusable = true;
 			} else if (wlan_res_cfg->use_pdev_id &&
