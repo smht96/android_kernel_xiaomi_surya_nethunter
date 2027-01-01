@@ -1207,3 +1207,18 @@ A source inventory was performed over the WMA implementation files and MLME core
 - The target vdev-manager TX/RX implementation was separately inspected; its create operation sends only the vdev-create WMI command and has no peer-create call.
 
 Scope limitation: this is a scoped callsite inventory, not a proof that no callsite exists anywhere in every C file in the full kernel tree. GitHub's connected code-search returned no indexed matches, so the next reliable step is to broaden the inventory to the remaining relevant MAC/PE, HDD, datapath and target-interface C sources using the repository tree and blob contents. Do not promote this scoped negative result into a repository-wide claim. No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — MAC/PE, HDD, datapath and target callsite sweep (2027-01-01)
+
+A broader source sweep was completed over the enumerated C sources in these relevant areas: MAC/PE (46 files), HDD (77 files), datapath Wi-Fi 3.0 (17 files), and target-interface DP/MLME (5 files). The sweep searched for the self-peer wrappers, `wma_create_peer()`, CDP peer creation, and WMI peer-create entry points.
+
+Findings:
+- No direct call to `mlme_vdev_self_peer_create()`, `wma_vdev_self_peer_create()`, or `wma_create_peer()` was found in the enumerated MAC/PE, HDD, datapath or target-interface source files.
+- The only HDD hit was a comment in `wlan_hdd_tx_rx.c:hdd_set_mon_rx_cb()` saying the monitor peer “is created wma_vdev_attach->wma_create_peer”. The function then calls `cdp_peer_register()`; earlier DP tracing established that this registers an already-existing datapath peer and does not create one. The comment therefore documents the expected legacy lifecycle, not a creation operation in this function.
+- No peer-create call was found in the enumerated target-interface DP/MLME files.
+- Datapath's explicit peer-construction functions remain available, but the previously audited monitor vdev attach path skips the ordinary STA-only automatic peer creation. Explicit WMA peer creation remains the coordinated route that creates object-manager, datapath and firmware peer state.
+
+Scope limitation: this sweep covered the enumerated relevant C-source groups, not every C/C++/generated file in the full kernel repository; the recursive Git tree response was marked truncated. This is strong scoped evidence of a missing monitor self-peer creation call in the active host lifecycle paths examined, not an absolute repository-wide proof. The HDD comment may be stale after the architecture transition. Do not insert a speculative peer-create call yet: exact ordering relative to vdev registration, firmware peer-map readiness, duplicate MAC handling, monitor RX registration, rollback and detach still needs to be established.
+
+No kernel source files or device settings were changed.
