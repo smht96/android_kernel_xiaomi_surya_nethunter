@@ -21,6 +21,7 @@
 #define _WLAN_VDEV_MLME_H_
 
 #include <wlan_vdev_mgr_tgt_if_rx_defs.h>
+#include <qdf_event.h>
 #include <wlan_objmgr_vdev_obj.h>
 #include <wlan_vdev_mlme_api.h>
 #include <wlan_ext_mlme_obj_types.h>
@@ -552,6 +553,12 @@ struct vdev_mlme_obj {
 	struct wlan_objmgr_vdev *vdev;
 	struct vdev_mlme_ops *ops;
 	mlme_vdev_ext_t *ext_vdev_ptr;
+	/* Helper-only TX admission and completion tracking. */
+	qdf_spinlock_t mgmt_tx_helper_lock;
+	qdf_atomic_t mgmt_tx_helper_inflight;
+	qdf_event_t mgmt_tx_helper_idle;
+	bool mgmt_tx_helper_initialized;
+	bool mgmt_tx_helper_closing;
 };
 
 /**
