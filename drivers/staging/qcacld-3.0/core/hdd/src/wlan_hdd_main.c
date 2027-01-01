@@ -7884,10 +7884,11 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 	qdf_mem_zero(&roam_profile, sizeof(roam_profile));
 	roam_profile.ChannelInfo.freq_list = &ch_info->freq;
 	roam_profile.ChannelInfo.numOfChannels = 1;
-	roam_profile.phyMode = ch_info->phy_mode;
 	roam_profile.ch_params.ch_width = bandwidth;
 	hdd_select_cbmode(adapter, freq,
 			  &roam_profile.ch_params);
+	/* hdd_select_cbmode() refreshes ch_info; read phy_mode after it. */
+	roam_profile.phyMode = ch_info->phy_mode;
 
 	qdf_mem_copy(bssid.bytes, adapter->mac_addr.bytes,
 		     QDF_MAC_ADDR_SIZE);
@@ -7928,9 +7929,6 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 		return qdf_status_to_os_return(status);
 	}
 
-	adapter->mon_chan_freq = freq;
-	adapter->mon_bandwidth = bandwidth;
-
 	/* block on a completion variable until vdev up success*/
 	status = qdf_wait_for_event_completion(
 				       &adapter->qdf_monitor_mode_vdev_up_event,
@@ -7951,6 +7949,14 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 				  status);
 
 		adapter->monitor_mode_vdev_up_in_progress = false;
+	} else {
+		/*
+		 * Publish the confirmed channel only after vdev-up
+		 * success (see cfg80211 path); a timed-out change must
+		 * not leave injection targeting an unconfirmed freq.
+		 */
+		adapter->mon_chan_freq = freq;
+		adapter->mon_bandwidth = bandwidth;
 	}
 
 	return qdf_status_to_os_return(status);

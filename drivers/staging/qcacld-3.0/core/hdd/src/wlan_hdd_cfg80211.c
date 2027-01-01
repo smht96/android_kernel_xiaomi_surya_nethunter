@@ -23893,10 +23893,11 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 	ch_info = &sta_ctx->ch_info;
 	roam_profile.ChannelInfo.freq_list = &ch_info->freq;
 	roam_profile.ChannelInfo.numOfChannels = 1;
-	roam_profile.phyMode = ch_info->phy_mode;
 	roam_profile.ch_params.ch_width = ch_width;
 	hdd_select_cbmode(adapter, chandef->chan->center_freq,
 			  &roam_profile.ch_params);
+	/* hdd_select_cbmode() refreshes ch_info; read phy_mode after it. */
+	roam_profile.phyMode = ch_info->phy_mode;
 
 	qdf_mem_copy(bssid.bytes, adapter->mac_addr.bytes,
 		     QDF_MAC_ADDR_SIZE);
@@ -23958,6 +23959,17 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 		adapter->monitor_mode_vdev_up_in_progress = false;
 		return qdf_status_to_os_return(status);
 	}
+
+	/*
+	 * Record the confirmed monitor channel for consumers that do
+	 * not go through SME (management-frame injection reads
+	 * mon_chan_freq/mon_bandwidth). Only after vdev-up success:
+	 * recording earlier would publish a channel firmware has not
+	 * confirmed. The wext path (wlan_hdd_set_mon_chan) is the
+	 * other writer and follows the same rule.
+	 */
+	adapter->mon_chan_freq = chandef->chan->center_freq;
+	adapter->mon_bandwidth = ch_width;
 
 	hdd_exit();
 
