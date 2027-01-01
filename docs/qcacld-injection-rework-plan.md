@@ -1486,3 +1486,15 @@ The installed device kernel was checked against the available source branches an
 The public repository evidence does not identify the exact source checkout used to compile the installed device image. It does establish that the recorded CI kernel artifact was built from the clean base revision without the candidate patch, and that the `Test` branch only stored the patch file without applying it. The installed image was built separately (or by an unrecorded process); its build banner alone cannot identify its Git commit.
 
 Do not run more monitor TX tests on this image expecting the candidate patch. Before another build, record the exact checkout commit and working-tree diff, apply no patch until the audited rework is approved, and embed the source commit in the build output or release metadata. No kernel source or device settings were changed during this checkpoint.
+
+
+### Build-profile clarification — injection feature is a driver-profile setting
+
+A follow-up read of the candidate patch and qcacld Kbuild resolves an important configuration detail:
+
+- The candidate adds `CONFIG_FEATURE_FRAME_INJECTION_SUPPORT := y` to `drivers/staging/qcacld-3.0/configs/default_defconfig`. This is **not** a kernel Kconfig symbol, so its absence from `/proc/config.gz` would not by itself prove the feature was disabled.
+- In an in-tree kernel build, qcacld `Kbuild` sets `WLAN_PROFILE := default` and includes `configs/default_defconfig`. The candidate's Kbuild additions then compile the four HDD injection objects and `wma_frame_inject.o` when that profile variable is set.
+- Therefore, if the candidate patch had been applied to the source tree used for an ordinary in-tree surya build, the default profile should enable those objects. The device's all-symbol kallsyms output showing ordinary HDD functions but none of the candidate-specific injection functions is consistent with the patch not being applied to that build tree.
+- This makes the runtime symbol check materially stronger; it is not relying on the kernel .config to expose a driver-local Make variable.
+
+No source code or device configuration was changed.
