@@ -84,6 +84,11 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev)
 	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
 		return QDF_STATUS_E_FAILURE;
 
+	if (vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_START ||
+	    vdev->vdev_mlme.mlme_substate !=
+					WLAN_VDEV_SS_START_CONN_PROGRESS)
+		return QDF_STATUS_E_BUSY;
+
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	if (vdev_mlme->mgmt_tx_helper_closing) {
 		status = QDF_STATUS_E_CANCELED;
