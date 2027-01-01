@@ -58,6 +58,8 @@
 #include <wlan_spectral_utils_api.h>
 #include "wlan_mlme_public_struct.h"
 #include "wlan_mlme_main.h"
+#include "wlan_vdev_mlme_api.h"
+#include "wlan_objmgr_vdev_obj.h"
 #include "cfg_ucfg_api.h"
 #include "wlan_fwol_ucfg_api.h"
 #include "wlan_crypto_global_api.h"
@@ -4683,6 +4685,25 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
 	/* Release the reference acquired during vdev create */
 	wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
 	return status;
+}
+
+QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
+		mac_handle_t mac_handle, struct wlan_objmgr_vdev *vdev,
+		uint32_t tx_timeout_ms, uint32_t stop_timeout_ms)
+{
+	QDF_STATUS status;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return QDF_STATUS_E_INVAL;
+
+	status = wlan_vdev_mgmt_tx_helper_stop_and_wait(vdev, tx_timeout_ms,
+							stop_timeout_ms);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		sme_err("Management TX helper did not quiesce: %d", status);
+		return status;
+	}
+
+	return sme_vdev_delete(mac_handle, vdev);
 }
 
 void sme_cleanup_session(mac_handle_t mac_handle, uint8_t vdev_id)
