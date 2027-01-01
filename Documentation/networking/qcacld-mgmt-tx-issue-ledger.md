@@ -357,3 +357,81 @@ fixed, no architecture change, no build/flash/TX:
   implementation is complete for build validation; remaining
   genuine blockers are C2/H9/H13/M11 as above plus build and
   authorised device validation.
+
+## Final residual-risk + build validation pass (2027-01-01, hardening-2)
+
+Remote verified: hardening-2 83938963f, primary
+qcacld-hidden-sta-implementation 2258af071 untouched. Three
+independent audits (mgmt_txrx/HTC/DMA, helper/HDD/SME/WMA,
+integration/ledger) found new confirmed defects, fixed:
+
+- H9 sharpened: duplicate completion in pre-send window claimed
+  the new incarnation and submitter then sent freed nbuf.
+  Fixed with send_started gate (6957bed96->2ac46eb80): FW claim
+  rejects ACTIVE+submitting+!send_started; mark failure returns
+  success-equivalent without sending. Residual: duplicate after
+  send-started indistinguishable from fast legitimate completion;
+  FW exactly-once assumption remains, token (32-bit echoed
+  desc_id in FW API) structurally feasible but unproven on surya
+  FW and host desc_id is uint16_t -- not shipped.
+- Wakelock/runtime-PM transition race: delayed allow could clear
+  protection after new submission's prevent no-opped. Fixed with
+  desired/applied split + wakelock_pm_lock serialization
+  (6957bed96->2ac46eb80). On surya prevent/allow are SNOC no-ops;
+  wake lock itself was the exposed part.
+- WMA mgmt caller NULL-peer assert + dead download block fixed
+  (6957bed96->2ac46eb80).
+- SSR reinit window: admission reopened on target_ready alone
+  (set at hif_enable, before reinit completes). Now gated on
+  target usable = ready && !recovering && !load/unload &&
+  !fw_down (0e580363f->b184d194f).
+- Delete-response status was dropped: error rsp cleared pending
+  and unblocked recreation with FW state possibly extant; CSR
+  post-failure leaked session/WMA/FW unquarantined; HDD
+  try-get-ref discarded delete status. All now quarantine
+  (0e580363f->b184d194f).
+- MLME inflight underflow unguarded; idle event force_set
+  poisoning; submit-failure wedge never self-healed (peer
+  loss/collision). Fixed: dec-if-positive, reset-then-set,
+  bounded 16-failure streak destroy/recreate
+  (0e580363f->b184d194f).
+- Build fix: local named `current` collided with arm64 macro
+  (b54539ad2->56d2a7514).
+
+Blocked dispositions unchanged, re-verified: C2 no DMA fence
+(SNOC dummy reset; hif_ce_stop comment asserts, does not prove;
+ICNSS power-off/SMMU not sequenced as fence) -- orphan+
+quarantine retained. H13 true rollback blocked except self-peer
+point (optional, not taken); quarantine also does not stop
+generic vdev ID/MAC reuse -- documented residual. M11 HTC:
+EpTxComplete not guaranteed (SSR suppression, lookup-flush
+false branch leaks pending_cmds/WMI buf), CE cancel masquerades
+as success, flush Tag ignored, callbacks under LOCK_HTC_TX;
+synthetic retire feasible for TxQueue-flush case but needs
+WMI->WMA layering + deferred work -- not taken; wedge until
+pdev-close retire stands. Residuals: M18 pre-ID exits above WMA
+rely on timer synthesis; M22 HOST_RESTART ends UP, self-heals
+on next TX; shutdown quarantine-clear race suspected only;
+teardown worst case ~56s per delete under HDD mutex, SME waits
+not force-woken by FW-down; helper fixed 20MHz, radiotap
+rate/retry ignored -- documented limitations. Suspected
+sub-aspects remain in M11/M18/M22/L4/H13 (mechanisms shown,
+reachability unproven); "0 suspected/open" in earlier counts
+means no entry whose sole status is suspected -- corrected here.
+
+Build validation (authorised this pass): nethunter_surya_defconfig,
+Clang/LLD 23.1.8, LLVM=1 LLVM_IAS=1, Image.gz dtb.img dtbo.img
+all produced, exit 0, zero warnings in final log. One compiler
+error found and fixed (`current` macro collision, above); no
+linker errors. Generated config verified: KSU/SUSFS/RTL8188EU/
+CAN_SLCAN/CAN_EMS_USB/ANDROID_SIMPLE_LMK/QCA_CLD_WLAN=y, zero
+=m, LOCALVERSION=-Nethunter. Note FEATURE_MONITOR_MODE_SUPPORT
+is a qcacld make variable (default_defconfig), not in .config.
+Symbols in System.map incl. hdd_mon_mgmt_inject_xmit,
+sme_vdev_create_mgmt_tx_helper, wlan_vdev_mgmt_tx_helper_is_ready,
+wlan_mgmt_txrx_desc_mark_send_started. Kernel string
+4.14.357-Nethunter. Package surya_nethunter_20270101-hidden-sta-
+hardening2.zip sha256
+30f8b34903c7c1f8a73d48155b4620e338791081c9353713f0e882aa13a64acd
+(not a flashing clearance). Entries fixed in this pass are
+fixed+build-verified; runtime still unvalidated. No flash/TX.
