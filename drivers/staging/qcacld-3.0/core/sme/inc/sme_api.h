@@ -412,6 +412,20 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
 			   struct wlan_objmgr_vdev *vdev);
 
 /**
+ * sme_vdev_delete_mgmt_tx_helper() - quiesce and delete hidden TX helper
+ * @mac_handle: SME handle
+ * @vdev: hidden management TX VDEV
+ * @tx_timeout_ms: maximum wait for real management TX completions
+ * @stop_timeout_ms: maximum wait for VDEV STOP/DOWN completion
+ *
+ * Prevents new helper TX, waits for every accepted descriptor completion,
+ * stops the parked STA helper, then uses the normal SME VDEV delete path.
+ */
+QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
+		mac_handle_t mac_handle, struct wlan_objmgr_vdev *vdev,
+		uint32_t tx_timeout_ms, uint32_t stop_timeout_ms);
+
+/**
  * sme_cleanup_session() -  clean up sme session info for vdev
  * @mac_handle: mac handle
  * @vdev_id: vdev id
