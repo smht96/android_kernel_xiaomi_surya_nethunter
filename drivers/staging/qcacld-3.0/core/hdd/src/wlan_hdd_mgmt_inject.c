@@ -301,13 +301,19 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	if (!mutex_trylock(&hdd_mgmt_inject.lock))
 		goto drop;
 	if (!cds_is_target_ready()) {
-		/* SSR: firmware helper vdev is gone; never submit stale */
-		if (hdd_mgmt_inject.helper_vdev &&
-		    !hdd_mgmt_inject.teardown_pending) {
-			hdd_mgmt_inject.teardown_pending = true;
-			hdd_mgmt_inject.pending_adapter = NULL;
-			schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
-		}
+		/*
+		 * SSR: firmware helper vdev is gone and recovery shutdown
+		 * deletes host vdevs / drains descriptors through pdev
+		 * close. Drop stale pointers without dereferencing them;
+		 * never submit to a stale helper vdev id. The next TX
+		 * after reinit recreates the helper.
+		 */
+		hdd_mgmt_inject.helper_vdev = NULL;
+		hdd_mgmt_inject.adapter = NULL;
+		hdd_mgmt_inject.mac_handle = NULL;
+		hdd_mgmt_inject.helper_freq = 0;
+		hdd_mgmt_inject.teardown_pending = false;
+		hdd_mgmt_inject.pending_adapter = NULL;
 		goto drop_locked;
 	}
 	if (atomic_read(&hdd_mgmt_inject.inflight) >=
@@ -415,12 +421,25 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 
 void hdd_mon_mgmt_inject_ssr_invalidate(void)
 {
+	/*
+	 * Called from hdd_soc_recovery_cleanup(), which the PLD
+	 * FW-down lifecycle always follows with recovery shutdown:
+	 * generic vdev deletion destroys the helper object and
+	 * MGMT_TXRX pdev close retires outstanding descriptors
+	 * through the canonical completion callback. STOP/DELETE
+	 * responses from reset firmware may never arrive, so do not
+	 * attempt SME delete here and do not dereference the helper
+	 * after this point. Admission stays closed via
+	 * cds_is_target_ready() until reinit; next TX recreates.
+	 */
+	cancel_delayed_work_sync(&hdd_mgmt_inject.ensure_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
+	hdd_mgmt_inject.helper_vdev = NULL;
+	hdd_mgmt_inject.adapter = NULL;
+	hdd_mgmt_inject.mac_handle = NULL;
+	hdd_mgmt_inject.helper_freq = 0;
+	hdd_mgmt_inject.teardown_pending = false;
 	hdd_mgmt_inject.pending_adapter = NULL;
-	if (hdd_mgmt_inject.helper_vdev) {
-		hdd_mgmt_inject.teardown_pending = true;
-		schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
-	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }
 
