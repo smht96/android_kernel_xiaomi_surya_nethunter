@@ -440,3 +440,47 @@ descriptor IDs, SSR firmware-restart invalidation of helper state
 (host helper survives, firmware vdev does not; teardown defers safely
 but TX will not recover until monitor stop/reopen), RX
 non-interference. No build/flash/TX test performed.
+
+### Independent-review audit pass (2027-01-01, no build/flash/TX)
+
+Four review areas resolved at source level:
+
+1. Monitor self-peer: HDD no longer depends on it. Submission uses
+   `wlan_mgmt_txrx_helper_mgmt_frame_tx()` — the helper self-peer
+   (objmgr + firmware PEER_CREATE via `wma_vdev_self_peer_create`
+   helper branch in wma_dev_if.c) owns the MGMT_TXRX descriptor.
+2. Ownership: MGMT_TXRX layer takes helper vdev ref + TX
+   reservation, releases both only after the download callback
+   returns. HDD stores no helper pointer in completion context.
+   Descriptor/nbuf/DMA retired only by real WMI completion
+   (pdev-close canonical retirement only at firmware teardown).
+   Download callback status distinction is OK vs non-OK
+   (tgt handler passes status as bool).
+3. Teardown: admission closed before stop; stop_and_wait accounts
+   in-flight reservations; deferred delete retries from delayed
+   work; nothing freed while completions outstanding.
+4. SSR: FW-down cleanup is always followed by recovery shutdown
+   (generic vdev deletion + MGMT_TXRX pdev close). Helper state
+   pointers are dropped without dereference in
+   `hdd_mon_mgmt_inject_ssr_invalidate()`; xmit refuses submission
+   while `!cds_is_target_ready()`; next TX after reinit recreates.
+   No synthetic completions, no force-free, no STOP-response wait
+   on reset firmware.
+
+Section 9 criteria: 1 reference compared (candidate lineage,
+ownership rejected); 2 integrated; 3 helper/self-peer readiness
+via START_RESP + explicit firmware self-peer; 4 monitor TX via
+helper MGMT_TXRX API; 5 radiotap/mgmt validation bounded
+(rate/retry radiotap fields not honoured, documented, matching
+reference management-only scope); 6 ownership as above;
+7 completion/teardown race-safe at source level; 8 open/close/
+unload/SSR handled as above; 9 defconfig verified:
+CONFIG_QCA_CLD_WLAN=y profile default,
+CONFIG_FEATURE_MONITOR_MODE_SUPPORT=y in default_defconfig,
+inject object in HDD_OBJS; 10 diff reviewed, git diff --check
+clean per commit.
+
+Needs build/runtime validation (not authorised in this pass):
+compilation, firmware completion emission for helper submissions
+with normal-pool descriptor IDs, monitor RX non-interference,
+channel-change recreation, SSR recovery on device.
