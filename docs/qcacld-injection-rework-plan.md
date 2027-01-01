@@ -1431,3 +1431,18 @@ The direct-call option is now better defined, and the legacy host code contains 
 ### Current direction
 
 Keep the direct `cdp_mgmt_send_ext()` / OL management-send route as the leading host-side design candidate, with no custom descriptor cache and no MGMT_TXRX descriptor allocation. Before any implementation, prove the monitor vdev is represented in the exact legacy datapath instance used by the running build, settle synchronous-send error semantics without double-free, and obtain firmware completion evidence. If firmware completion cannot be established safely, stop rather than add a timeout-based free.
+
+
+## Stage 1 follow-up — direct CDP path has silent-success and callback constraints (2027-01-01)
+
+Further inspection narrows the dedicated direct-datapath option, but it is not yet ready to implement:
+
+- `cdp_mgmt_send_ext()` in `qca-wifi-host-cmn/dp/inc/cdp_txrx_cmn.h` returns integer zero when the CDP ops table or `txrx_mgmt_send_ext` callback is missing. Zero is success to WMA's `qdf_status_from_os_return()`. A direct caller must verify that the expected legacy OL ops are present; it cannot treat a zero return as proof that a packet was queued.
+- The surya legacy OL implementation is present in the inspected source and registers `ol_txrx_mgmt_send_ext` in `ol_ops_misс` (source symbol `ol_ops_misc`). However, `ol_txrx_mgmt_send_ext()` itself allocates the OL descriptor and returns zero after calling `ol_txrx_mgmt_send_frame()`, without propagating that function's result. Its zero therefore means only that the code reached the post-allocation path, not that lower HTT submission succeeded.
+- `cdp_mgmt_tx_cb_set()` configures a single pdev-wide `download_cb`, `ota_ack_cb`, and context in `pdev->tx_mgmt_cb`; the setter's `type` argument is range-checked but does not select a per-type callback slot. This is a shared mutable callback, not a per-injection registration.
+- The OL download completion path calls that shared download callback for management descriptors. The HTT completion/refcount path remains responsible for eventual OL nbuf release. No callback registration call site was found in the inspected WMA/HDD entry files; a repository-wide call-site confirmation remains open.
+- `do_tx_complete` is derived from whether the shared pdev OTA-ack callback is non-NULL. Thus enabling it for injection would affect the pdev-wide management-TX behavior and must not be done by casually installing a new callback. Firmware/HTT completion semantics for the installed firmware still need proof.
+
+### Design consequence
+
+A dedicated injection path may avoid the MGMT_TXRX descriptor leak, but must not rely on CDP's integer return as a reliable submit result and must not overwrite the global pdev callback. Before source changes, determine whether the legacy datapath can expose an injection-specific completion/status path without altering existing management TX users, and establish a safe way to report synchronous submission failure while preserving the OL descriptor's single-owner cleanup. If not, the direct path is also a no-go.
