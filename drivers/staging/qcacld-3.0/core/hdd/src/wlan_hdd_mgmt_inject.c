@@ -67,7 +67,7 @@ struct hdd_mgmt_inject_state {
 	uint32_t pending_freq;
 	bool teardown_pending;
 	mac_handle_t mac_handle;
-	struct work_struct ensure_work;
+	struct delayed_work ensure_work;
 	struct wlan_objmgr_vdev *helper_vdev;
 	uint32_t helper_freq;
 	atomic_t inflight;
@@ -81,8 +81,8 @@ struct hdd_mgmt_inject_state {
 static struct hdd_mgmt_inject_state hdd_mgmt_inject = {
 	.lock = __MUTEX_INITIALIZER(hdd_mgmt_inject.lock),
 	.inflight = ATOMIC_INIT(0),
-	.ensure_work = __WORK_INITIALIZER(hdd_mgmt_inject.ensure_work,
-					hdd_mgmt_inject_ensure_work),
+	.ensure_work = __DELAYED_WORK_INITIALIZER(hdd_mgmt_inject.ensure_work,
+					hdd_mgmt_inject_ensure_work, 0),
 };
 
 struct hdd_mgmt_inject_ctx {
@@ -215,6 +215,9 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 	    hdd_mgmt_inject.helper_vdev) {
 		hdd_mgmt_inject_destroy_helper_locked();
 		if (hdd_mgmt_inject.helper_vdev) {
+			/* completions still outstanding; retry shortly */
+			schedule_delayed_work(&hdd_mgmt_inject.ensure_work,
+					      msecs_to_jiffies(500));
 			mutex_unlock(&hdd_mgmt_inject.lock);
 			return;
 		}
@@ -303,7 +306,7 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	if (!hdd_mgmt_inject_helper_ready_locked(adapter, freq)) {
 		hdd_mgmt_inject.pending_adapter = adapter;
 		hdd_mgmt_inject.pending_freq = freq;
-		schedule_work(&hdd_mgmt_inject.ensure_work);
+		schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
 		goto drop_locked;
 	}
 
@@ -379,7 +382,7 @@ drop:
 
 void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 {
-	cancel_work_sync(&hdd_mgmt_inject.ensure_work);
+	cancel_delayed_work_sync(&hdd_mgmt_inject.ensure_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
 	if (hdd_mgmt_inject.pending_adapter == adapter)
 		hdd_mgmt_inject.pending_adapter = NULL;
@@ -394,7 +397,7 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 			 * would treat as ready.
 			 */
 			hdd_mgmt_inject.teardown_pending = true;
-			schedule_work(&hdd_mgmt_inject.ensure_work);
+			schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
 		}
 	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
