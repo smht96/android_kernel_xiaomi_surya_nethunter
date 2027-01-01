@@ -1347,11 +1347,31 @@ static void
 wma_mgmt_tx_ack_comp_hdlr(void *wma_context, qdf_nbuf_t netbuf, int32_t status)
 {
 	tp_wma_handle wma_handle = (tp_wma_handle) wma_context;
-	struct wlan_objmgr_pdev *pdev = (struct wlan_objmgr_pdev *)
-					wma_handle->pdev;
+	struct wlan_objmgr_pdev *pdev;
 	struct wmi_mgmt_params mgmt_params = {};
 	uint16_t desc_id;
 	uint8_t vdev_id;
+
+	/*
+	 * Still registered unconditionally via cdp_mgmt_tx_cb_set()
+	 * in wma_tx_attach(), so keep it defensive even though
+	 * wma_mgmt_unified_cmd_send() no longer submits mgmt frames
+	 * over HTT. Note DP has already DMA-unmapped netbuf before
+	 * this callback (ol_tx_desc_frame_free_nonstd()); on a NULL
+	 * here there is no safe way to claim/retire the descriptor,
+	 * so just log and drop rather than dereference.
+	 */
+	if (!wma_handle || !netbuf) {
+		WMA_LOGE("%s: wma_handle %pK netbuf %pK", __func__,
+			 wma_handle, netbuf);
+		return;
+	}
+
+	pdev = (struct wlan_objmgr_pdev *)wma_handle->pdev;
+	if (!pdev) {
+		WMA_LOGE("%s: pdev is NULL", __func__);
+		return;
+	}
 
 	desc_id = QDF_NBUF_CB_MGMT_TXRX_DESC_ID(netbuf);
 	vdev_id = mgmt_txrx_get_vdev_id(pdev, desc_id);

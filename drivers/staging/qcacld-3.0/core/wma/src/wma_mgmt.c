@@ -2566,9 +2566,9 @@ static int wma_process_mgmt_tx_completion(tp_wma_handle wma_handle,
 	if (buf)
 		wma_mgmt_unmap_buf(wma_handle, buf);
 
+	mgmt_params.vdev_id = snapshot.vdev_id;
 #if !defined(REMOVE_PKT_LOG)
 	vdev_id = snapshot.vdev_id;
-	mgmt_params.vdev_id = vdev_id;
 	packetdump_cb = wma_handle->wma_mgmt_tx_packetdump_cb;
 	pktdump_status = wma_mgmt_pktdump_status_map(status);
 	if (packetdump_cb)
@@ -3858,11 +3858,9 @@ QDF_STATUS wma_mgmt_unified_cmd_send(struct wlan_objmgr_vdev *vdev,
 				void *mgmt_tx_params)
 {
 	tp_wma_handle wma_handle;
-	int ret;
 	QDF_STATUS status = QDF_STATUS_E_INVAL;
 	struct wmi_mgmt_params *mgmt_params =
 			(struct wmi_mgmt_params *)mgmt_tx_params;
-	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
 
 	if (!mgmt_params) {
 		WMA_LOGE("%s: mgmt_params ptr passed is NULL", __func__);
@@ -3881,20 +3879,44 @@ QDF_STATUS wma_mgmt_unified_cmd_send(struct wlan_objmgr_vdev *vdev,
 		return QDF_STATUS_E_INVAL;
 	}
 
-	if (wmi_service_enabled(wma_handle->wmi_handle,
-				   wmi_service_mgmt_tx_wmi)) {
-		status = wmi_mgmt_unified_cmd_send(wma_handle->wmi_handle,
-						   mgmt_params);
-	} else {
-		QDF_NBUF_CB_MGMT_TXRX_DESC_ID(buf)
-						= mgmt_params->desc_id;
-
-		ret = cdp_mgmt_send_ext(soc, mgmt_params->vdev_id, buf,
-					mgmt_params->tx_type,
-					mgmt_params->use_6mbps,
-					mgmt_params->chanfreq);
-		status = qdf_status_from_os_return(ret);
+	/*
+	 * Management TX is WMI-only; there is deliberately no HTT
+	 * (cdp_mgmt_send_ext) fallback when the firmware does not
+	 * advertise wmi_service_mgmt_tx_wmi. The HTT completion path
+	 * cannot honour the MGMT_TXRX claim/orphan lifetime rules:
+	 * ol_tx_desc_frame_free_nonstd() DMA-unmaps the nbuf before
+	 * invoking the ack callback that claims the descriptor, and
+	 * DP teardown (ol_tx_desc_frame_list_free()) unmaps and frees
+	 * queued mgmt nbufs with no claim and no DMA fence. Either
+	 * defeats the retained-mapping guarantee for a descriptor
+	 * already retired synthetically. ol_txrx_mgmt_send_ext()
+	 * also discards the send result and always reports success,
+	 * so a synchronous HTT failure would wedge the descriptor.
+	 * Making HTT safe would need claim-first completion plus
+	 * suppression of the DP unmap/free, which is invasive DP
+	 * surgery for a path this target never takes: surya firmware
+	 * is proven on-device to advertise mgmt_tx_wmi=1.
+	 *
+	 * Trade-off, accepted: this op is the sole mgmt_tx_send, so
+	 * on hypothetical firmware without the service all mgmt TX
+	 * (normal MLME frames as well as helper injection) now fails
+	 * synchronously here instead of going over HTT. That failure
+	 * is clean -- wlan_mgmt_txrx_mgmt_frame_tx() returns the
+	 * descriptor and the caller retains/frees the nbuf, and
+	 * firmware never took DMA ownership -- whereas the HTT path
+	 * risks DMA use-after-unmap/free. Fail closed.
+	 */
+	if (!wma_handle->wmi_handle ||
+	    !wmi_service_enabled(wma_handle->wmi_handle,
+				 wmi_service_mgmt_tx_wmi)) {
+		WMA_LOGE("%s: FW lacks mgmt-over-WMI service, "
+			 "refusing HTT mgmt TX (vdev %u desc %u)",
+			 __func__, mgmt_params->vdev_id, desc_id);
+		return QDF_STATUS_E_NOSUPPORT;
 	}
+
+	status = wmi_mgmt_unified_cmd_send(wma_handle->wmi_handle,
+					   mgmt_params);
 
 	if (status != QDF_STATUS_SUCCESS) {
 		WMA_LOGE("%s: mgmt tx failed", __func__);
