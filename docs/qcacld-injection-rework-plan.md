@@ -1133,3 +1133,20 @@ The matching HDD packet-capture monitor creation path was checked:
 **Boundary:** do not repair this by inserting `wma_vdev_self_peer_create()` into HDD open or a generic post-create hook without proving vdev registration, firmware peer-map readiness, error rollback, and duplicate-MAC behavior. A correct fix belongs at a verified lifecycle boundary shared by monitor create and delete, not in the injection feature as a side effect.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — monitor MLME operation table and peer-create hook (2027-01-01)
+
+A focused re-check of the actual callback wiring confirms:
+
+- `mlme_vdev_self_peer_create()` is a wrapper that obtains the vdev MLME object and calls `wma_vdev_self_peer_create()`.
+- The generic MLME extension post-create hook, `vdevmgr_mlme_ext_post_hdl_create()`, returns success without invoking the wrapper.
+- The monitor operation table, `mon_mlme_ops`, registers monitor start/restart, start continuation, up, disconnect, stop, down, and start-response handling. It has no self-peer-create callback.
+- `wma_post_vdev_create_setup()` records the WMA vdev and its type/subtype and configures aggregation, rates and data-TX callbacks. Its inspected body does not call the self-peer constructor.
+- The wrapper and constructor are therefore present as callable functions but are not wired into the inspected generic post-create or monitor MLME operation path. GitHub's code-search endpoint did not provide a complete repository-wide result (it returned zero matches with `incomplete_results=true`), so this is a scoped call-graph finding, not a claim that no call exists anywhere in every build-specific source file.
+
+**Stage 1 result:** the source path now has a specific missing-link candidate: monitor vdev creation reaches WMA setup, but the visible post-create and monitor operation hooks do not invoke the available self-peer creation wrapper. Teardown still explicitly calls self-peer deletion for monitor type. This strengthens the lifecycle-asymmetry finding, but it does not authorize adding a call until the complete build-configured call graph and runtime behavior are reconciled.
+
+**Runtime evidence limitation:** the previously attempted debugfs mount was unavailable on the running phone, and the earlier runtime inspection did not expose peer-map state. Do not repeat debugfs mount attempts. A useful runtime check needs an already-available, read-only driver/firmware diagnostic exposing vdev peer state; otherwise request a small read-only diagnostic from the user only after identifying a supported interface. Do not create/delete monitor interfaces solely as a probe on the daily device.
+
+No kernel source files or device settings were changed.
