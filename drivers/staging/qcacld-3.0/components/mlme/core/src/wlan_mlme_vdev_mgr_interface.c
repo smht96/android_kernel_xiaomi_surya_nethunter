@@ -1402,6 +1402,11 @@ static QDF_STATUS mgmt_tx_helper_stop_send(struct vdev_mlme_obj *vdev_mlme,
 {
 	QDF_STATUS status;
 
+	/* Also close admission for teardown initiated outside the SME wrapper. */
+	status = wlan_vdev_mgmt_tx_helper_close_admission(vdev_mlme->vdev);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
 	status = vdev_mgr_stop_send(vdev_mlme);
 	if (QDF_IS_STATUS_ERROR(status))
 		mlme_vdev_sm_deliver_event(vdev_mlme,
