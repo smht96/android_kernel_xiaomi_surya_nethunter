@@ -1117,3 +1117,19 @@ The monitor adapter close path and the exact WMA vdev-delete request route were 
 **What remains unresolved:** the source still contains a callable `wma_vdev_self_peer_create()` / `mlme_vdev_self_peer_create()` implementation, but the inspected monitor post-create/start hooks do not invoke it. The deletion request is now traced end-to-end, but this does not reveal a corresponding creation call. A repository-wide reference check and exact monitor creation path remain necessary before any proposed lifecycle change. Do not trigger monitor open/close on the user's daily device just to test this.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — packet-capture monitor creation route checked against teardown (2027-01-01)
+
+The matching HDD packet-capture monitor creation path was checked:
+
+- `wlan_hdd_add_monitor_check()` only creates a monitor adapter when packet capture is enabled, the request is `NL80211_IFTYPE_MONITOR`, there is exactly one STA session, no existing monitor session, and no SAP conflict.
+- It calls `hdd_open_adapter(..., QDF_MONITOR_MODE, ...)` to create the adapter. The monitor's normal start path later uses the dedicated monitor session/start callbacks already audited; this helper itself does not create a WMA peer.
+- The monitor adapter is deleted by the separate `wlan_hdd_del_monitor()` path, which calls `hdd_stop_adapter()` and `hdd_close_adapter()`. The stop path deletes the SME monitor session and destroys the vdev.
+- In WMA, the only explicit self-peer constructor found for monitor vdevs remains `wma_vdev_self_peer_create()`, which calls `wma_create_peer()`. The registered generic MLME post-create hook is still a no-op, and the monitor MLME operation table does not register a peer-create callback.
+
+**Updated assessment:** the packet-capture monitor adapter's HDD create/delete wrappers do not supply the missing peer creation step. Its WMA delete route is now traced through `sme_vdev_delete() -> csr_roam_vdev_delete() -> lim_process_vdev_delete() -> wma_vdev_detach()`; the WMA detach code expects the monitor self-peer to exist. This remains a source-level asymmetry in the inspected lifecycle.
+
+**Boundary:** do not repair this by inserting `wma_vdev_self_peer_create()` into HDD open or a generic post-create hook without proving vdev registration, firmware peer-map readiness, error rollback, and duplicate-MAC behavior. A correct fix belongs at a verified lifecycle boundary shared by monitor create and delete, not in the injection feature as a side effect.
+
+No kernel source files or device settings were changed.
