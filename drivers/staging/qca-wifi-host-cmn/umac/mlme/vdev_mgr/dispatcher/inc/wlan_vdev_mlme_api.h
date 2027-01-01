@@ -235,6 +235,16 @@ QDF_STATUS wlan_vdev_mlme_is_init_state(struct wlan_objmgr_vdev *vdev);
 QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev);
 
 /**
+ * wlan_vdev_mgmt_tx_helper_close_admission() - reject new helper TX
+ * @vdev: hidden management TX VDEV
+ *
+ * Closes TX admission without waiting; intended for firmware shutdown paths
+ * that must first establish firmware quiescence and then retire descriptors.
+ */
+QDF_STATUS wlan_vdev_mgmt_tx_helper_close_admission(
+		struct wlan_objmgr_vdev *vdev);
+
+/**
  * wlan_vdev_mgmt_tx_helper_tx_complete() - retire a completed helper TX
  * @vdev: hidden management TX VDEV
  *
