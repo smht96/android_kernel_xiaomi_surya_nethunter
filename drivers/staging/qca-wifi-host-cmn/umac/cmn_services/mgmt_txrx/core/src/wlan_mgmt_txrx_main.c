@@ -151,8 +151,6 @@ wlan_mgmt_txrx_ctx_get(struct wlan_objmgr_pdev *pdev)
 void wlan_mgmt_txrx_ctx_put(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
-	bool drained = false;
-
 	if (!mgmt_txrx_pdev_ctx)
 		return;
 
@@ -162,13 +160,29 @@ void wlan_mgmt_txrx_ctx_put(
 			      mgmt_txrx_pdev_ctx);
 	} else if (--mgmt_txrx_pdev_ctx->mgmt_desc_pool.active_users == 0 &&
 		   mgmt_txrx_pdev_ctx->mgmt_desc_pool.closing) {
-		drained = true;
+		/*
+		 * Signal inside the pool lock, atomically with the
+		 * 1->0 transition. Signalling after unlocking was a
+		 * lifetime race: teardown could observe zero users
+		 * (or a whole close/reopen/close cycle could run)
+		 * before this delayed signal executed, so the signal
+		 * could touch a destroyed event or wake a later
+		 * teardown while a new user was still active.
+		 * qdf_event_set() is safe here: it stores done=true
+		 * and calls complete(), which is an irqsave spinlock
+		 * plus __wake_up_locked() -- non-sleeping, no
+		 * allocation, IRQ-safe (qdf_complete_wait_events()
+		 * already calls it under a spinlock). Lock order is
+		 * pool -> completion wait lock; waiters never hold
+		 * the pool lock, so no reverse ordering exists. The
+		 * woken teardown still has to take the pool lock
+		 * (close_complete/reopen/deinit) before touching
+		 * pool state, so it cannot pass this critical
+		 * section either.
+		 */
+		qdf_event_set(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 	}
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
-
-	/* Wake teardown outside the pool lock. */
-	if (drained)
-		qdf_event_set(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 }
 
 struct mgmt_txrx_priv_pdev_context *
@@ -235,15 +249,19 @@ void wlan_mgmt_txrx_pool_close_and_drain(
 	 * Only the closer that transitions admission open->closing
 	 * resets users_drained, and it does so under the pool lock
 	 * atomically with setting closing. ctx_put() decrements
-	 * active_users under the same lock and signals only on a
-	 * 1->0 transition observed while closing, so for this
-	 * close cycle the reset strictly happens-before any signal
-	 * that belongs to it: the lost-wakeup interleaving (last
-	 * user signals, a later reset clears it, closer waits
-	 * forever) cannot occur. A second concurrent closer sees
-	 * closing already set, does not reset, and waits on the
-	 * same signal. qdf_event_reset() is INIT_COMPLETION plus
-	 * flag stores: non-sleeping, safe under the spinlock.
+	 * active_users under the same lock and signals inside that
+	 * same critical section on a 1->0 transition observed while
+	 * closing, so for this close cycle the reset strictly
+	 * happens-before any signal that belongs to it, and the
+	 * signal itself is totally ordered against close, reopen,
+	 * reset and detach (all pool-lock operations): no delayed
+	 * signal can survive into a later cycle. The lost-wakeup
+	 * interleaving (last user signals, a later reset clears it,
+	 * closer waits forever) cannot occur. A second concurrent
+	 * closer sees closing already set, does not reset, and
+	 * waits on the same signal. qdf_event_reset() is
+	 * INIT_COMPLETION plus flag stores: non-sleeping, safe
+	 * under the spinlock.
 	 */
 	if (!mgmt_txrx_pdev_ctx->mgmt_desc_pool.closing) {
 		mgmt_txrx_pdev_ctx->mgmt_desc_pool.closing = true;
