@@ -37,6 +37,7 @@
 
 #define HDD_DISALLOW_LEGACY_HDDLOG 1
 #include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/skbuff.h>
 #include <net/ieee80211_radiotap.h>
 #include "wlan_hdd_main.h"
@@ -53,23 +54,34 @@
 #define HDD_MGMT_INJECT_MAX_INFLIGHT 16
 #define HDD_MGMT_INJECT_DEFAULT_FREQ 2412
 #define IEEE80211_MGMT_HDR_LEN 24
+#define HDD_MGMT_INJECT_MAX_FRAME_LEN 4096
+
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+
+static void hdd_mgmt_inject_ensure_work(struct work_struct *work);
 
 struct hdd_mgmt_inject_state {
 	struct mutex lock;
 	struct hdd_adapter *adapter;
+	struct hdd_adapter *pending_adapter;
+	uint32_t pending_freq;
+	mac_handle_t mac_handle;
+	struct work_struct ensure_work;
 	struct wlan_objmgr_vdev *helper_vdev;
 	uint32_t helper_freq;
 	atomic_t inflight;
-	uint64_t submitted;
-	uint64_t completed_ok;
-	uint64_t completed_no_ack;
-	uint64_t completed_other;
-	uint64_t rejected;
+	atomic64_t submitted;
+	atomic64_t completed_ok;
+	atomic64_t completed_no_ack;
+	atomic64_t completed_other;
+	atomic64_t rejected;
 };
 
 static struct hdd_mgmt_inject_state hdd_mgmt_inject = {
 	.lock = __MUTEX_INITIALIZER(hdd_mgmt_inject.lock),
 	.inflight = ATOMIC_INIT(0),
+	.ensure_work = __WORK_INITIALIZER(hdd_mgmt_inject.ensure_work,
+					hdd_mgmt_inject_ensure_work),
 };
 
 struct hdd_mgmt_inject_ctx {
@@ -84,17 +96,17 @@ static QDF_STATUS hdd_mgmt_inject_ota_cb(void *context, qdf_nbuf_t buf,
 
 	/* WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK == 0, NO_ACK == 3 */
 	if (status == 0)
-		hdd_mgmt_inject.completed_ok++;
+		atomic64_inc(&hdd_mgmt_inject.completed_ok);
 	else if (status == 3)
-		hdd_mgmt_inject.completed_no_ack++;
+		atomic64_inc(&hdd_mgmt_inject.completed_no_ack);
 	else
-		hdd_mgmt_inject.completed_other++;
+		atomic64_inc(&hdd_mgmt_inject.completed_other);
 
 	qdf_nbuf_free(buf);
 	atomic_dec(&hdd_mgmt_inject.inflight);
 	if (ctx) {
 		wlan_vdev_mgmt_tx_helper_tx_complete(ctx->helper_vdev);
-		qdf_mem_free(ctx);
+		kfree(ctx);
 	}
 	return QDF_STATUS_SUCCESS;
 }
@@ -107,7 +119,7 @@ static void hdd_mgmt_inject_destroy_helper_locked(void)
 		return;
 
 	status = sme_vdev_delete_mgmt_tx_helper(
-		hdd_mgmt_inject.adapter->hdd_ctx->mac_handle,
+		hdd_mgmt_inject.mac_handle,
 		hdd_mgmt_inject.helper_vdev,
 		HDD_MGMT_INJECT_TX_TIMEOUT_MS,
 		HDD_MGMT_INJECT_STOP_TIMEOUT_MS);
@@ -125,6 +137,7 @@ static void hdd_mgmt_inject_destroy_helper_locked(void)
 	hdd_mgmt_inject.helper_vdev = NULL;
 	hdd_mgmt_inject.helper_freq = 0;
 	hdd_mgmt_inject.adapter = NULL;
+	hdd_mgmt_inject.mac_handle = NULL;
 }
 
 static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
@@ -170,17 +183,46 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	if (QDF_IS_STATUS_ERROR(status)) {
 		hdd_err("helper start failed status %d freq %u", status, freq);
 		hdd_mgmt_inject.adapter = adapter;
+		hdd_mgmt_inject.mac_handle = adapter->hdd_ctx->mac_handle;
 		hdd_mgmt_inject.helper_vdev = helper;
 		hdd_mgmt_inject_destroy_helper_locked();
 		return status;
 	}
 
 	hdd_mgmt_inject.adapter = adapter;
+	hdd_mgmt_inject.mac_handle = adapter->hdd_ctx->mac_handle;
 	hdd_mgmt_inject.helper_vdev = helper;
 	hdd_mgmt_inject.helper_freq = freq;
 	hdd_info("mgmt tx helper ready vdev %u freq %u",
 		 wlan_vdev_get_id(helper), freq);
 	return QDF_STATUS_SUCCESS;
+}
+
+/*
+ * Helper creation/start sleeps (SME/MLME waits), so it must not run in
+ * ndo_start_xmit context. Frames arriving before the helper is ready
+ * are dropped and creation is scheduled here; injection tools retry.
+ */
+static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
+{
+	struct hdd_adapter *adapter;
+	uint32_t freq;
+
+	mutex_lock(&hdd_mgmt_inject.lock);
+	adapter = hdd_mgmt_inject.pending_adapter;
+	freq = hdd_mgmt_inject.pending_freq;
+	hdd_mgmt_inject.pending_adapter = NULL;
+	if (adapter)
+		hdd_mgmt_inject_ensure_helper_locked(adapter, freq);
+	mutex_unlock(&hdd_mgmt_inject.lock);
+}
+
+static bool hdd_mgmt_inject_helper_ready_locked(struct hdd_adapter *adapter,
+						uint32_t freq)
+{
+	return hdd_mgmt_inject.helper_vdev &&
+	       hdd_mgmt_inject.adapter == adapter &&
+	       hdd_mgmt_inject.helper_freq == freq;
 }
 
 /*
@@ -198,7 +240,8 @@ static int hdd_mgmt_inject_validate(struct sk_buff *skb)
 	uint8_t *frame;
 	uint16_t fc;
 
-	if (skb->len < sizeof(*rtap) + IEEE80211_MGMT_HDR_LEN)
+	if (skb->len < sizeof(*rtap) + IEEE80211_MGMT_HDR_LEN ||
+	    skb->len > HDD_MGMT_INJECT_MAX_FRAME_LEN + sizeof(*rtap))
 		return -EINVAL;
 	if (skb_is_nonlinear(skb) && skb_linearize(skb))
 		return -ENOMEM;
@@ -241,24 +284,28 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	freq = adapter->mon_chan_freq ? adapter->mon_chan_freq :
 					HDD_MGMT_INJECT_DEFAULT_FREQ;
 
-	mutex_lock(&hdd_mgmt_inject.lock);
+	if (!mutex_trylock(&hdd_mgmt_inject.lock))
+		goto drop;
 	if (atomic_read(&hdd_mgmt_inject.inflight) >=
 	    HDD_MGMT_INJECT_MAX_INFLIGHT)
 		goto drop_locked;
-	if (QDF_IS_STATUS_ERROR(
-			hdd_mgmt_inject_ensure_helper_locked(adapter, freq)))
+	if (!hdd_mgmt_inject_helper_ready_locked(adapter, freq)) {
+		hdd_mgmt_inject.pending_adapter = adapter;
+		hdd_mgmt_inject.pending_freq = freq;
+		schedule_work(&hdd_mgmt_inject.ensure_work);
 		goto drop_locked;
+	}
 
 	/* monitor self-peer owns the MGMT_TXRX descriptor */
 	peer = wlan_objmgr_get_peer(hdd_ctx->psoc,
 			wlan_objmgr_pdev_get_pdev_id(hdd_ctx->pdev),
 			adapter->mac_addr.bytes, WLAN_MGMT_NB_ID);
-	if (!peer) {
+	if (!peer || wlan_peer_get_vdev(peer) != adapter->vdev) {
 		hdd_err("monitor self-peer not found");
 		goto drop_locked;
 	}
 
-	ctx = qdf_mem_malloc(sizeof(*ctx));
+	ctx = kzalloc(sizeof(*ctx), GFP_ATOMIC);
 	if (!ctx)
 		goto drop_locked;
 	ctx->helper_vdev = hdd_mgmt_inject.helper_vdev;
@@ -298,7 +345,7 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 		goto drop_locked;
 	}
 	/* nbuf/ctx ownership transferred to completion lifecycle */
-	hdd_mgmt_inject.submitted++;
+	atomic64_inc(&hdd_mgmt_inject.submitted);
 	nbuf = NULL;
 	ctx = NULL;
 	mutex_unlock(&hdd_mgmt_inject.lock);
@@ -306,13 +353,13 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	return NETDEV_TX_OK;
 
 drop_locked:
-	hdd_mgmt_inject.rejected++;
+	atomic64_inc(&hdd_mgmt_inject.rejected);
 	if (peer)
 		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 	if (nbuf)
 		qdf_nbuf_free(nbuf);
 	if (ctx)
-		qdf_mem_free(ctx);
+		kfree(ctx);
 	mutex_unlock(&hdd_mgmt_inject.lock);
 drop:
 	dev_kfree_skb_any(skb);
@@ -321,9 +368,14 @@ drop:
 
 void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 {
+	cancel_work_sync(&hdd_mgmt_inject.ensure_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
+	if (hdd_mgmt_inject.pending_adapter == adapter)
+		hdd_mgmt_inject.pending_adapter = NULL;
 	if (hdd_mgmt_inject.helper_vdev &&
 	    hdd_mgmt_inject.adapter == adapter)
 		hdd_mgmt_inject_destroy_helper_locked();
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }
+
+#endif /* FEATURE_MONITOR_MODE_SUPPORT */
