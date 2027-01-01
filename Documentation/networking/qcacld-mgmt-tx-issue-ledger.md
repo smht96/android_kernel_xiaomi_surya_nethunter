@@ -24,7 +24,7 @@ and retained, descriptor IDs quarantined; no timeout reaper anywhere.
 | H6 | High | Teardown only on ndo_stop; delete/unload bypass (wlan_hdd_main.c) | Dangling pending_adapter, live delayed work | fixed-source | 44fba780b→6f0aa28f9 (cleanup-path teardown, netdev holds, validation) |
 | H7 | High | Teardown flag cleared by first concurrent closer (wlan_mgmt_txrx_main.c:pool_close_complete) | Second closer still synthetically retiring while reopen re-admits users; detach pin also cleared by close_complete | fixed-source | 2f23268b9→7a0fbdf6d (teardown_refs count, separate never-cleared detached flag, reopen/admission refuse on either) |
 | H8 | High | Submit-failure retirement unguarded (wlan_mgmt_txrx_utils_api.c:mgmt_frame_tx, desc_put) | FW completion claims during send; submitter desc_put frees COMPLETING/reallocated slot, double peer-release, error return makes helper/P2P/WMA free nbuf/context the claim winner also frees | fixed-source | 2f23268b9→7a0fbdf6d (desc_put_submitting state+submit_seq arbitration; claimed case returns success-equivalent, ownership with claim winner) |
-| H9 | High | Duplicate/late FW completion exactly-once contract (desc-ID-only completion, no generation) | Second completion for a retired+reallocated ID claims an unrelated frame; send-failure with no claim during send likewise assumes no later completion for that ID | blocked (assumption: FW completes each accepted descriptor exactly once and never completes a synchronously failed send; no host-side generation exists to distinguish, quarantine-every-retire would exhaust the pool) | — |
+| H9 | High | Duplicate/late FW completion exactly-once contract (desc-ID-only completion, no generation) | Second completion for a retired+reallocated ID claims an unrelated frame; send-failure with no claim during send likewise assumes no later completion for that ID | blocked (assumption: FW completes each accepted descriptor exactly once; send-failure half disproven in host source 2027-01-01 closure audit -- every synchronous failure is pre-queue, before htc_send_pkt; duplicate while COMPLETING/FREE/QUARANTINED rejected before unmap; residual is duplicate after retire+realloc. FIFO descriptor reuse mitigates window, does not close) | 29d749af1→298d6a7b (FIFO reuse mitigation only) |
 | H10 | High | xmit execution context (wlan_hdd_mgmt_inject.c:hdd_mon_mgmt_inject_xmit) | ndo_start_xmit is always atomic (rcu_read_lock_bh + HARD_TX_LOCK, no LLTX/NO_QUEUE), yet xmit took mutex_trylock (illegal in interrupt context) and held it across nbuf alloc and WMI/HTC/CE submit | fixed-source | 7bd472ccc→8bfbffe61 (deferred TX: xmit validates/snapshots freq/enqueues original skb on 32-frame/64KiB FIFO under spin_trylock_irqsave, drop-tail counted; single FIFO work item, batch ≤16, lifecycle mutex in worker only, revalidates epoch/adapter/freq/target/helper-ready, inflight cap 16 preserved; teardown/SSR close admission + epoch++ + purge outside spinlock, cancel TX/ensure work without lifecycle mutex, monitor open reopens admission, SSR reopens on next TX) |
 | H11 | High | Module stop bypasses helper teardown; HDD holds no objmgr ref (wlan_hdd_main.c:hdd_wlan_stop_modules/hdd_stop_all_adapters, wlan_hdd_mgmt_inject.c) | Unload/mode-change/idle-stop/SSR-stop never run __hdd_stop; cleanup after cds_close could only invalidate (target not ready); deferred ensure retry not cancelled before cds_post_disable could fire during/after cds_close with stale mac_handle/helper_vdev; stored helper pointer had no HDD reference so generic vdev deletion could free it under HDD | fixed-source | b8e4eba16→f62cbc3d7 (hdd_mon_mgmt_inject_shutdown hook in hdd_wlan_stop_modules after idle-stop -EAGAIN abort, before cds_post_disable/close: admission close + shutdown flag + epoch bump, cancel TX/ensure work without lifecycle mutex, delete if target ready else invalidate, no retry work scheduled, monitor open clears shutdown; HDD own WLAN_HDD_ID_OBJ_MGR ref from creation, pointer cleared under lock before exactly-once release on destroy/E_PENDING/invalidate/shutdown; ensure re-checks shutdown/epoch after create and after start) |
 | H12 | High | Helper delete correlation ID-only, head-of-line (sme_api.c:sme_vdev_delete_mgmt_tx_helper, csr_api_roam.c) | Helper B delete stopped B, then hit E_ALREADY for A pending delete and stranded B stopped; B could reuse A MAC while A FW peer might still exist; stale A response could complete B delete by vdev ID alone | fixed-source | 0e5e5dac0→aba9a4b78, b8e4eba16→f62cbc3d7 (per-delete generation carried through CSR del_vdev_params sme_ctx + ctx callback; callback requires pending+ID+generation; pending delete checked before stopping B, bounded wait then E_ALREADY with B untouched; HDD recreation blocked while delete pending = MAC quarantine; dead delete_attempted state removed, SME pending state is the record) |
@@ -54,9 +54,10 @@ and retained, descriptor IDs quarantined; no timeout reaper anywhere.
 | L1 | Low | lmac get_peer doc omits ref ownership; rx handler null checks; register_rx_cb frm_type OOB | Future-caller leak/crash | fixed-source | 7cbe50b8e→6062fa30f |
 | L2 | Low | Ack handler null deref; mgmt_params.vdev_id pktlog-gated | Crash / vdev_id=0 retire | fixed-source | 626cc378a→32ed504aa |
 | L3 | Low | Counters incomplete, per-frame error log | Log spam under flood | fixed-source | 44fba780b→6f0aa28f9 |
-| L4 | Low | Channel-change freq unconfirmed, fixed 20MHz helper | Helper on wrong channel/width | suspected/open (Group B: queued frames snapshot freq and drop stale on channel change, helper recreated at new freq; width and FW channel confirmation still open) | 7bd472ccc→8bfbffe61 partial |
+| L4 | Low | Channel-change freq unconfirmed, fixed 20MHz helper | Helper on wrong channel/width | fixed-source for freq/phy_mode (closure audit confirmed worse: cfg80211 set_monitor_channel never wrote mon_chan_freq/mon_bandwidth so nl80211 channel set dropped every frame or used stale wext freq; wext published before vdev-up wait; helper phy_mode was 0=11A on every band). Width matching monitor (helper fixed 20MHz, possible pdev downgrade under monitor RX) remains suspected FW behaviour, documented limitation | fa06f7d3d→ebf557573, 80f055596→bc53255ca |
 | L5 | Low | Helper tx_complete no underflow guard | Double-complete drives inflight negative | fixed-source | 7bd472ccc→8bfbffe61 (atomic_dec_if_positive guard in download_cb and submit-error path, inflight_underflow counter) |
 | L6 | Low | Injection counters/stats incomplete (wlan_hdd_mgmt_inject.c) | Drops not attributable by reason; monitor netdev stats never moved | fixed-source | 7bd472ccc→8bfbffe61 (queued/dropped_full/dropped_stale/dropped_not_ready/dropped_closed plus per-reason rejected_* counters, aggregate rejected on every drop; tx_dropped on every drop, tx_packets/tx_bytes on submit; counters have no reader yet) |
+| L7 | Low | csr_setup_vdev_session timer-init failure wedges session (csr_api_roam.c) | sessionActive/FT set, timer error returned with no rollback; SME caller cannot distinguish from MAC/session-conflict failures, session active forever | fixed-source | 29d749af1→298d6a7b (internal rollback; conflict returns untouched) |
 
 ## Reference comparison (summary)
 
@@ -255,9 +256,10 @@ before this docs commit, 19 with it (ledger already counted).
 
 ### Ledger status counts
 
-43 entries: 2 Critical, 13 High, 22 Medium, 6 Low.
-37 fixed-source, 4 blocked (C2, H9, H13, M11), 1 superseded
-(M12 by H10), 1 suspected/open (L4). Zero validated.
+44 entries: 2 Critical, 13 High, 22 Medium, 7 Low.
+39 fixed-source (incl. L4 freq/phy_mode, L7), 4 blocked
+(C2, H9, H13, M11), 1 superseded (M12 by H10),
+0 suspected/open. Zero validated.
 
 ## Build-readiness report (Stages 11+12)
 
@@ -304,3 +306,54 @@ Remaining blockers are the blocked entries above plus build and
 device validation. Exact next authorised action: user authorises
 (or declines) the build commands above on branch
 `qcacld-hidden-sta-hardening-2`.
+
+## Closure pass (2027-01-01, hardening-2, from 8fd577d73)
+
+Open/suspected items re-audited against source; confirmed defects
+fixed, no architecture change, no build/flash/TX:
+
+- L4 confirmed worse than ledgered and fixed (see table): cfg80211
+  monitor channel-set never recorded mon_chan_freq/mon_bandwidth;
+  wext recorded before FW confirmation; phyMode read before
+  hdd_select_cbmode refreshed it; helper VDEV_START encoded
+  phy_mode 0 (11A) on every band. Helper remains fixed 20 MHz;
+  width-matching/monitor-RX downgrade is a documented limitation
+  (FW behaviour unproven), not a blocker for build validation.
+- M22 ready-key wedge confirmed and fixed: HDD ready checks now
+  include wlan_vdev_mgmt_tx_helper_is_ready() (tx_begin
+  predicate), so a helper driven out of START/CONN_PROGRESS by
+  restart/disconnect/DOWN is recreated instead of wedging TX.
+  SUSPEND_RESTART self-drives to STOP (disproven concern);
+  HOST_RESTART reachability remains suspected, now self-healing.
+- M18 pre-identification exits fixed: helper START response is
+  delivered from the dispatcher-identified vdev when the WMA
+  table is unusable, mirroring the STOP handler; RESTART
+  resp_type maps to RESTART_RESP/REQ_FAIL.
+- H9: send-failure sub-case disproven (all synchronous failures
+  pre-queue); FIFO descriptor reuse shrinks the duplicate-after-
+  realloc window. Still blocked on FW exactly-once contract.
+- H13: per-rollback-point audit confirms quarantine is the only
+  safe option except self-peer-create failure, where the existing
+  correlated helper delete could be reused; that is optional
+  availability hardening (quarantine already prevents collision),
+  not taken in closure to avoid create-path sleep/lifecycle risk
+  without build validation. Blocked-with-mitigation stands.
+- M11: HTC-failure synthetic retirement (orphan+quarantine, no
+  DMA free) is feasible but needs WMI->WMA callback layering and
+  deferred work; normal-operation flush reachability suspected,
+  CE-cancel-masquerades-as-success remains a contract blocker.
+  Not taken in closure; descriptor wedges until pdev-close
+  synthetic retirement, as before. Genuine limitation.
+- C2 unchanged blocked. New L7 CSR session wedge fixed.
+- Commits: fa06f7d3d→ebf557573 (channel recording),
+  80f055596→bc53255ca (ready predicate + phy_mode),
+  0ef55b036→1629703cb (START pre-ID delivery),
+  29d749af1→298d6a7b (FIFO reuse + CSR rollback), plus this
+  ledger commit. git diff --check clean; checkpatch on the
+  closure diff: no errors/warnings in new code except
+  Signed-off-by convention (not used by this branch) and
+  CamelCase CHECKs on pre-existing CSR field names.
+  No build/flash/TX run; nothing validated. Source
+  implementation is complete for build validation; remaining
+  genuine blockers are C2/H9/H13/M11 as above plus build and
+  authorised device validation.
