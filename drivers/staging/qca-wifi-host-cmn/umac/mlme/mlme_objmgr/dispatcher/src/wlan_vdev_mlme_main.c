@@ -34,6 +34,106 @@
 #include <wlan_lmac_if_def.h>
 #include <target_if_vdev_mgr_tx_ops.h>
 
+static QDF_STATUS mlme_mgmt_tx_helper_state_init(
+				struct vdev_mlme_obj *vdev_mlme)
+{
+	QDF_STATUS status;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev_mlme->vdev))
+		return QDF_STATUS_SUCCESS;
+
+	status = qdf_spinlock_create(&vdev_mlme->mgmt_tx_helper_lock);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	status = qdf_event_create(&vdev_mlme->mgmt_tx_helper_idle);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		qdf_spinlock_destroy(&vdev_mlme->mgmt_tx_helper_lock);
+		return status;
+	}
+
+	qdf_atomic_init(&vdev_mlme->mgmt_tx_helper_inflight);
+	qdf_atomic_set(&vdev_mlme->mgmt_tx_helper_inflight, 0);
+	vdev_mlme->mgmt_tx_helper_closing = false;
+	vdev_mlme->mgmt_tx_helper_initialized = true;
+	qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+
+	return QDF_STATUS_SUCCESS;
+}
+
+static void mlme_mgmt_tx_helper_state_deinit(
+				struct vdev_mlme_obj *vdev_mlme)
+{
+	if (!vdev_mlme->mgmt_tx_helper_initialized)
+		return;
+
+	qdf_event_destroy(&vdev_mlme->mgmt_tx_helper_idle);
+	qdf_spinlock_destroy(&vdev_mlme->mgmt_tx_helper_lock);
+	vdev_mlme->mgmt_tx_helper_initialized = false;
+}
+
+QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+	QDF_STATUS status = QDF_STATUS_SUCCESS;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return QDF_STATUS_E_INVAL;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return QDF_STATUS_E_FAILURE;
+
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	if (vdev_mlme->mgmt_tx_helper_closing) {
+		status = QDF_STATUS_E_CANCELED;
+	} else {
+		if (!qdf_atomic_read(&vdev_mlme->mgmt_tx_helper_inflight))
+			qdf_event_reset(&vdev_mlme->mgmt_tx_helper_idle);
+		qdf_atomic_inc(&vdev_mlme->mgmt_tx_helper_inflight);
+	}
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+
+	return status;
+}
+
+void wlan_vdev_mgmt_tx_helper_tx_complete(struct wlan_objmgr_vdev *vdev)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return;
+
+	if (qdf_atomic_dec_and_test(&vdev_mlme->mgmt_tx_helper_inflight))
+		qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+}
+
+QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
+		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return QDF_STATUS_E_INVAL;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return QDF_STATUS_E_FAILURE;
+
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	vdev_mlme->mgmt_tx_helper_closing = true;
+	if (!qdf_atomic_read(&vdev_mlme->mgmt_tx_helper_inflight))
+		qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+
+	return qdf_wait_for_event_completion(&vdev_mlme->mgmt_tx_helper_idle,
+					     timeout_ms);
+}
+
 static QDF_STATUS mlme_vdev_obj_create_handler(struct wlan_objmgr_vdev *vdev,
 					       void *arg)
 {
@@ -91,6 +191,12 @@ static QDF_STATUS mlme_vdev_obj_create_handler(struct wlan_objmgr_vdev *vdev,
 
 	vdev_mlme->vdev = vdev;
 
+	status = mlme_mgmt_tx_helper_state_init(vdev_mlme);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		mlme_err("Failed to initialize management TX helper state");
+		goto init_failed;
+	}
+
 	if (pdev_mlme->mlme_register_ops(vdev_mlme) != QDF_STATUS_SUCCESS) {
 		mlme_err("Callbacks registration is failed");
 		goto init_failed;
@@ -127,6 +233,7 @@ ext_hdl_post_create_failed:
 ext_hdl_create_failed:
 	mlme_vdev_sm_destroy(vdev_mlme);
 init_failed:
+	mlme_mgmt_tx_helper_state_deinit(vdev_mlme);
 	qdf_mem_free(vdev_mlme);
 
 	return QDF_STATUS_E_FAILURE;
@@ -148,6 +255,13 @@ static QDF_STATUS mlme_vdev_obj_destroy_handler(struct wlan_objmgr_vdev *vdev,
 		return QDF_STATUS_SUCCESS;
 	}
 
+	if (vdev_mlme->mgmt_tx_helper_initialized &&
+	    qdf_atomic_read(&vdev_mlme->mgmt_tx_helper_inflight)) {
+		mlme_err("Refusing to destroy helper VDEV with TX still in flight");
+		return QDF_STATUS_E_BUSY;
+	}
+
+	mlme_mgmt_tx_helper_state_deinit(vdev_mlme);
 	mlme_vdev_sm_destroy(vdev_mlme);
 
 	mlme_vdev_ops_ext_hdl_destroy(vdev_mlme);
