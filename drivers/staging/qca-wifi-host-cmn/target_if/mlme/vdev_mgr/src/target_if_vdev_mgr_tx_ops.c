@@ -600,7 +600,8 @@ static QDF_STATUS target_if_vdev_mgr_stop_send(
 	 * In auth/assoc failure scenario UP command is not sent
 	 * so release the START wakelock here.
 	 */
-	target_if_wake_lock_timeout_release(psoc, START_WAKELOCK);
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		target_if_wake_lock_timeout_release(psoc, START_WAKELOCK);
 	target_if_wake_lock_timeout_acquire(psoc, STOP_WAKELOCK);
 
 	status = wmi_unified_vdev_stop_send(wmi_handle, param->vdev_id);
