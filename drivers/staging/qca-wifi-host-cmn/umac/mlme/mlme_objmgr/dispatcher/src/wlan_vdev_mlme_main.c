@@ -249,7 +249,10 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 				vdev, WLAN_VDEV_SM_EV_CONNECTION_FAIL, 0, NULL);
 		if (QDF_IS_STATUS_ERROR(status))
 			return status;
-	} else if (vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_STOP) {
+	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_STOP) {
+		/* Ignore the initially-signaled/stale stopped event. */
+		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+	} else {
 		return QDF_STATUS_E_BUSY;
 	}
 
