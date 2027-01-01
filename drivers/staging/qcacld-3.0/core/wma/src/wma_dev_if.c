@@ -767,7 +767,8 @@ static QDF_STATUS wma_vdev_self_peer_delete(tp_wma_handle wma_handle,
 	uint8_t vdev_id = pdel_vdev_req_param->vdev_id;
 	struct wma_txrx_node *iface = &wma_handle->interfaces[vdev_id];
 
-	if (wma_vdev_uses_self_peer(iface->type, iface->sub_type)) {
+	if (wma_vdev_uses_self_peer(iface->type, iface->sub_type) ||
+	    wlan_vdev_is_mgmt_tx_helper(iface->vdev)) {
 		status = wma_self_peer_remove(wma_handle, pdel_vdev_req_param);
 		if (QDF_IS_STATUS_ERROR(status)) {
 			wma_err("can't remove selfpeer, send rsp session: %d",
@@ -821,7 +822,8 @@ QDF_STATUS wma_vdev_detach(tp_wma_handle wma_handle,
 	if (iface->type != WMI_VDEV_TYPE_MONITOR)
 		iface->vdev_active = false;
 
-	if (!wma_vdev_uses_self_peer(iface->type, iface->sub_type) ||
+	if ((!wma_vdev_uses_self_peer(iface->type, iface->sub_type) &&
+	     !wlan_vdev_is_mgmt_tx_helper(iface->vdev)) ||
 	    !wmi_service_enabled(wma_handle->wmi_handle,
 	    wmi_service_sync_delete_cmds)) {
 		status = wma_handle_vdev_detach(wma_handle,
@@ -2568,8 +2570,17 @@ QDF_STATUS wma_vdev_self_peer_create(struct vdev_mlme_obj *vdev_mlme)
 		return QDF_STATUS_E_FAILURE;
 	}
 
+	/*
+	 * The management TX helper is a STA vdev that never associates, so
+	 * no BSS peer creation ever runs for it. Firmware management TX
+	 * expects a mapped self-peer on the submitting vdev (as the
+	 * working reference implementation creates explicitly), so create
+	 * the firmware peer here exactly like monitor/OCB instead of the
+	 * objmgr-only STA self peer below.
+	 */
 	if (wma_vdev_uses_self_peer(vdev_mlme->mgmt.generic.type,
-				    vdev_mlme->mgmt.generic.subtype)) {
+				    vdev_mlme->mgmt.generic.subtype) ||
+	    wlan_vdev_is_mgmt_tx_helper(vdev)) {
 		status = wma_create_peer(wma_handle,
 					 vdev->vdev_mlme.macaddr,
 					 WMI_PEER_TYPE_DEFAULT,
