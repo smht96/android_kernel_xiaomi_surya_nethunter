@@ -1303,3 +1303,30 @@ The current DP Wi-Fi 3.0 implementation clarifies why the explicit WMA self-peer
 - The DP data TX path uses peer-ID state for peer-based transmission. The management WMI TX path is separate and sends its management descriptor/frame using the vdev and descriptor context; whether the target firmware accepts the intended monitor-mode management TX remains a target-specific question, not established by host peer creation alone.
 
 Updated direction: keep the existing SME/WMA self-peer lifecycle. Investigate whether monitor management TX is supported by this firmware and whether its completion/ownership semantics are reliable. Do not add another peer, force a peer ID, or use a guessed delay. No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — existing HTT management TX ownership and monitor-vdev compatibility (2027-01-01)
+
+The no-WMI-service branch is not a custom injection mechanism: WMA calls `cdp_mgmt_send_ext()`. In the non-Lithium legacy OL datapath, this resolves to `ol_txrx_mgmt_send_ext()`:
+
+- It looks up the requested datapath vdev by vdev ID and rejects only a missing vdev/parent pdev; it does not look up a peer.
+- It sets `HTT_TX_EXT_TID_MGMT`, records the vdev ID, sets `tx_msdu_info.peer = NULL`, allocates a dedicated OL TX descriptor, sets the HTT frame type to management, and submits it through `htt_tx_send_nonstd()`.
+- The legacy `ol_txrx_vdev_attach()` path accepts the vdev opmode, creates the HTT vdev, inserts it into the datapath vdev list, and records `pdev->monitor_vdev` in global-monitor conparam. No monitor-mode rejection was found in this attach/send function.
+- For HTT management TX completion, `htt_t2h.c` dispatches `HTT_T2H_MSG_TYPE_MGMT_TX_COMPL_IND` to `ol_tx_single_completion_handler()` when management-over-WMI is disabled. The OL TX send path separately tracks host-download and firmware-completion references; the completion handler and download-done path converge on `ol_tx_desc_frame_free_nonstd()`, which unmaps and frees the original nbuf and returns the OL descriptor. This is a separate descriptor/ownership lifecycle from MGMT_TXRX's WMI descriptor pool.
+- This means the existing legacy HTT route is a plausible monitor-vdev management TX transport that avoids the cfg80211 peer lookup and has its own descriptor lifetime. It is not proof that this particular firmware accepts arbitrary monitor-vdev management TX or that it provides OTA acknowledgement semantics for every frame.
+
+### Important conditional build/fallback caveat
+
+- WMA chooses WMI management TX only when the firmware advertises `wmi_service_mgmt_tx_wmi`; otherwise it calls `cdp_mgmt_send_ext()`.
+- `cdp_mgmt_send_ext()` returns integer zero if the operation table or `txrx_mgmt_send_ext` callback is absent. WMA converts that zero into `QDF_STATUS_SUCCESS`. Thus a build with no registered HTT management-send implementation can falsely report acceptance without submitting a frame.
+- The legacy OL implementation registers `ol_txrx_mgmt_send_ext` in its common ops table. The Lithium DP 3.0 implementation has no `txrx_mgmt_send_ext` assignment in the inspected `dp_main.c`; Kbuild excludes the legacy OL TXRX objects when `CONFIG_LITHIUM=y`. On such a build, the WMA fallback can therefore become a silent no-op if the firmware also lacks WMI management TX support.
+- The repository's default profile sets `CONFIG_LITHIUM` for selected newer CNSS QCA6290/6390/6490/6750 targets; `CONFIG_ICNSS` separately enables HeliumPlus. This does not by itself prove the exact compile-time datapath selected in the user's installed kernel. The phone's SM7150/WLAN firmware identity is not enough to infer the build flag; the actual build config or a build artifact is needed.
+- The existing HTT send API returns success after calling its non-standard send helper even though an immediate HTT submission failure is handled internally by freeing the descriptor. Therefore a successful return is only local acceptance, not proof of over-the-air transmission.
+
+### Revised candidate direction
+
+For the legacy OL datapath build, a narrowly scoped injection path could potentially submit the frame through the existing `cdp_mgmt_send_ext()` using the real monitor vdev ID, with ownership delegated to the existing OL/HTT descriptor lifecycle. This is preferable to the candidate's hidden helper-vdev, custom descriptor cache and timeout reaper. It still requires proof of the actual build mode, vdev registration, firmware acceptance, and shutdown/queue-drain behavior before implementation.
+
+For a Lithium DP 3.0 build, do not assume that the HTT fallback exists. Confirm the WMI management-TX service bit at runtime; if absent and no DP 3.0 management-send operation exists, stop rather than treat the no-op fallback as transport.
+
+Next checks: trace how the active kernel build selects Lithium versus legacy OL, then audit monitor-vdev stop/deinit against outstanding OL HTT management descriptors and queue cancellation. No kernel source files or device settings were changed.
