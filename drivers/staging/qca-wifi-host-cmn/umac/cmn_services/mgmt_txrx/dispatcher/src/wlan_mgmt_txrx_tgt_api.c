@@ -1133,14 +1133,24 @@ QDF_STATUS tgt_mgmt_txrx_claim_completion(
 			struct mgmt_txrx_completion_snapshot *snapshot)
 {
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
+	QDF_STATUS status;
 
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX);
+	/*
+	 * Admission + lifetime reference first: if teardown has
+	 * closed the pool, this completion is stale (its descriptor
+	 * is being synthetically retired) and must not unmap or
+	 * touch the buffer. On success the reference transfers to
+	 * the snapshot and retire releases it.
+	 */
+	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_get(pdev);
 	if (!mgmt_txrx_pdev_ctx)
-		return QDF_STATUS_E_NULL_VALUE;
-	return wlan_mgmt_txrx_desc_claim(mgmt_txrx_pdev_ctx, desc_id,
-						 snapshot);
+		return QDF_STATUS_E_FAILURE;
+
+	status = wlan_mgmt_txrx_desc_claim(mgmt_txrx_pdev_ctx, desc_id,
+					   snapshot);
+	if (QDF_IS_STATUS_ERROR(status))
+		wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
+	return status;
 }
 
 QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
@@ -1151,13 +1161,17 @@ QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
 	void *cb_context;
 
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX);
-	if (!mgmt_txrx_pdev_ctx || !snapshot)
+	if (!snapshot || !snapshot->pool_ctx)
 		return QDF_STATUS_E_NULL_VALUE;
+	mgmt_txrx_pdev_ctx = snapshot->pool_ctx;
 
-	/* Winner-only from here: callbacks run outside the pool lock. */
+	/*
+	 * Winner-only from here: callbacks run outside the pool
+	 * lock, and the snapshot's lifetime reference (when held)
+	 * keeps pool/context alive until desc_put + ctx_put below.
+	 * The pdev argument is not dereferenced: teardown may have
+	 * detached the context while this completion was in flight.
+	 */
 	cb_context = snapshot->context ? snapshot->context :
 					(void *)snapshot->peer;
 	if (!snapshot->tx_dwnld_cmpl_cb && !snapshot->tx_ota_cmpl_cb) {
@@ -1172,8 +1186,15 @@ QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
 		snapshot->tx_ota_cmpl_cb(cb_context, snapshot->nbuf, status,
 					 tx_compl_params);
 no_registered_cb:
-	wlan_objmgr_peer_release_ref(snapshot->peer, WLAN_MGMT_NB_ID);
+	if (snapshot->peer)
+		wlan_objmgr_peer_release_ref(snapshot->peer,
+					     WLAN_MGMT_NB_ID);
 	wlan_mgmt_txrx_desc_put(mgmt_txrx_pdev_ctx, desc_id);
+	if (snapshot->lifetime_ref_held) {
+		snapshot->lifetime_ref_held = false;
+		wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
+	}
+	snapshot->pool_ctx = NULL;
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -1200,32 +1221,15 @@ qdf_nbuf_t tgt_mgmt_txrx_get_nbuf_from_desc_id(
 			uint32_t desc_id)
 {
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	struct mgmt_txrx_desc_elem_t *mgmt_desc;
 	qdf_nbuf_t buf;
 
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX);
-	if (!mgmt_txrx_pdev_ctx) {
-		mgmt_txrx_err("Mgmt txrx context empty for pdev %pK", pdev);
-		goto fail;
-	}
-	if (desc_id >= MGMT_DESC_POOL_MAX) {
-		mgmt_txrx_err("desc_id:%u is out of bounds", desc_id);
-		goto fail;
-	}
-
-	mgmt_desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
-	if (!mgmt_desc || !mgmt_desc->in_use) {
-		mgmt_txrx_err("Mgmt descriptor unavailable for id %d pdev %pK",
-				desc_id, pdev);
-		goto fail;
-	}
-	buf = mgmt_desc->nbuf;
+	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_get(pdev);
+	if (!mgmt_txrx_pdev_ctx)
+		return NULL;
+	buf = wlan_mgmt_txrx_desc_get_nbuf(mgmt_txrx_pdev_ctx, desc_id);
+	wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
+	/* Borrowed pointer; see header ownership contract. */
 	return buf;
-
-fail:
-	return NULL;
 }
 
 struct wlan_objmgr_peer *
@@ -1234,29 +1238,15 @@ tgt_mgmt_txrx_get_peer_from_desc_id(
 			uint32_t desc_id)
 {
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	struct mgmt_txrx_desc_elem_t *mgmt_desc;
 	struct wlan_objmgr_peer *peer;
 
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX);
-	if (!mgmt_txrx_pdev_ctx) {
-		mgmt_txrx_err("Mgmt txrx context empty for pdev %pK", pdev);
-		goto fail;
-	}
-
-	mgmt_desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
-	if (!mgmt_desc || !mgmt_desc->in_use) {
-		mgmt_txrx_err("Mgmt descriptor unavailable for id %d pdev %pK",
-				desc_id, pdev);
-		goto fail;
-	}
-
-	peer = mgmt_desc->peer;
+	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_get(pdev);
+	if (!mgmt_txrx_pdev_ctx)
+		return NULL;
+	/* Returned with a WLAN_MGMT_NB_ID reference; caller releases. */
+	peer = wlan_mgmt_txrx_desc_get_peer(mgmt_txrx_pdev_ctx, desc_id);
+	wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
 	return peer;
-
-fail:
-	return NULL;
 }
 
 uint8_t tgt_mgmt_txrx_get_vdev_id_from_desc_id(
@@ -1264,52 +1254,27 @@ uint8_t tgt_mgmt_txrx_get_vdev_id_from_desc_id(
 			uint32_t desc_id)
 {
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	struct mgmt_txrx_desc_elem_t *mgmt_desc;
 	uint8_t vdev_id;
 
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX);
-	if (!mgmt_txrx_pdev_ctx) {
-		mgmt_txrx_err("Mgmt txrx context empty for pdev %pK", pdev);
-		goto fail;
-	}
-	if (desc_id >= MGMT_DESC_POOL_MAX) {
-		mgmt_txrx_err("desc_id:%u is out of bounds", desc_id);
-		goto fail;
-	}
-
-	mgmt_desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
-	if (!mgmt_desc || !mgmt_desc->in_use) {
-		mgmt_txrx_err("Mgmt descriptor unavailable for id %d pdev %pK",
-				desc_id, pdev);
-		goto fail;
-	}
-
-	vdev_id = mgmt_desc->vdev_id;
+	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_get(pdev);
+	if (!mgmt_txrx_pdev_ctx)
+		return WLAN_UMAC_VDEV_ID_MAX;
+	vdev_id = wlan_mgmt_txrx_desc_get_vdev_id(mgmt_txrx_pdev_ctx,
+						  desc_id);
+	wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
 	return vdev_id;
-
-fail:
-	return WLAN_UMAC_VDEV_ID_MAX;
 }
 
 uint32_t tgt_mgmt_txrx_get_free_desc_pool_count(
 			struct wlan_objmgr_pdev *pdev)
 {
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	uint32_t free_desc_count = WLAN_INVALID_MGMT_DESC_COUNT;
+	uint32_t free_desc_count;
 
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-			WLAN_UMAC_COMP_MGMT_TXRX);
-	if (!mgmt_txrx_pdev_ctx) {
-		mgmt_txrx_err("Mgmt txrx context empty for pdev %pK", pdev);
-		goto fail;
-	}
-
-	free_desc_count = qdf_list_size(
-		&(mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list));
-
-fail:
+	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_get(pdev);
+	if (!mgmt_txrx_pdev_ctx)
+		return WLAN_INVALID_MGMT_DESC_COUNT;
+	free_desc_count = wlan_mgmt_txrx_desc_free_count(mgmt_txrx_pdev_ctx);
+	wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
 	return free_desc_count;
 }

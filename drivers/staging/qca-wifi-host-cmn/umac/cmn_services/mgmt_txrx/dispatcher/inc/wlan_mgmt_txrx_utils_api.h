@@ -778,6 +778,17 @@ struct mgmt_txrx_completion_snapshot {
 	void *context;
 	uint8_t vdev_id;
 	bool orphan_buf;
+	/*
+	 * Opaque descriptor-pool context plus the pool lifetime
+	 * reference taken at claim time. Retire uses it to return
+	 * the descriptor and release the reference exactly once;
+	 * the pool/context cannot be freed while it is held.
+	 * Synthetic retirement after pool close-and-drain carries
+	 * no reference (lifetime_ref_held == false) because all
+	 * other users were already excluded.
+	 */
+	void *pool_ctx;
+	bool lifetime_ref_held;
 };
 
 /**
@@ -944,6 +955,14 @@ QDF_STATUS wlan_mgmt_txrx_register_rx_cb(
  *
  * This function drains all mgmt packets of a vdev. This can be used in the
  * event of target going down without sending completions.
+ *
+ * WARNING: synthetic retirement is not firmware completion and
+ * vdev stop is not a proven DMA fence. Drained buffers are
+ * orphaned (retained mapped, never freed) and their descriptor
+ * IDs are permanently quarantined. There are currently no
+ * callers in tree; do not add one on an ordinary shutdown path
+ * without a proven DMA-quiescence guarantee, or every drain
+ * leaks buffers and descriptor IDs by design.
  *
  * Return: QDF_STATUS_SUCCESS - in case of success
  */

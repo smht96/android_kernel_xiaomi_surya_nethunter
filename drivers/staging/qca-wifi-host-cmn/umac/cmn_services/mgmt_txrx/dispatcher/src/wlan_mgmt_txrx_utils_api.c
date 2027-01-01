@@ -237,8 +237,13 @@ static QDF_STATUS wlan_mgmt_txrx_pdev_obj_destroy_notification(
 		return QDF_STATUS_E_INVAL;
 	}
 
-	mgmt_txrx_pdev_ctx = wlan_objmgr_pdev_get_comp_private_obj(
-			pdev, WLAN_UMAC_COMP_MGMT_TXRX);
+	/*
+	 * Detach + close admission atomically w.r.t. new pool
+	 * users; deinit then waits for admitted in-flight users
+	 * (e.g. a firmware completion mid-callback) before the
+	 * pool, its lock or this context are freed.
+	 */
+	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_detach(pdev);
 	if (!mgmt_txrx_pdev_ctx) {
 		mgmt_txrx_err("mgmt txrx context is already NULL");
 		return QDF_STATUS_E_FAILURE;
@@ -246,12 +251,6 @@ static QDF_STATUS wlan_mgmt_txrx_pdev_obj_destroy_notification(
 
 	mgmt_txrx_debug("deleting mgmt txrx pdev obj, mgmt txrx ctx: %pK, pdev: %pK",
 			mgmt_txrx_pdev_ctx, pdev);
-	if (wlan_objmgr_pdev_component_obj_detach(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX, mgmt_txrx_pdev_ctx)
-			!= QDF_STATUS_SUCCESS) {
-		mgmt_txrx_err("Failed to detach mgmt txrx ctx in pdev ctx");
-		return QDF_STATUS_E_FAILURE;
-	}
 
 	wlan_mgmt_txrx_desc_pool_deinit(mgmt_txrx_pdev_ctx);
 	qdf_mem_free(mgmt_txrx_pdev_ctx->mgmt_txrx_stats);
@@ -407,9 +406,16 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 		return QDF_STATUS_E_NULL_VALUE;
 	}
 
-	txrx_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX);
+	/*
+	 * Admission + lifetime reference: submission is rejected
+	 * once teardown closes the pool, and the reference keeps
+	 * pool/context alive until the descriptor is published
+	 * ACTIVE (success) or returned (failure). After a
+	 * successful send the ACTIVE descriptor itself, plus the
+	 * claim-time reference of whichever path retires it,
+	 * provides the lifetime guarantee.
+	 */
+	txrx_ctx = wlan_mgmt_txrx_ctx_get(pdev);
 	if (!txrx_ctx) {
 		mgmt_txrx_err("No txrx context for peer %pK pdev %pK",
 				peer, pdev);
@@ -417,26 +423,22 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 		return QDF_STATUS_E_NULL_VALUE;
 	}
 
-	desc = wlan_mgmt_txrx_desc_get(txrx_ctx);
+	/* Fields populated under the pool lock before ACTIVE. */
+	desc = wlan_mgmt_txrx_desc_get(txrx_ctx, peer, vdev, buf,
+				       tx_comp_cb, tx_ota_comp_cb, context);
 	if (!desc) {
+		wlan_mgmt_txrx_ctx_put(txrx_ctx);
 		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 		return QDF_STATUS_E_RESOURCES;
 	}
-
-	desc->nbuf = buf;
-	desc->tx_ota_cmpl_cb = tx_ota_comp_cb;
-	desc->tx_dwnld_cmpl_cb = tx_comp_cb;
-	desc->peer = peer;
-	desc->vdev_id = wlan_vdev_get_id(vdev);
-	desc->context = context;
 
 	if (!psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.mgmt_tx_send) {
 		mgmt_txrx_err(
 				"mgmt txrx txop to send mgmt frame is NULL for psoc: %pK",
 				psoc);
-		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
-		desc->nbuf = NULL;
 		wlan_mgmt_txrx_desc_put(txrx_ctx, desc->desc_id);
+		wlan_mgmt_txrx_ctx_put(txrx_ctx);
+		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 		return QDF_STATUS_E_FAILURE;
 	}
 
@@ -444,11 +446,20 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 			vdev, buf, desc->desc_id, mgmt_tx_params)) {
 		mgmt_txrx_err("Mgmt send fail for peer %pK psoc %pK pdev: %pK",
 				peer, psoc, pdev);
-		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
-		desc->nbuf = NULL;
+		/*
+		 * Synchronous failure: firmware never took DMA
+		 * ownership. Return the descriptor (clearing its
+		 * peer pointer under the pool lock) before
+		 * releasing the peer reference, so no claim can
+		 * snapshot a released peer. Caller retains the
+		 * nbuf.
+		 */
 		wlan_mgmt_txrx_desc_put(txrx_ctx, desc->desc_id);
+		wlan_mgmt_txrx_ctx_put(txrx_ctx);
+		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 		return QDF_STATUS_E_FAILURE;
 	}
+	wlan_mgmt_txrx_ctx_put(txrx_ctx);
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -460,27 +471,47 @@ struct mgmt_tx_helper_completion_ctx {
 };
 
 /*
- * Buffers still outstanding at pdev close are retained here, mapped
- * and never freed or reused. Pdev close is ordered after target
- * reset/HTC stop at every current call site, but that ordering is
- * not a proven DMA fence: hif_ahb_device_reset() can fail silently
- * (ioremap/reset-control errors, halt-ack timeout) and returns void.
- * Retaining the nbuf and its DMA mapping is the leak-safe option;
- * the count is bounded by the descriptor pool size per close cycle
- * and outstanding descriptors at this point are already abnormal.
+ * Buffers retired synthetically (pdev close / vdev drain) are
+ * retained here, mapped and never freed or reused. No proven
+ * DMA fence exists at those points on surya: the SNOC bus ops
+ * register hif_reset_soc = hif_dummy_reset_soc (a no-op;
+ * hif_ahb_device_reset is not the surya path), and HTC/CE queue
+ * cleanup, graceful suspend, ICNSS crash/shutdown and
+ * firmware-down are likewise not proven fences. Retaining the
+ * nbuf and its DMA mapping is the leak-safe option; the list
+ * accumulates for the life of the module, bounded by the
+ * descriptor pool size per wedged teardown cycle, and every
+ * entry is logged. Orphans must not be freed or unmapped until
+ * a real DMA-quiescence guarantee is established in source.
  */
 static qdf_nbuf_t mgmt_txrx_orphan_nbufs;
 static uint32_t mgmt_txrx_orphan_count;
+static qdf_spinlock_t mgmt_txrx_orphan_lock;
+static bool mgmt_txrx_orphan_lock_ready;
 
 static void mgmt_txrx_orphan_nbuf(qdf_nbuf_t buf)
 {
+	uint32_t count;
+
 	if (!buf)
 		return;
+	/*
+	 * Synthetic retirement paths are serialized by pool
+	 * close-and-drain / claim arbitration per pool, but the
+	 * orphan list is module-global; guard it explicitly.
+	 * First use is from those serialized paths.
+	 */
+	if (!mgmt_txrx_orphan_lock_ready) {
+		qdf_spinlock_create(&mgmt_txrx_orphan_lock);
+		mgmt_txrx_orphan_lock_ready = true;
+	}
+	qdf_spin_lock_bh(&mgmt_txrx_orphan_lock);
 	qdf_nbuf_set_next(buf, mgmt_txrx_orphan_nbufs);
 	mgmt_txrx_orphan_nbufs = buf;
-	mgmt_txrx_orphan_count++;
-	mgmt_txrx_err("retaining outstanding mgmt nbuf %pK at pdev close, orphans %u",
-		      buf, mgmt_txrx_orphan_count);
+	count = ++mgmt_txrx_orphan_count;
+	qdf_spin_unlock_bh(&mgmt_txrx_orphan_lock);
+	mgmt_txrx_err("retaining outstanding mgmt nbuf %pK, orphans %u",
+		      buf, count);
 }
 
 static QDF_STATUS mgmt_tx_helper_download_complete(void *context,
@@ -858,14 +889,20 @@ QDF_STATUS wlan_mgmt_txrx_psoc_close(struct wlan_objmgr_psoc *psoc)
 
 QDF_STATUS wlan_mgmt_txrx_pdev_open(struct wlan_objmgr_pdev *pdev)
 {
+	/*
+	 * Re-admit pool users after a pdev close. Pdev close
+	 * drained all in-flight users before returning, so no
+	 * stale completion can still be running against the
+	 * reopened pool; synthetically retired descriptor IDs
+	 * stay quarantined.
+	 */
+	wlan_mgmt_txrx_pool_reopen_pdev(pdev);
 	return QDF_STATUS_SUCCESS;
 }
 
 QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 {
-	struct wlan_objmgr_psoc *psoc;
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	uint32_t pool_size;
 	uint32_t index;
 
 	if (!pdev) {
@@ -873,56 +910,51 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 		return QDF_STATUS_E_INVAL;
 	}
 
-	psoc = wlan_pdev_get_psoc(pdev);
-	if (!psoc) {
-		mgmt_txrx_err("psoc unavailable for pdev %pK", pdev);
-		return QDF_STATUS_E_NULL_VALUE;
-	}
-
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-		wlan_objmgr_pdev_get_comp_private_obj(pdev,
-		WLAN_UMAC_COMP_MGMT_TXRX);
-
+	/*
+	 * Close admission and wait for every in-flight user
+	 * (firmware completion mid-callback, submission,
+	 * accessor) to finish. Afterwards no other path can claim
+	 * or touch a descriptor, and late firmware completions
+	 * are rejected at admission before they can unmap.
+	 */
+	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_pool_close_and_drain_pdev(pdev);
 	if (!mgmt_txrx_pdev_ctx) {
 		mgmt_txrx_err("mgmt txrx context is NULL");
 		return QDF_STATUS_E_FAILURE;
 	}
 
-	pool_size = mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.max_size;
-	if (!pool_size) {
-		mgmt_txrx_err("pool size is 0");
-		return QDF_STATUS_E_FAILURE;
-	}
-
-	for (index = 0; index < pool_size; index++) {
+	for (index = 0; index < MGMT_DESC_POOL_MAX; index++) {
 		struct mgmt_txrx_completion_snapshot snapshot;
-		struct wlan_objmgr_vdev *peer_vdev;
 		bool is_helper;
 
-		/*
-		 * Single-winner claim first. If firmware completion won,
-		 * it exclusively owns context/nbuf/accounting and this
-		 * loop must not touch them. If we win, the completion
-		 * path can no longer act on this descriptor.
-		 */
-		if (QDF_IS_STATUS_ERROR(wlan_mgmt_txrx_desc_claim(
+		if (QDF_IS_STATUS_ERROR(wlan_mgmt_txrx_desc_claim_closed(
 					mgmt_txrx_pdev_ctx, index, &snapshot)))
 			continue;
 
 		mgmt_txrx_err("synthetic retirement desc %d at pdev close",
 			      index);
-		wlan_mgmt_txrx_desc_quarantine(index);
-		peer_vdev = wlan_peer_get_vdev(snapshot.peer);
-		is_helper = wlan_vdev_is_mgmt_tx_helper(peer_vdev);
+		wlan_mgmt_txrx_desc_quarantine(mgmt_txrx_pdev_ctx, index);
+		/*
+		 * Helper descriptors are identified by their exact
+		 * download callback, avoiding any dereference of
+		 * the snapshot peer's vdev during teardown.
+		 */
+		is_helper = snapshot.tx_dwnld_cmpl_cb ==
+				mgmt_tx_helper_download_complete;
 		snapshot.orphan_buf = true;
 
 		/*
 		 * No proven DMA fence exists at this point (see
-		 * mgmt_txrx_orphan_nbuf): do not unmap and do not free.
-		 * Helper descriptors retire through the canonical
-		 * callback so reservation/vdev ref/accounting release
-		 * exactly once; orphan flag is set only after winning
-		 * the claim, so context access is exclusive.
+		 * mgmt_txrx_orphan_nbuf): do not unmap and do not
+		 * free. Helper descriptors retire through the
+		 * canonical callback so reservation/vdev
+		 * ref/accounting release exactly once, with the
+		 * caller notified (NULL, true) for accounting
+		 * only; the orphan flag is set only by the claim
+		 * winner, so context access is exclusive.
+		 * Non-helper callbacks are not invoked with an
+		 * orphaned buffer they might free; their buffer
+		 * is retained and peer reference released here.
 		 */
 		if (is_helper) {
 			struct mgmt_tx_helper_completion_ctx *tx_ctx =
@@ -934,8 +966,9 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 					QDF_STATUS_E_FAILURE, NULL, &snapshot);
 		} else {
 			mgmt_txrx_orphan_nbuf(snapshot.nbuf);
-			wlan_objmgr_peer_release_ref(snapshot.peer,
-				WLAN_MGMT_NB_ID);
+			if (snapshot.peer)
+				wlan_objmgr_peer_release_ref(snapshot.peer,
+					WLAN_MGMT_NB_ID);
 			wlan_mgmt_txrx_desc_put(mgmt_txrx_pdev_ctx, index);
 		}
 	}
@@ -948,9 +981,6 @@ QDF_STATUS wlan_mgmt_txrx_vdev_drain(struct wlan_objmgr_vdev *vdev,
 				void *status)
 {
 	struct wlan_objmgr_pdev *pdev;
-	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	struct wlan_objmgr_peer *peer;
-	uint32_t pool_size;
 	int i;
 
 	if (!vdev) {
@@ -963,38 +993,65 @@ QDF_STATUS wlan_mgmt_txrx_vdev_drain(struct wlan_objmgr_vdev *vdev,
 		mgmt_txrx_err("pdev context is NULL");
 		return QDF_STATUS_E_INVAL;
 	}
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-		wlan_objmgr_pdev_get_comp_private_obj(pdev,
-			WLAN_UMAC_COMP_MGMT_TXRX);
-	if (!mgmt_txrx_pdev_ctx) {
-		mgmt_txrx_err("mgmt txrx context is NULL");
-		return QDF_STATUS_E_FAILURE;
-	}
 
-	pool_size = mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.max_size;
-	if (!pool_size) {
-		mgmt_txrx_err("pool size is 0");
-		return QDF_STATUS_E_FAILURE;
-	}
-
-	for (i = 0; i < pool_size; i++) {
+	/*
+	 * No in-tree caller exists today. This is synthetic
+	 * retirement for target-down without completions, not an
+	 * ordinary-shutdown path: drained buffers are orphaned
+	 * and descriptor IDs permanently quarantined because
+	 * vdev stop is not a proven DMA fence.
+	 *
+	 * Vdev identity is matched atomically inside the claim
+	 * against the descriptor's stored vdev pointer/id under
+	 * the pool lock; the stored peer is never dereferenced
+	 * before the claim, so a concurrent firmware completion
+	 * releasing the peer reference cannot race the match.
+	 * Each iteration takes its own admission/lifetime
+	 * reference, transferred to the snapshot and released by
+	 * retire (or released here on claim failure).
+	 */
+	for (i = 0; i < MGMT_DESC_POOL_MAX; i++) {
+		struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
 		struct mgmt_txrx_completion_snapshot snapshot;
 
-		peer = mgmt_txrx_get_peer(pdev, i);
-		if (!peer || wlan_peer_get_vdev(peer) != vdev)
+		mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_get(pdev);
+		if (!mgmt_txrx_pdev_ctx)
+			return QDF_STATUS_E_FAILURE;
+		if (QDF_IS_STATUS_ERROR(wlan_mgmt_txrx_desc_claim_vdev(
+					mgmt_txrx_pdev_ctx, i, vdev,
+					&snapshot))) {
+			wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
 			continue;
-		if (QDF_IS_STATUS_ERROR(wlan_mgmt_txrx_desc_claim(
-					mgmt_txrx_pdev_ctx, i, &snapshot)))
-			continue;
-		wlan_mgmt_txrx_desc_quarantine(i);
+		}
+		mgmt_txrx_err("synthetic retirement desc %d at vdev drain",
+			      i);
+		wlan_mgmt_txrx_desc_quarantine(mgmt_txrx_pdev_ctx, i);
 		snapshot.orphan_buf = true;
-		if (wlan_vdev_is_mgmt_tx_helper(vdev) && snapshot.context)
+		if (snapshot.tx_dwnld_cmpl_cb ==
+				mgmt_tx_helper_download_complete &&
+		    snapshot.context)
 			((struct mgmt_tx_helper_completion_ctx *)
 			 snapshot.context)->orphan_buf = true;
 		if (mgmt_fill_peer_cb)
 			mgmt_fill_peer_cb(snapshot.peer, snapshot.nbuf);
-		tgt_mgmt_txrx_retire_claimed_completion(pdev, i, 0, status,
-							&snapshot);
+		if (snapshot.tx_dwnld_cmpl_cb ==
+				mgmt_tx_helper_download_complete) {
+			tgt_mgmt_txrx_retire_claimed_completion(pdev, i, 0,
+							status, &snapshot);
+		} else {
+			/*
+			 * Generic callbacks must not receive an
+			 * orphaned buffer they might free/unmap
+			 * without a DMA fence; retain it and
+			 * release accounting here instead.
+			 */
+			mgmt_txrx_orphan_nbuf(snapshot.nbuf);
+			if (snapshot.peer)
+				wlan_objmgr_peer_release_ref(snapshot.peer,
+					WLAN_MGMT_NB_ID);
+			wlan_mgmt_txrx_desc_put(mgmt_txrx_pdev_ctx, i);
+			wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
+		}
 	}
 
 	return QDF_STATUS_SUCCESS;

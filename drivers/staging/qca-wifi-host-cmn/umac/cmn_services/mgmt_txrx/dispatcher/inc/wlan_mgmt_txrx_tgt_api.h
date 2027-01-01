@@ -81,6 +81,10 @@ QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
  * @desc_id: desc_id
  *
  * This function extracts nbuf from mgmt desc extracted from desc id.
+ * Only ACTIVE descriptors are readable. The returned nbuf is
+ * borrowed: the descriptor retains ownership, a completion may
+ * retire and free it at any time, and the caller must neither
+ * free it nor retain it beyond immediate inspection.
  *
  * Return: nbuf - in case of success
  *         NULL - in case of failure
@@ -95,6 +99,9 @@ qdf_nbuf_t tgt_mgmt_txrx_get_nbuf_from_desc_id(
  * @desc_id: desc_id
  *
  * This function extracts peer from mgmt desc extracted from desc id.
+ * Only ACTIVE descriptors are readable. On success the peer is
+ * returned with a WLAN_MGMT_NB_ID reference held; the caller
+ * must release it with wlan_objmgr_peer_release_ref().
  *
  * Return: peer - in case of success
  *         NULL - in case of failure
@@ -110,6 +117,8 @@ tgt_mgmt_txrx_get_peer_from_desc_id(
  * @desc_id: desc_id
  *
  * This function extracts vdev id from mgmt desc extracted from desc id.
+ * Only ACTIVE descriptors are readable; the value is copied out
+ * under the pool lock.
  *
  * Return: vdev_id - in case of success
  *         WLAN_UMAC_VDEV_ID_MAX - in case of failure

@@ -125,7 +125,9 @@ wlan_lmac_if_get_green_ap_rx_ops(struct wlan_objmgr_psoc *psoc)
  * @pdev: pdev context
  * @desc_id: mgmt desc_id
  *
- * API to retrieve the nbuf from mgmt desc_id
+ * API to retrieve the nbuf from mgmt desc_id. Borrowed pointer,
+ * ACTIVE descriptors only: descriptor retains ownership, caller
+ * must not free or retain it.
  *
  * Return: nbuf
  */
@@ -163,7 +165,6 @@ mgmt_txrx_tx_completion_handler(struct wlan_objmgr_pdev *pdev,
 {
 	struct wlan_lmac_if_mgmt_txrx_rx_ops *mgmt_rx_ops;
 	struct wlan_objmgr_psoc *psoc;
-	qdf_nbuf_t nbuf;
 
 	psoc = wlan_pdev_get_psoc(pdev);
 	mgmt_rx_ops = wlan_lmac_if_get_mgmt_txrx_rx_ops(psoc);
@@ -172,9 +173,13 @@ mgmt_txrx_tx_completion_handler(struct wlan_objmgr_pdev *pdev,
 		return mgmt_rx_ops->mgmt_tx_completion_handler(pdev, desc_id,
 							status, params);
 
-	nbuf = mgmt_txrx_get_nbuf(pdev, desc_id);
-	if (nbuf)
-		qdf_nbuf_free(nbuf);
+	/*
+	 * No completion handler registered: do not free through
+	 * the borrowed-pointer accessor. The descriptor may be
+	 * claimed/retired concurrently and DMA ownership is
+	 * unproven; leak-safe retention wins over a double-free.
+	 */
+	(void)mgmt_txrx_get_nbuf(pdev, desc_id);
 
 	return QDF_STATUS_E_NULL_VALUE;
 }
@@ -267,7 +272,8 @@ mgmt_txrx_get_peer(struct wlan_objmgr_pdev *pdev, uint32_t desc_id)
  * @pdev: pdev context
  * @desc_id: mgmt desc_id
  *
- * API to retrieve the vdev_id from mgmt desc_id
+ * API to retrieve the vdev_id from mgmt desc_id. ACTIVE
+ * descriptors only; value copied under the pool lock.
  *
  * Return: vdev_id
  */

@@ -29,6 +29,10 @@
 #include "wlan_mgmt_txrx_utils_api.h"
 #include "wlan_objmgr_cmn.h"
 #include "qdf_list.h"
+#include "qdf_event.h"
+#include "wlan_objmgr_pdev_obj.h"
+#include "wlan_objmgr_vdev_obj.h"
+#include "wlan_objmgr_peer_obj.h"
 
 
 #define IEEE80211_FC0_TYPE_MASK             0x0c
@@ -67,16 +71,52 @@ struct ieee80211_frame {
 
 
 /**
+ * enum mgmt_txrx_desc_state - descriptor lifecycle state
+ *
+ * All transitions happen under mgmt_desc_pool_t.desc_pool_lock.
+ *
+ * FREE:        on the free list, no owner, fields cleared.
+ * ACTIVE:      allocated by submission; fields fully populated
+ *              before the state is published, descriptor owns the
+ *              peer reference and (until completion) the nbuf.
+ * COMPLETING:  claimed by exactly one retirement path (firmware
+ *              completion, pdev-close or vdev-drain synthetic
+ *              retirement). The claim winner exclusively owns the
+ *              snapshot contents; no other path may read or modify
+ *              context/nbuf/peer through the descriptor.
+ * QUARANTINED: terminal. Synthetically retired without a proven
+ *              DMA fence; never on the free list, never claimable,
+ *              so a stale firmware completion carrying only the
+ *              numeric ID can never retire an unrelated frame.
+ *              Persists across pool recreation.
+ *
+ * Transitions: FREE->ACTIVE (desc_get), ACTIVE->COMPLETING
+ * (desc_claim), COMPLETING->FREE (desc_put after firmware
+ * completion), COMPLETING->QUARANTINED (desc_quarantine, then
+ * desc_put only clears fields), ACTIVE->FREE (desc_put on
+ * synchronous submission failure, before firmware ownership).
+ */
+enum mgmt_txrx_desc_state {
+	MGMT_TXRX_DESC_FREE = 0,
+	MGMT_TXRX_DESC_ACTIVE,
+	MGMT_TXRX_DESC_COMPLETING,
+	MGMT_TXRX_DESC_QUARANTINED,
+};
+
+/**
  * struct mgmt_txrx_desc_elem_t - element in mgmt desc pool linked list
- * @entry:             list entry
+ * @entry:             list entry, valid only in FREE state
  * @tx_dwnld_cmpl_cb:  dma completion callback function pointer
  * @tx_ota_cmpl_cb:    ota completion callback function pointer
  * @nbuf:              frame  buffer
  * @desc_id:           descriptor id
- * @peer:              peer who wants to send this frame
+ * @peer:              peer who wants to send this frame; descriptor
+ *                     holds a WLAN_MGMT_NB_ID reference while ACTIVE
+ * @vdev:              submitting vdev, pointer-identity match only;
+ *                     never dereferenced through the descriptor
  * @context:           caller component specific context
  * @vdev_id:           vdev id
- * @in_use:            flag to denote whether desc is in use
+ * @state:             enum mgmt_txrx_desc_state, pool-lock protected
  */
 struct mgmt_txrx_desc_elem_t {
 	qdf_list_node_t entry;
@@ -85,23 +125,37 @@ struct mgmt_txrx_desc_elem_t {
 	qdf_nbuf_t nbuf;
 	uint32_t desc_id;
 	struct wlan_objmgr_peer *peer;
+	struct wlan_objmgr_vdev *vdev;
 	void *context;
 	uint8_t vdev_id;
-	bool in_use;
-	bool completing;
+	enum mgmt_txrx_desc_state state;
 };
 
 /**
  * struct mgmt_desc_pool_t - linked list mgmt desc pool
- * @free_list:            linked list of free descriptors
- * @pool:                 pool of descriptors in use
- * @desc_pool_lock:       mgmt. descriptor free pool spinlock
+ * @free_list:            linked list of FREE descriptors only
+ * @pool:                 descriptor array, MGMT_DESC_POOL_MAX entries
+ * @desc_pool_lock:       serializes state transitions, free list,
+ *                        closing gate and user count; never held
+ *                        across callbacks or sleeps
+ * @quarantined:          count of QUARANTINED descriptors
+ * @closing:              admission gate; once set, no new pool
+ *                        users (submission, completion claim,
+ *                        accessors) are admitted
+ * @active_users:         lifetime references held by in-flight
+ *                        users; teardown waits for zero before
+ *                        freeing pool, lock or containing context
+ * @users_drained:        signalled when active_users reaches zero
+ *                        while closing
  */
 struct mgmt_desc_pool_t {
 	qdf_list_t free_list;
 	struct mgmt_txrx_desc_elem_t *pool;
 	qdf_spinlock_t desc_pool_lock;
 	uint32_t quarantined;
+	bool closing;
+	uint32_t active_users;
+	qdf_event_t users_drained;
 };
 
 /**
@@ -222,25 +276,79 @@ void wlan_mgmt_txrx_desc_pool_deinit(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
 
 /**
- * wlan_mgmt_txrx_desc_get() - gets mgmt. descriptor from freelist
- * @mgmt_txrx_pdev_ctx: mgmt txrx pdev context
+ * wlan_mgmt_txrx_ctx_get() - fetch pdev context with lifetime ref
+ * @pdev: pdev context
  *
- * This function retrieves the mgmt. descriptor for mgmt. tx frames
- * from the mgmt. descriptor freelist.
- *
- * Return: mgmt. descriptor retrieved.
+ * Atomically (w.r.t. context detach) fetches the mgmt_txrx pdev
+ * context and takes a pool lifetime reference. Returns NULL if
+ * the context is detached or the pool is closing. Every
+ * successful get must be paired with wlan_mgmt_txrx_ctx_put()
+ * after the caller stops touching pool/descriptor/context.
+ * A successful claim transfers its reference to the snapshot;
+ * retire releases it.
  */
-struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
+struct mgmt_txrx_priv_pdev_context *
+wlan_mgmt_txrx_ctx_get(struct wlan_objmgr_pdev *pdev);
+void wlan_mgmt_txrx_ctx_put(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
 
+/*
+ * Detach the context from the pdev and close pool admission,
+ * atomically w.r.t. wlan_mgmt_txrx_ctx_get(). Returns the context
+ * (or NULL); caller then deinitializes the pool, which waits for
+ * in-flight users before freeing anything.
+ */
+struct mgmt_txrx_priv_pdev_context *
+wlan_mgmt_txrx_ctx_detach(struct wlan_objmgr_pdev *pdev);
+
+/*
+ * Close admission and wait (sleeping, no locks held) until all
+ * in-flight pool users finish. After return, no completion,
+ * submission or accessor can be running or start; ACTIVE
+ * descriptors may then be synthetically retired by the caller
+ * through the internal claim path. Pool stays closing until
+ * wlan_mgmt_txrx_pool_reopen().
+ */
+void wlan_mgmt_txrx_pool_close_and_drain(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
+void wlan_mgmt_txrx_pool_reopen(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
+
+/*
+ * Pdev-level wrappers for close/reopen: fetch the context under
+ * the ctx lock (without admission, since close must work on an
+ * already-closing pool), then close-and-drain / reopen. Close
+ * returns the context for synthetic retirement, or NULL.
+ */
+struct mgmt_txrx_priv_pdev_context *
+wlan_mgmt_txrx_pool_close_and_drain_pdev(struct wlan_objmgr_pdev *pdev);
+void wlan_mgmt_txrx_pool_reopen_pdev(struct wlan_objmgr_pdev *pdev);
+
 /**
- * wlan_mgmt_txrx_desc_put() - puts mgmt. descriptor back in freelist
- * @mgmt_txrx_pdev_ctx: mgmt txrx pdev context
- * @desc_id: mgmt txrx descriptor id
+ * wlan_mgmt_txrx_desc_get() - allocate and populate a descriptor
  *
- * This function puts the mgmt. descriptor back in to the freelist.
+ * FREE->ACTIVE with all fields populated under the pool lock, so
+ * a concurrent claim can never snapshot a half-filled descriptor.
+ * Caller must hold a pool lifetime reference. The descriptor
+ * takes ownership of the caller's peer reference on success.
+ */
+struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			struct wlan_objmgr_peer *peer,
+			struct wlan_objmgr_vdev *vdev,
+			qdf_nbuf_t buf,
+			mgmt_tx_download_comp_cb tx_comp_cb,
+			mgmt_ota_comp_cb tx_ota_comp_cb,
+			void *context);
+
+/**
+ * wlan_mgmt_txrx_desc_put() - retire a claimed/failed descriptor
  *
- * Return: void
+ * COMPLETING->FREE (reusable) or, if the descriptor was
+ * quarantined by the claim winner, fields are cleared and the
+ * descriptor stays QUARANTINED off the free list. ACTIVE->FREE
+ * is the synchronous submission-failure path. Bounds and state
+ * are validated under the pool lock.
  */
 void wlan_mgmt_txrx_desc_put(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
@@ -248,15 +356,73 @@ void wlan_mgmt_txrx_desc_put(
 
 /*
  * Single-winner completion claim: under desc_pool_lock, succeeds
- * only for an in-use descriptor not already claimed; snapshots
- * contents for lock-free callback execution by the winner.
+ * only for an ACTIVE descriptor; transitions it to COMPLETING
+ * and snapshots contents for lock-free callback execution by the
+ * winner. Caller must hold a pool lifetime reference, which the
+ * snapshot then owns until retire.
  */
 QDF_STATUS wlan_mgmt_txrx_desc_claim(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
 			uint32_t desc_id,
 			struct mgmt_txrx_completion_snapshot *snapshot);
 
-/* Permanently quarantine a descriptor ID across pool reinit. */
-void wlan_mgmt_txrx_desc_quarantine(uint32_t desc_id);
+/*
+ * As desc_claim(), but additionally requires the descriptor's
+ * stored vdev pointer and vdev_id to match, validated atomically
+ * under the pool lock. The stored peer/vdev are never
+ * dereferenced, so a concurrent completion releasing the peer
+ * reference cannot race the match.
+ */
+QDF_STATUS wlan_mgmt_txrx_desc_claim_vdev(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id,
+			struct wlan_objmgr_vdev *vdev,
+			struct mgmt_txrx_completion_snapshot *snapshot);
+
+/*
+ * Claim without an admission reference, for synthetic retirement
+ * after wlan_mgmt_txrx_pool_close_and_drain() has excluded all
+ * other users. Snapshot carries no lifetime reference.
+ */
+QDF_STATUS wlan_mgmt_txrx_desc_claim_closed(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id,
+			struct mgmt_txrx_completion_snapshot *snapshot);
+
+/*
+ * COMPLETING->QUARANTINED by the claim winner, before retire:
+ * records the ID in the persistent quarantine set (own lock) so
+ * pool recreation restores it unclaimable, and updates pool
+ * accounting under the pool lock.
+ */
+void wlan_mgmt_txrx_desc_quarantine(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id);
+
+/*
+ * Locked ACTIVE-only descriptor field accessors. Bounds and
+ * state are validated under the pool lock; FREE, COMPLETING and
+ * QUARANTINED descriptors are rejected. Caller must hold a pool
+ * lifetime reference.
+ *
+ * get_peer returns the peer with a new WLAN_MGMT_NB_ID reference
+ * taken under the pool lock (lock order: pool -> peer object);
+ * caller must release it. get_nbuf returns a borrowed pointer
+ * with no ownership: the descriptor still owns the buffer and a
+ * completion may retire/free it at any time, so the caller must
+ * not free it or retain it beyond immediate inspection.
+ * get_vdev_id returns a value copy.
+ */
+qdf_nbuf_t wlan_mgmt_txrx_desc_get_nbuf(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id);
+struct wlan_objmgr_peer *wlan_mgmt_txrx_desc_get_peer(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id);
+uint8_t wlan_mgmt_txrx_desc_get_vdev_id(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id);
+uint32_t wlan_mgmt_txrx_desc_free_count(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
 
 #endif
