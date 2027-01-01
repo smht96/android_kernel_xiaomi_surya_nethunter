@@ -1446,3 +1446,16 @@ Further inspection narrows the dedicated direct-datapath option, but it is not y
 ### Design consequence
 
 A dedicated injection path may avoid the MGMT_TXRX descriptor leak, but must not rely on CDP's integer return as a reliable submit result and must not overwrite the global pdev callback. Before source changes, determine whether the legacy datapath can expose an injection-specific completion/status path without altering existing management TX users, and establish a safe way to report synchronous submission failure while preserving the OL descriptor's single-owner cleanup. If not, the direct path is also a no-go.
+
+
+## Stage 1 follow-up — direct OL entry point constraints (2027-01-01)
+
+Inspection of `core/dp/txrx/ol_tx.c` and `core/dp/txrx/ol_tx_send.c` narrows the direct-datapath option but does not yet validate it as a safe design.
+
+- `ol_txrx_mgmt_send_ext()` accepts a real datapath vdev ID, allocates one OL management descriptor with `peer = NULL`, and calls the OL management-frame send routine. Calling this directly would avoid the extra MGMT_TXRX descriptor allocated by `wlan_mgmt_txrx_mgmt_frame_tx()`.
+- The API currently ignores the return value from `ol_txrx_mgmt_send_frame()` and unconditionally returns 0 after descriptor allocation. A dedicated wrapper cannot treat that return as proof that HTT accepted the packet. This must be corrected with an explicit ownership/result contract, preserving the rule that the caller must not free a packet once OL has taken ownership.
+- `ol_txrx_mgmt_tx_cb_set()` is not actually per-type in its implementation: although it accepts and bounds-checks `type`, it writes one pdev-wide `download_cb`, `ota_ack_cb`, and `ctxt` tuple. The download callback is read for every management descriptor on that pdev. Registering an injection-specific callback would therefore replace/affect the callback for unrelated management traffic and could introduce context lifetime races.
+- The legacy descriptor path uses `pdev->tx_mgmt_cb.ota_ack_cb` to set `do_tx_complete`, while the observed low-latency download path invokes only the pdev-wide download callback. No safe per-injection completion/accounting hook has been established.
+- Therefore the direct OL route is a plausible way to avoid the MGMT_TXRX double-ownership defect, but it is **not approved for implementation yet**. It still needs a safe per-descriptor completion/context design (or a justified no-callback design), synchronous submission failure reporting, and proven monitor-vdev/firmware completion semantics. Do not repurpose the shared pdev callback as an injection-only callback.
+
+No source code or device configuration was changed.
