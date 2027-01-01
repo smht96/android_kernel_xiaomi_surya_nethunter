@@ -230,6 +230,8 @@
 #define WLAN_VDEV_C_BGSCAN               0x00000100
   /* CAPABILITY: Restrict offchannel */
 #define WLAN_VDEV_C_RESTRICT_OFFCHAN     0x00000200
+/* Internal STA used only as the management TX transport */
+#define WLAN_VDEV_C_MGMT_TX_HELPER       0x00000400
 
 /* Invalid VDEV identifier */
 #define WLAN_INVALID_VDEV_ID 255
@@ -379,6 +381,22 @@ struct wlan_objmgr_vdev {
 	WLAN_OBJ_STATE obj_state;
 	qdf_spinlock_t vdev_lock;
 };
+
+/**
+ * wlan_vdev_is_mgmt_tx_helper() - identify the internal management TX STA
+ * @vdev: object manager VDEV
+ *
+ * The helper remains a STA vdev in firmware.  Its private creation flag is
+ * used before MLME ops registration, when the legacy extension pointer does
+ * not exist yet.
+ *
+ * Return: true when this VDEV is the internal management TX helper
+ */
+static inline bool wlan_vdev_is_mgmt_tx_helper(struct wlan_objmgr_vdev *vdev)
+{
+	return vdev &&
+	       (vdev->vdev_objmgr.c_flags & WLAN_VDEV_C_MGMT_TX_HELPER);
+}
 
 /**
  ** APIs to Create/Delete Global object APIs
