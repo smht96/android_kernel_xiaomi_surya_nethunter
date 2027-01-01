@@ -1459,3 +1459,30 @@ Inspection of `core/dp/txrx/ol_tx.c` and `core/dp/txrx/ol_tx_send.c` narrows the
 - Therefore the direct OL route is a plausible way to avoid the MGMT_TXRX double-ownership defect, but it is **not approved for implementation yet**. It still needs a safe per-descriptor completion/context design (or a justified no-callback design), synchronous submission failure reporting, and proven monitor-vdev/firmware completion semantics. Do not repurpose the shared pdev callback as an injection-only callback.
 
 No source code or device configuration was changed.
+
+
+## Runtime build provenance checkpoint (2027-01-01)
+
+The installed device kernel was checked against the available source branches and GitHub Actions build record.
+
+### Device evidence
+
+- Running release: `4.14.357-Nethunter`.
+- Build banner reported: `root@htch-runtime`, Ubuntu clang 23.1.8 build `20261201074025+07d1eed783f3`, and `#2 SMP PREEMPT Fri Jan 1 02:55:48 EST 2027`.
+- Running `/proc/config.gz` reports `CONFIG_QCA_CLD_WLAN=y`, `CONFIG_MODULES=y`, `CONFIG_KALLSYMS=y`, and `CONFIG_KALLSYMS_ALL=y`; `CONFIG_DEBUG_FS` is not set.
+- `/proc/kallsyms` contains ordinary HDD symbols `hdd_open_adapter` and `hdd_hard_start_xmit`, but no `hdd_init_frame_injection`, `hdd_deinit_frame_injection`, or `hdd_monitor_mode_tx_inject`.
+- Since all-symbol kallsyms is enabled and the ordinary HDD symbols are visible, the missing candidate-specific functions are strong evidence that the candidate injection implementation is not linked into the running image. This is not an absolute proof against unusual symbol elimination/renaming, but it agrees with the source/build provenance below.
+
+### Repository and CI evidence
+
+- The `Test` branch head is `2a32bcd7a39cfe14db074ac9bbab8d942ded4503`. Compared with its parent `0332e6ec716c942665567c2caab4aab9642a3e98`, it adds exactly one file: `Candidate qcacld injection patch.patch` (12,584 added lines). It does not modify any kernel source file.
+- The build workflow `.github/workflows/build.yml` checks out the selected ref, configures `nethunter_surya_defconfig`, and builds `Image.gz`; it contains no step applying the candidate patch.
+- The only recorded kernel build run is successful run `52984531481`, on branch `rebase-2-electric-boogaloo`, head `0332e6ec716c942665567c2caab4aab9642a3e98`. It completed on 2026-12-31 and produced artifact `surya_nethunter_20261231-ksunext-builtin.zip`.
+- The artifact's embedded kernel banner identifies `runner@ip-10-0-129-208`, clang build `20261215074230+8bd1f7f0e771`, and `#1 SMP PREEMPT Thu Dec 31 15:05:10 UTC 2026`. This differs from the installed device kernel's host, clang build ID, build timestamp, and build number. Therefore the installed image is not byte-identical to this recorded CI artifact.
+- The repository records no kernel build run on branch `Test`. The later successful workflow on `experimental/qcacld-frame-injection` is an audit workflow, not a kernel build.
+
+### Current conclusion
+
+The public repository evidence does not identify the exact source checkout used to compile the installed device image. It does establish that the recorded CI kernel artifact was built from the clean base revision without the candidate patch, and that the `Test` branch only stored the patch file without applying it. The installed image was built separately (or by an unrecorded process); its build banner alone cannot identify its Git commit.
+
+Do not run more monitor TX tests on this image expecting the candidate patch. Before another build, record the exact checkout commit and working-tree diff, apply no patch until the audited rework is approved, and embed the source commit in the build output or release metadata. No kernel source or device settings were changed during this checkpoint.
