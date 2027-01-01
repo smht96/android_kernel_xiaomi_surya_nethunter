@@ -709,6 +709,11 @@ static bool mlme_vdev_subst_start_start_progress_event(void *ctx,
 	/* While waiting for START response, move to RESTART_PROGRESS,
 	 * wait for START response to send RESTART req */
 	case WLAN_VDEV_SM_EV_RADAR_DETECTED:
+		/* The helper is pinned to its caller-selected channel. */
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			status = false;
+			break;
+		}
 		mlme_vdev_sm_transition_to(vdev_mlme,
 					   WLAN_VDEV_SS_START_RESTART_PROGRESS);
 		status = true;
@@ -735,9 +740,14 @@ static bool mlme_vdev_subst_start_start_progress_event(void *ctx,
 	case WLAN_VDEV_SM_EV_DOWN:
 		mlme_vdev_sm_transition_to(vdev_mlme,
 					   WLAN_VDEV_SS_START_DISCONN_PROGRESS);
-		/* block start request, if it is pending */
-		mlme_vdev_stop_start_send(vdev_mlme, START_REQ,
-					  event_data_len, event_data);
+		/*
+		 * The helper has no legacy stop-start callback. Keep the state
+		 * machine waiting for the pending START response; the disconnection
+		 * substate will issue helper STOP after START succeeds.
+		 */
+		if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+			mlme_vdev_stop_start_send(vdev_mlme, START_REQ,
+						  event_data_len, event_data);
 		status = true;
 		break;
 
@@ -978,7 +988,16 @@ static bool mlme_vdev_subst_start_conn_progress_event(void *ctx,
 	case WLAN_VDEV_SM_EV_CONNECTION_FAIL:
 		mlme_vdev_sm_transition_to(vdev_mlme,
 					   WLAN_VDEV_SS_START_DISCONN_PROGRESS);
-		mlme_vdev_sm_deliver_event(vdev_mlme, event,
+		/*
+		 * START_DISCONN_PROGRESS handles CONNECTION_FAIL, not DOWN.
+		 * Normalize helper teardown to the supported event.
+		 */
+		if (wlan_vdev_is_mgmt_tx_helper(vdev))
+			mlme_vdev_sm_deliver_event(vdev_mlme,
+					   WLAN_VDEV_SM_EV_CONNECTION_FAIL,
+					   event_data_len, event_data);
+		else
+			mlme_vdev_sm_deliver_event(vdev_mlme, event,
 					   event_data_len, event_data);
 		status = true;
 		break;
