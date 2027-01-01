@@ -42,9 +42,7 @@ static QDF_STATUS mlme_mgmt_tx_helper_state_init(
 	if (!wlan_vdev_is_mgmt_tx_helper(vdev_mlme->vdev))
 		return QDF_STATUS_SUCCESS;
 
-	status = qdf_spinlock_create(&vdev_mlme->mgmt_tx_helper_lock);
-	if (QDF_IS_STATUS_ERROR(status))
-		return status;
+	qdf_spinlock_create(&vdev_mlme->mgmt_tx_helper_lock);
 
 	status = qdf_event_create(&vdev_mlme->mgmt_tx_helper_idle);
 	if (QDF_IS_STATUS_ERROR(status))
