@@ -1388,3 +1388,23 @@ The peerless OL/HTT route remains the best host-side candidate, but it is not ye
 5. Verify monitor-vdev firmware completion on this firmware build before enabling the feature. A missing target completion would strand the OL descriptor's second reference until pdev teardown.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — MGMT_TXRX/legacy HTT completion ownership mismatch (2027-01-01)
+
+The prior assessment that the existing HTT fallback could simply be reused through the ordinary WMA/MGMT_TXRX path is incorrect. The complete call and completion paths expose a descriptor leak and stale-buffer hazard:
+
+1. `wlan_mgmt_txrx_mgmt_frame_tx()` in `umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_utils_api.c` takes a peer reference, allocates a MGMT_TXRX descriptor, stores the nbuf and callbacks, and calls the registered `mgmt_tx_send` op. On a successful return it deliberately leaves the descriptor and peer reference outstanding for the completion handler.
+2. WMA's `wma_mgmt_unified_cmd_send()` uses WMI when `wmi_service_mgmt_tx_wmi` is advertised. Otherwise it calls `cdp_mgmt_send_ext()` and returns its status.
+3. In the legacy OL/HTT fallback, `ol_txrx_mgmt_send_ext()` allocates a *different* OL TX descriptor, submits the same nbuf, and the HTT management completion indication is handled by `ol_tx_single_completion_handler()`. That handler releases the OL descriptor/buffer lifetime; it does not call `tgt_mgmt_txrx_tx_completion_handler()` or otherwise retire the MGMT_TXRX descriptor.
+4. The WMA completion callback `wma_process_mgmt_tx_completion()` is registered for WMI management-TX completion events, not the legacy HTT event. No call site registering `ol_txrx_mgmt_tx_cb_set()` was found in the inspected WMA/HDD files.
+5. Consequently, if this legacy fallback is exercised through the normal MGMT_TXRX send op and the HTT send returns success, the MGMT_TXRX descriptor remains `in_use`, retains its peer reference, and retains its nbuf pointer after OL/HTT has freed that nbuf. A later MGMT_TXRX vdev drain can then attempt to free the stale nbuf again. This is not merely a lost completion notification; it is a lifetime mismatch with a potential use-after-free/double-free during drain and eventual descriptor-pool exhaustion.
+
+### Revised transport decision
+
+- Do not use the normal `wlan_mgmt_txrx_mgmt_frame_tx()` -> WMA -> legacy HTT fallback for injection unless a completion bridge is designed and verified to retire both descriptor pools exactly once.
+- A purpose-built injection entry point calling `cdp_mgmt_send_ext()` directly with the real monitor vdev ID could avoid allocating a MGMT_TXRX descriptor at all. In that design the OL/HTT descriptor remains the sole owner of the nbuf, but a dedicated completion/accounting contract is still needed if the caller requires per-frame status or queue-drain accounting.
+- An alternative is an explicit bridge from the HTT completion path to the MGMT_TXRX completion handler using the stored MGMT_TXRX descriptor ID. This requires a well-defined error path for descriptor allocation/submission failures, correct callback/status semantics, and protection against double completion. It must not be improvised by reusing the existing global pdev callback without checking its registration and concurrency contract.
+- The candidate patch's custom descriptor cache/reaper remains rejected.
+
+This closes an important host-side gap, but firmware support for monitor-vdev management TX and the exact HTT completion behavior on the installed firmware are still unverified. No kernel source files or device settings were changed.
