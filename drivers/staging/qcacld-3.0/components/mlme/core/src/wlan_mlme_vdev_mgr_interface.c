@@ -27,6 +27,7 @@
 #include <../../core/src/vdev_mgr_ops.h>
 #include <../../core/src/vdev_mlme_sm.h>
 #include "wlan_psoc_mlme_api.h"
+#include <target_if_psoc_wake_lock.h>
 #include "wlan_crypto_global_api.h"
 
 static struct vdev_mlme_ops sta_mlme_ops;
@@ -1467,6 +1468,13 @@ static QDF_STATUS mgmt_tx_helper_ext_stop_rsp(
 
 	if (!rsp)
 		return QDF_STATUS_E_INVAL;
+
+	/*
+	 * This callback bypasses the legacy WMA STOP response handler, which
+	 * normally releases the STOP wakelock.
+	 */
+	target_if_wake_lock_timeout_release(wlan_vdev_get_psoc(vdev_mlme->vdev),
+					     STOP_WAKELOCK);
 
 	event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
 		WLAN_VDEV_SM_EV_STOP_RESP : WLAN_VDEV_SM_EV_STOP_FAIL;
