@@ -243,6 +243,19 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 
 	if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
 	    vdev->vdev_mlme.mlme_substate ==
+					WLAN_VDEV_SS_START_START_PROGRESS) {
+		/*
+		 * START may still be outstanding after start_and_wait() times out.
+		 * Defer STOP until its response arrives; the START disconnection
+		 * substate handles both START_RESP and START_REQ_FAIL.
+		 */
+		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		status = wlan_vdev_mlme_sm_deliver_evt(
+				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
+		if (QDF_IS_STATUS_ERROR(status))
+			return status;
+	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
+		   vdev->vdev_mlme.mlme_substate ==
 					WLAN_VDEV_SS_START_CONN_PROGRESS) {
 		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
 		status = wlan_vdev_mlme_sm_deliver_evt(
