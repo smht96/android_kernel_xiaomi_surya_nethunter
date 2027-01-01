@@ -858,15 +858,32 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 	}
 
 	for (index = 0; index < pool_size; index++) {
-		if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[index].in_use) {
-			mgmt_txrx_debug(
-				"mgmt descriptor with desc id: %d not in freelist",
-				index);
-			mgmt_desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[index];
-			if (psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.
-					tx_drain_nbuf_op)
-				psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.
-					tx_drain_nbuf_op(pdev, mgmt_desc->nbuf);
+		struct wlan_objmgr_vdev *peer_vdev;
+		bool is_helper;
+
+		if (!mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[index].in_use)
+			continue;
+
+		mgmt_txrx_debug(
+			"mgmt descriptor with desc id: %d not in freelist",
+			index);
+		mgmt_desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[index];
+		peer_vdev = wlan_peer_get_vdev(mgmt_desc->peer);
+		is_helper = wlan_vdev_is_mgmt_tx_helper(peer_vdev);
+
+		if (psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.tx_drain_nbuf_op)
+			psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.
+				tx_drain_nbuf_op(pdev, mgmt_desc->nbuf);
+
+		/*
+		 * PDEV close is the firmware-quiesced cleanup boundary. Retire
+		 * helper descriptors through the registered completion callback
+		 * so helper inflight refs and caller contexts are also released.
+		 */
+		if (is_helper) {
+			mgmt_txrx_tx_completion_handler(pdev, index,
+							QDF_STATUS_E_FAILURE, NULL);
+		} else {
 			qdf_nbuf_free(mgmt_desc->nbuf);
 			wlan_objmgr_peer_release_ref(mgmt_desc->peer,
 				WLAN_MGMT_NB_ID);
