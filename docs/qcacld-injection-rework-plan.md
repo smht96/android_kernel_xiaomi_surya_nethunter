@@ -939,3 +939,17 @@ Traced the low-latency datapath peer-map/unmap path and distinguished it from WM
 **Conclusion:** a genuine firmware peer-map event exists and is a plausible readiness boundary, but the present WMA self-peer creation API does not provide a waiter/callback for it. No safe monitor creation hook is established yet. Any repair must correlate the PEER_MAP event to the exact vdev/MAC, handle timeout and duplicate/late map events, and serialize peer delete/unmap against monitor teardown. Do not poll a global peer count or treat WMI send success as readiness.
 
 No kernel source or device settings changed.
+## Stage 1 follow-up — peer-map correlation and readiness API assessment
+
+Inspected the concrete datapath peer-map handler and peer attach implementation:
+
+- The HTT peer-map event carries peer_id, vdev_id, and peer MAC. However, ol_rx_peer_map_handler() forwards only peer_id and MAC into ol_txrx_peer_find_add_id(); the vdev_id is not used by this peer-registration function.
+- ol_txrx_peer_find_add_id() resolves the peer through the pdev-wide MAC hash, then records peer_id in peer_id_to_obj_map and the peer's peer_ids[] array. The map lock protects this bookkeeping.
+- The handler clears peer->fw_create_pending when the map event arrives. This is an atomic state flag, not a completion object, callback, or externally exposed wait primitive. A source search in the inspected datapath files found no event completion/wakeup associated with clearing it.
+- The map handler does not itself establish a separate TX-ready notification for the non-HL path. In CONFIG_HL_SUPPORT, the event's tx_ready argument controls queue unpause/reinitialization; the low-latency path's implementation only registers the mapping.
+- ol_txrx_peer_attach() creates the datapath peer object, initializes fw_create_pending=1, marks it valid, and inserts it into the MAC hash before firmware mapping. It returns success after local setup; the actual map event is asynchronous.
+- The datapath self_peer assignment is conditional on QDF_GLOBAL_MONITOR_MODE, and the source explicitly comments that TX in monitor mode can assert the target. This reinforces that a monitor self-peer is not automatically permission to use ordinary data TX.
+
+**Conclusion:** the firmware map event is observable internally by the datapath, but this code does not provide a safe monitor-peer readiness wait to WMA/HDD. The event is matched by MAC in a pdev-wide hash rather than explicitly correlated by the passed vdev_id. A new waiter would require a lifecycle-safe per-peer completion API and careful handling of duplicate/late map events, peer deletion, and monitor TX restrictions. Do not use polling of fw_create_pending or peer_ids[] as a substitute for a designed API, and do not infer raw monitor injection support from peer mapping.
+
+No kernel source or device settings changed.
