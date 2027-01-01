@@ -771,6 +771,13 @@ typedef QDF_STATUS (*mgmt_ota_comp_cb)(void *context, qdf_nbuf_t buf,
  * nbuf; the losing path must not touch any of them.
  */
 struct mgmt_txrx_completion_snapshot {
+	/*
+	 * Descriptor ID captured under the pool lock at claim
+	 * time. Retire validates its desc_id argument against
+	 * this and uses this value, so a mismatched argument can
+	 * never return the wrong descriptor to the pool.
+	 */
+	uint32_t desc_id;
 	mgmt_tx_download_comp_cb tx_dwnld_cmpl_cb;
 	mgmt_ota_comp_cb tx_ota_cmpl_cb;
 	qdf_nbuf_t nbuf;

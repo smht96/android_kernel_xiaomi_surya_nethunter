@@ -117,6 +117,15 @@ enum mgmt_txrx_desc_state {
  * @context:           caller component specific context
  * @vdev_id:           vdev id
  * @state:             enum mgmt_txrx_desc_state, pool-lock protected
+ * @submitting:        ACTIVE but mgmt_tx_send() has not returned
+ *                     yet; synthetic (vdev-drain / closed-pool)
+ *                     claims must reject it, a firmware claim may
+ *                     still win. Pool-lock protected.
+ * @submit_seq:        incarnation counter, bumped by desc_get;
+ *                     lets the submitter clear @submitting only
+ *                     for its own incarnation even if a firmware
+ *                     completion already retired and the slot was
+ *                     reallocated. Pool-lock protected.
  */
 struct mgmt_txrx_desc_elem_t {
 	qdf_list_node_t entry;
@@ -129,6 +138,8 @@ struct mgmt_txrx_desc_elem_t {
 	void *context;
 	uint8_t vdev_id;
 	enum mgmt_txrx_desc_state state;
+	bool submitting;
+	uint32_t submit_seq;
 };
 
 /**
@@ -149,8 +160,26 @@ struct mgmt_txrx_desc_elem_t {
  * @active_users:         lifetime references held by in-flight
  *                        users; teardown waits for zero before
  *                        freeing pool, lock or containing context
- * @users_drained:        signalled when active_users reaches zero
- *                        while closing
+ * @users_drained:        signalled (wake-all) when active_users
+ *                        reaches zero while closing; reset only
+ *                        on the open->closing transition, which
+ *                        reopen gating (see @closers) orders after
+ *                        every waiter of the previous cycle exited
+ * @closers:              threads inside pool_close_and_drain();
+ *                        reopen refuses while nonzero so the
+ *                        drained event is never reset under a
+ *                        woken-but-not-yet-exited waiter
+ * @fetch_refs:           lifetime references held by fetch-based
+ *                        close/reopen wrappers (not admission:
+ *                        they must work on a closing pool); pool
+ *                        deinit waits for zero before freeing.
+ *                        Separate from @active_users so a closer
+ *                        never waits for itself
+ * @fetch_drained:        signalled (wake-all) when fetch_refs
+ *                        reaches zero; reset by deinit under the
+ *                        pool lock before waiting (only waiter)
+ * @wakelock_held:        runtime-PM/wakelock transition flag;
+ *                        acquire/release only on its edges
  */
 struct mgmt_desc_pool_t {
 	qdf_list_t free_list;
@@ -161,6 +190,10 @@ struct mgmt_desc_pool_t {
 	bool teardown_in_progress;
 	uint32_t active_users;
 	qdf_event_t users_drained;
+	uint32_t closers;
+	uint32_t fetch_refs;
+	qdf_event_t fetch_drained;
+	bool wakelock_held;
 };
 
 /**
@@ -322,18 +355,35 @@ void wlan_mgmt_txrx_pool_close_and_drain(
 /* Teardown finished; reopen may re-admit. See main.c. */
 void wlan_mgmt_txrx_pool_close_complete(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
-void wlan_mgmt_txrx_pool_reopen(
+/*
+ * Re-admit pool users. Fails with QDF_STATUS_E_BUSY, leaving
+ * admission closed, while teardown is in progress or a closer
+ * from the previous cycle has not exited yet; the caller must
+ * surface that instead of assuming the pool reopened.
+ */
+QDF_STATUS wlan_mgmt_txrx_pool_reopen(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
 
 /*
  * Pdev-level wrappers for close/reopen: fetch the context under
  * the ctx lock (without admission, since close must work on an
- * already-closing pool), then close-and-drain / reopen. Close
- * returns the context for synthetic retirement, or NULL.
+ * already-closing pool) taking a fetch reference, then
+ * close-and-drain / reopen. The fetch reference keeps the
+ * context/pool alive against a concurrent detach+deinit, which
+ * waits for fetch_refs to reach zero before freeing; it is not
+ * an active_users admission reference, so close_and_drain never
+ * waits for its own holder. Close returns the context for
+ * synthetic retirement with the fetch reference still held, or
+ * NULL; the caller must drop it with
+ * wlan_mgmt_txrx_ctx_fetch_put() after its last use of the
+ * context. Reopen drops its reference internally and returns
+ * the reopen status (QDF_STATUS_E_FAILURE if no context).
  */
 struct mgmt_txrx_priv_pdev_context *
 wlan_mgmt_txrx_pool_close_and_drain_pdev(struct wlan_objmgr_pdev *pdev);
-void wlan_mgmt_txrx_pool_reopen_pdev(struct wlan_objmgr_pdev *pdev);
+void wlan_mgmt_txrx_ctx_fetch_put(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
+QDF_STATUS wlan_mgmt_txrx_pool_reopen_pdev(struct wlan_objmgr_pdev *pdev);
 
 /**
  * wlan_mgmt_txrx_desc_get() - allocate and populate a descriptor
@@ -342,6 +392,8 @@ void wlan_mgmt_txrx_pool_reopen_pdev(struct wlan_objmgr_pdev *pdev);
  * a concurrent claim can never snapshot a half-filled descriptor.
  * Caller must hold a pool lifetime reference. The descriptor
  * takes ownership of the caller's peer reference on success.
+ * @submit_seq, if non-NULL, receives the incarnation sequence
+ * under the pool lock for wlan_mgmt_txrx_desc_submitted().
  */
 struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
@@ -350,7 +402,21 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 			qdf_nbuf_t buf,
 			mgmt_tx_download_comp_cb tx_comp_cb,
 			mgmt_ota_comp_cb tx_ota_comp_cb,
-			void *context);
+			void *context, uint32_t *submit_seq);
+
+/*
+ * desc_get publishes the descriptor ACTIVE with submitting set,
+ * before mgmt_tx_send() runs. The submitter must call this once
+ * the send call returns (success or failure; the helper path
+ * reaches it through wlan_mgmt_txrx_mgmt_frame_tx()), passing
+ * the submit_seq captured from the descriptor, before dropping
+ * its pool lifetime reference. No-op if a firmware completion
+ * already claimed/retired the descriptor or the slot was
+ * reallocated (state/sequence mismatch).
+ */
+void wlan_mgmt_txrx_desc_submitted(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id, uint32_t submit_seq);
 
 /**
  * wlan_mgmt_txrx_desc_put() - retire a claimed/failed descriptor
@@ -382,7 +448,10 @@ QDF_STATUS wlan_mgmt_txrx_desc_claim(
  * stored vdev pointer and vdev_id to match, validated atomically
  * under the pool lock. The stored peer/vdev are never
  * dereferenced, so a concurrent completion releasing the peer
- * reference cannot race the match.
+ * reference cannot race the match. Synthetic retirement, so a
+ * still-submitting descriptor (mgmt_tx_send() not yet returned,
+ * firmware ownership unproven) is rejected; the submitter
+ * remains responsible for it.
  */
 QDF_STATUS wlan_mgmt_txrx_desc_claim_vdev(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
@@ -393,7 +462,10 @@ QDF_STATUS wlan_mgmt_txrx_desc_claim_vdev(
 /*
  * Claim without an admission reference, for synthetic retirement
  * after wlan_mgmt_txrx_pool_close_and_drain() has excluded all
- * other users. Snapshot carries no lifetime reference.
+ * other users. Snapshot carries no lifetime reference. Also
+ * rejects still-submitting descriptors as a fail-safe; drain
+ * should already exclude them because the submitter holds an
+ * active_users reference until after the send returns.
  */
 QDF_STATUS wlan_mgmt_txrx_desc_claim_closed(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,

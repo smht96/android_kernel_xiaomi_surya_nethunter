@@ -24,6 +24,7 @@
 
 #include "wlan_mgmt_txrx_main_i.h"
 #include "qdf_nbuf.h"
+#include <linux/bitmap.h>
 
 /*
  * Descriptor IDs retired synthetically (pdev close / vdev drain)
@@ -42,12 +43,20 @@
  * the stale-completion case being defended against.
  *
  * Locking: mgmt_txrx_quarantine_lock protects the bitmaps only.
- * It is taken standalone (pool init, desc_quarantine after the
- * pool lock is dropped) and never nested inside the pool lock,
- * so no lock ordering with desc_pool_lock exists.
+ * Lock order is desc_pool_lock -> quarantine_lock wherever both
+ * are taken (desc_quarantine, pool deinit, desc_get corruption
+ * path), so the persistent bit is set before pool protection is
+ * dropped and a recreated pool can never read it early. The
+ * pool-init query takes the quarantine lock standalone. No path
+ * takes the quarantine lock and then the pool lock.
+ *
+ * MGMT_DESC_POOL_MAX is a build-time override
+ * (CONFIG_MGMT_DESC_POOL_MAX in qcacld-3.0/Kbuild, default 64),
+ * so the bitmap is sized by it rather than a fixed 64 bits:
+ * IDs at or above 64 must quarantine exactly like the rest.
  */
-static uint64_t
-mgmt_txrx_desc_quarantine_bitmap[WLAN_UMAC_MAX_PDEVS];
+static DECLARE_BITMAP(mgmt_txrx_desc_quarantine_bitmap[WLAN_UMAC_MAX_PDEVS],
+		      MGMT_DESC_POOL_MAX);
 static qdf_spinlock_t mgmt_txrx_quarantine_lock;
 static bool mgmt_txrx_quarantine_lock_ready;
 
@@ -55,24 +64,37 @@ static bool mgmt_txrx_desc_id_quarantined(uint8_t pdev_id, uint32_t desc_id)
 {
 	bool quarantined;
 
-	if (pdev_id >= WLAN_UMAC_MAX_PDEVS) {
+	if (pdev_id >= WLAN_UMAC_MAX_PDEVS ||
+	    desc_id >= MGMT_DESC_POOL_MAX) {
 		/*
-		 * Fail safe: an out-of-range pdev ID means the
-		 * invariant above is broken; treat every ID as
+		 * Fail safe: an out-of-range ID means the
+		 * invariants above are broken; treat it as
 		 * quarantined rather than risk reuse.
 		 */
-		mgmt_txrx_err("pdev_id %u out of range, quarantining all",
-			      pdev_id);
+		mgmt_txrx_err("pdev_id %u desc %u out of range, quarantining",
+			      pdev_id, desc_id);
 		qdf_assert_always(0);
 		return true;
 	}
-	if (desc_id >= 64)
-		return false;
 	qdf_spin_lock_bh(&mgmt_txrx_quarantine_lock);
-	quarantined = !!(mgmt_txrx_desc_quarantine_bitmap[pdev_id] &
-			 (1ULL << desc_id));
+	quarantined = test_bit(desc_id,
+			       mgmt_txrx_desc_quarantine_bitmap[pdev_id]);
 	qdf_spin_unlock_bh(&mgmt_txrx_quarantine_lock);
 	return quarantined;
+}
+
+/* Caller holds mgmt_txrx_quarantine_lock. */
+static void mgmt_txrx_desc_quarantine_set_locked(uint8_t pdev_id,
+						 uint32_t desc_id)
+{
+	if (pdev_id >= WLAN_UMAC_MAX_PDEVS ||
+	    desc_id >= MGMT_DESC_POOL_MAX) {
+		mgmt_txrx_err("pdev_id %u desc %u out of range, quarantine not persisted",
+			      pdev_id, desc_id);
+		qdf_assert_always(0);
+		return;
+	}
+	set_bit(desc_id, mgmt_txrx_desc_quarantine_bitmap[pdev_id]);
 }
 
 /*
@@ -168,8 +190,8 @@ void wlan_mgmt_txrx_ctx_put(
 		 * before this delayed signal executed, so the signal
 		 * could touch a destroyed event or wake a later
 		 * teardown while a new user was still active.
-		 * qdf_event_set() is safe here: it stores done=true
-		 * and calls complete(), which is an irqsave spinlock
+		 * qdf_event_set_all() is safe here: it stores
+		 * done=true and calls complete_all(), an irqsave spinlock
 		 * plus __wake_up_locked() -- non-sleeping, no
 		 * allocation, IRQ-safe (qdf_complete_wait_events()
 		 * already calls it under a spinlock). Lock order is
@@ -179,8 +201,19 @@ void wlan_mgmt_txrx_ctx_put(
 		 * (close_complete/reopen/deinit) before touching
 		 * pool state, so it cannot pass this critical
 		 * section either.
+		 *
+		 * Wake-all, not qdf_event_set(): concurrent closers
+		 * (e.g. pdev close racing pool deinit) all wait on
+		 * this event, and complete() would wake only one,
+		 * deadlocking the rest. complete_all() leaves the
+		 * event signalled until the next open->closing
+		 * reset; reopen refuses while any closer of this
+		 * cycle is still inside close_and_drain(), so that
+		 * reset is ordered after every waiter here has
+		 * finished waiting (see pool_reopen()).
 		 */
-		qdf_event_set(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
+		qdf_event_set_all(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 	}
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 }
@@ -243,6 +276,7 @@ void wlan_mgmt_txrx_pool_close_and_drain(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
 	bool wait_needed;
+	QDF_STATUS status;
 
 	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 	/*
@@ -259,7 +293,18 @@ void wlan_mgmt_txrx_pool_close_and_drain(
 	 * interleaving (last user signals, a later reset clears it,
 	 * closer waits forever) cannot occur. A second concurrent
 	 * closer sees closing already set, does not reset, and
-	 * waits on the same signal. qdf_event_reset() is
+	 * waits on the same wake-all signal.
+	 *
+	 * Reset safety with complete_all(): reinit must not run
+	 * while a waiter of the previous cycle is still inside
+	 * wait_for_completion(). Reset happens only on the
+	 * open->closing transition; the pool becomes open only
+	 * via pool_reopen(), which refuses while closers != 0,
+	 * and every closer decrements closers under this lock
+	 * only after its wait has returned. Detach likewise only
+	 * resets when it observes the pool open, i.e. no closer
+	 * of a previous cycle can still be waiting. So no reset
+	 * can race a live waiter. qdf_event_reset() is
 	 * INIT_COMPLETION plus flag stores: non-sleeping, safe
 	 * under the spinlock.
 	 */
@@ -269,6 +314,7 @@ void wlan_mgmt_txrx_pool_close_and_drain(
 			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 	}
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.teardown_in_progress = true;
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.closers++;
 	wait_needed = mgmt_txrx_pdev_ctx->mgmt_desc_pool.active_users != 0;
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
@@ -277,11 +323,23 @@ void wlan_mgmt_txrx_pool_close_and_drain(
 	 * (firmware completion, submission, accessor) finishes.
 	 * This is an event wait on actual user exit, not a delay:
 	 * correctness does not depend on any timeout. A user that
-	 * never exits blocks teardown rather than racing it.
+	 * never exits blocks teardown rather than racing it. An
+	 * infinite wait can only fail on a broken event or
+	 * interrupt context; either means teardown cannot safely
+	 * proceed, so assert instead of silently continuing.
 	 */
-	if (wait_needed)
-		qdf_wait_single_event(
+	if (wait_needed) {
+		status = qdf_wait_single_event(
 			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained, 0);
+		if (QDF_IS_STATUS_ERROR(status)) {
+			mgmt_txrx_err("users_drained wait failed: %d", status);
+			qdf_assert_always(0);
+		}
+	}
+
+	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.closers--;
+	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 }
 
 /*
@@ -300,23 +358,31 @@ void wlan_mgmt_txrx_pool_close_complete(
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 }
 
-void wlan_mgmt_txrx_pool_reopen(
+QDF_STATUS wlan_mgmt_txrx_pool_reopen(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
 	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
-	if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.teardown_in_progress) {
+	if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.teardown_in_progress ||
+	    mgmt_txrx_pdev_ctx->mgmt_desc_pool.closers) {
 		/*
-		 * Reopen racing teardown: leave admission closed.
-		 * The lifecycle caller must reopen again after
-		 * close completes; admitting users now could race
-		 * synthetic retirement. The drained event is not
-		 * touched here at all (see close_and_drain), so
-		 * reopen can never clear a pending signal.
+		 * Reopen racing teardown, or a closer of the
+		 * previous cycle has been woken but not yet exited
+		 * close_and_drain(): leave admission closed and
+		 * report it, so the caller does not proceed as if
+		 * the pool reopened. The lifecycle caller must
+		 * reopen again after close completes; admitting
+		 * users now could race synthetic retirement, and
+		 * a following close could reset users_drained
+		 * under that still-waiting closer. The drained
+		 * event is not touched here at all (see
+		 * close_and_drain), so reopen can never clear a
+		 * pending signal.
 		 */
-		mgmt_txrx_err("pool reopen during teardown, staying closed");
+		mgmt_txrx_err("pool reopen during teardown (closers %u), staying closed",
+			      mgmt_txrx_pdev_ctx->mgmt_desc_pool.closers);
 		qdf_spin_unlock_bh(
 			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
-		return;
+		return QDF_STATUS_E_BUSY;
 	}
 	/*
 	 * If admission was closed and teardown completed, every
@@ -330,8 +396,20 @@ void wlan_mgmt_txrx_pool_reopen(
 			mgmt_txrx_pdev_ctx->mgmt_desc_pool.active_users == 0);
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.closing = false;
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	return QDF_STATUS_SUCCESS;
 }
 
+/*
+ * Fetch the context taking a fetch reference (see the pool
+ * struct documentation). Acquisition is atomic w.r.t. detach:
+ * both run under mgmt_txrx_ctx_lock, and the reference is taken
+ * under the pool lock nested inside it (ctx -> pool order), so
+ * either the fetch wins and deinit must wait for the reference,
+ * or detach wins and the fetch observes no context. This is
+ * deliberately not an active_users admission reference: close
+ * must work on an already-closing pool, and a closer holding
+ * one must not make close_and_drain() wait for itself.
+ */
 static struct mgmt_txrx_priv_pdev_context *
 mgmt_txrx_ctx_fetch(struct wlan_objmgr_pdev *pdev)
 {
@@ -343,8 +421,33 @@ mgmt_txrx_ctx_fetch(struct wlan_objmgr_pdev *pdev)
 	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
 		wlan_objmgr_pdev_get_comp_private_obj(pdev,
 				WLAN_UMAC_COMP_MGMT_TXRX);
+	if (mgmt_txrx_pdev_ctx) {
+		qdf_spin_lock_bh(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+		mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_refs++;
+		qdf_spin_unlock_bh(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	}
 	qdf_spin_unlock_bh(&mgmt_txrx_ctx_lock);
 	return mgmt_txrx_pdev_ctx;
+}
+
+void wlan_mgmt_txrx_ctx_fetch_put(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
+{
+	if (!mgmt_txrx_pdev_ctx)
+		return;
+
+	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_refs == 0) {
+		mgmt_txrx_err("pool fetch count underflow ctx %pK",
+			      mgmt_txrx_pdev_ctx);
+	} else if (--mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_refs == 0) {
+		/* Signal inside the lock, as in ctx_put(). */
+		qdf_event_set_all(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_drained);
+	}
+	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 }
 
 struct mgmt_txrx_priv_pdev_context *
@@ -354,29 +457,39 @@ wlan_mgmt_txrx_pool_close_and_drain_pdev(struct wlan_objmgr_pdev *pdev)
 		mgmt_txrx_ctx_fetch(pdev);
 
 	/*
-	 * The fetched pointer stays valid across the drain: the
-	 * context is freed only by pool deinit at pdev-object
-	 * destroy, which lifecycle ordering places after pdev
-	 * close, and deinit itself drains admitted users.
+	 * The fetch reference keeps the context/pool alive across
+	 * the drain and the caller's synthetic retirement, even
+	 * against a concurrent detach+deinit (which waits for
+	 * fetch_refs after its own drain). The caller drops it
+	 * with wlan_mgmt_txrx_ctx_fetch_put() after last use.
+	 * close_and_drain() waits only for active_users, so this
+	 * holder never waits for itself.
 	 */
 	if (mgmt_txrx_pdev_ctx)
 		wlan_mgmt_txrx_pool_close_and_drain(mgmt_txrx_pdev_ctx);
 	return mgmt_txrx_pdev_ctx;
 }
 
-void wlan_mgmt_txrx_pool_reopen_pdev(struct wlan_objmgr_pdev *pdev)
+QDF_STATUS wlan_mgmt_txrx_pool_reopen_pdev(struct wlan_objmgr_pdev *pdev)
 {
 	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx =
 		mgmt_txrx_ctx_fetch(pdev);
+	QDF_STATUS status;
 
-	if (mgmt_txrx_pdev_ctx)
-		wlan_mgmt_txrx_pool_reopen(mgmt_txrx_pdev_ctx);
+	if (!mgmt_txrx_pdev_ctx)
+		return QDF_STATUS_E_FAILURE;
+	status = wlan_mgmt_txrx_pool_reopen(mgmt_txrx_pdev_ctx);
+	wlan_mgmt_txrx_ctx_fetch_put(mgmt_txrx_pdev_ctx);
+	return status;
 }
 
 QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
 	uint32_t i;
+
+	/* A zero-sized pool would break every invariant below. */
+	BUILD_BUG_ON(MGMT_DESC_POOL_MAX < 1);
 
 	/* Static locks are created in wlan_mgmt_txrx_init(). */
 	qdf_assert_always(mgmt_txrx_quarantine_lock_ready &&
@@ -398,10 +511,14 @@ QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 	qdf_spinlock_create(
 		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 	qdf_event_create(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
+	qdf_event_create(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_drained);
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined = 0;
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.closing = false;
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.teardown_in_progress = false;
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.active_users = 0;
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.closers = 0;
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_refs = 0;
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held = false;
 
 	for (i = 0; i < MGMT_DESC_POOL_MAX; i++) {
 		struct mgmt_txrx_desc_elem_t *desc =
@@ -415,6 +532,8 @@ QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 		desc->vdev = NULL;
 		desc->context = NULL;
 		desc->vdev_id = WLAN_UMAC_VDEV_ID_MAX;
+		desc->submitting = false;
+		desc->submit_seq = 0;
 		if (mgmt_txrx_desc_id_quarantined(
 			wlan_objmgr_pdev_get_pdev_id(mgmt_txrx_pdev_ctx->pdev),
 			i)) {
@@ -439,6 +558,8 @@ void wlan_mgmt_txrx_desc_pool_deinit(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
 	uint32_t i;
+	uint8_t pdev_id;
+	bool wait_fetch;
 	QDF_STATUS status;
 
 	if (!mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool) {
@@ -454,6 +575,39 @@ void wlan_mgmt_txrx_desc_pool_deinit(
 	 */
 	wlan_mgmt_txrx_pool_close_and_drain(mgmt_txrx_pdev_ctx);
 
+	/*
+	 * Then wait for fetch-based close/reopen holders: a
+	 * concurrent pdev close may still be synthetically
+	 * retiring descriptors through the fetched context, and
+	 * freeing the pool/event/lock under it (or under its
+	 * users_drained wait) would be a use-after-free. Deinit
+	 * itself holds no fetch reference (detach/create-failure
+	 * paths), so this cannot self-wait; fetch holders wait
+	 * only for active_users, already drained above, so no
+	 * lock-order cycle exists. New fetches are impossible:
+	 * detach removed the context from the pdev (or it was
+	 * never attached on the create-failure path), hence
+	 * deinit is the only fetch_drained waiter and may reset
+	 * the event under the pool lock before waiting; a
+	 * fetch_put() racing the wait signals inside the same
+	 * lock, so no wakeup can be lost.
+	 */
+	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	wait_fetch = mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_refs != 0;
+	if (wait_fetch)
+		qdf_event_reset(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_drained);
+	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	if (wait_fetch) {
+		status = qdf_wait_single_event(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_drained, 0);
+		if (QDF_IS_STATUS_ERROR(status)) {
+			mgmt_txrx_err("fetch_drained wait failed: %d", status);
+			qdf_assert_always(0);
+		}
+	}
+
+	pdev_id = wlan_objmgr_pdev_get_pdev_id(mgmt_txrx_pdev_ctx->pdev);
 	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 	for (i = 0; i < MGMT_DESC_POOL_MAX; i++) {
 		struct mgmt_txrx_desc_elem_t *desc =
@@ -481,10 +635,21 @@ void wlan_mgmt_txrx_desc_pool_deinit(
 			 * the peer reference here: DMA quiescence is
 			 * unproven, so leak them deliberately and
 			 * loudly rather than risk use-after-DMA.
+			 * Persist the ID in the quarantine bitmap
+			 * before the pool is freed (pool ->
+			 * quarantine lock order), so a recreated
+			 * pool restores it unclaimable and a stale
+			 * firmware completion can never retire an
+			 * unrelated frame reusing this ID.
 			 */
 			mgmt_txrx_err(
 				"desc %u state %d at pool deinit, leaking nbuf %pK peer %pK",
 				i, desc->state, desc->nbuf, desc->peer);
+			qdf_spin_lock_bh(&mgmt_txrx_quarantine_lock);
+			mgmt_txrx_desc_quarantine_set_locked(pdev_id, i);
+			qdf_spin_unlock_bh(&mgmt_txrx_quarantine_lock);
+			desc->state = MGMT_TXRX_DESC_QUARANTINED;
+			mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined++;
 			break;
 		}
 	}
@@ -495,6 +660,7 @@ void wlan_mgmt_txrx_desc_pool_deinit(
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool = NULL;
 
 	qdf_event_destroy(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
+	qdf_event_destroy(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.fetch_drained);
 	qdf_spinlock_destroy(
 		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 }
@@ -506,11 +672,12 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 			qdf_nbuf_t buf,
 			mgmt_tx_download_comp_cb tx_comp_cb,
 			mgmt_ota_comp_cb tx_ota_comp_cb,
-			void *context)
+			void *context, uint32_t *submit_seq)
 {
 	QDF_STATUS status;
 	qdf_list_node_t *desc_node;
 	struct mgmt_txrx_desc_elem_t *mgmt_txrx_desc;
+	bool acquire_wakelock = false;
 
 	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 	if (qdf_list_peek_front(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list,
@@ -539,11 +706,29 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 					  struct mgmt_txrx_desc_elem_t,
 					  entry);
 	if (mgmt_txrx_desc->state != MGMT_TXRX_DESC_FREE) {
-		qdf_spin_unlock_bh(
-			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
-		mgmt_txrx_err("desc %u on free list in state %d",
+		/*
+		 * Corruption: a non-FREE node on the free list.
+		 * It has already been unlinked; quarantine it
+		 * (persistently, pool -> quarantine lock order)
+		 * instead of leaking it unaccounted, which would
+		 * also wedge the wakelock release accounting.
+		 * Contents are left untouched: ownership is
+		 * unknown, so leak-safe retention wins.
+		 */
+		mgmt_txrx_err("desc %u on free list in state %d, quarantining",
 			      mgmt_txrx_desc->desc_id, mgmt_txrx_desc->state);
 		qdf_assert_always(0);
+		qdf_spin_lock_bh(&mgmt_txrx_quarantine_lock);
+		mgmt_txrx_desc_quarantine_set_locked(
+			wlan_objmgr_pdev_get_pdev_id(
+				mgmt_txrx_pdev_ctx->pdev),
+			mgmt_txrx_desc->desc_id);
+		qdf_spin_unlock_bh(&mgmt_txrx_quarantine_lock);
+		mgmt_txrx_desc->state = MGMT_TXRX_DESC_QUARANTINED;
+		mgmt_txrx_desc->submitting = false;
+		mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined++;
+		qdf_spin_unlock_bh(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 		return NULL;
 	}
 
@@ -559,17 +744,65 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 	mgmt_txrx_desc->vdev = vdev;
 	mgmt_txrx_desc->vdev_id = wlan_vdev_get_id(vdev);
 	mgmt_txrx_desc->context = context;
+	/*
+	 * Published ACTIVE before mgmt_tx_send() runs, so mark it
+	 * submitting: synthetic claims must not retire it while
+	 * firmware ownership is still unproven. The submitter
+	 * clears this via wlan_mgmt_txrx_desc_submitted() once
+	 * the send returns; submit_seq identifies this
+	 * incarnation for that clear.
+	 */
+	mgmt_txrx_desc->submitting = true;
+	mgmt_txrx_desc->submit_seq++;
+	if (submit_seq)
+		*submit_seq = mgmt_txrx_desc->submit_seq;
 	mgmt_txrx_desc->state = MGMT_TXRX_DESC_ACTIVE;
+	if (!mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held) {
+		mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held = true;
+		acquire_wakelock = true;
+	}
 
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
-	/* acquire the wakelock when there are pending mgmt tx frames */
+	/*
+	 * Acquire the wakelock when there are pending mgmt tx
+	 * frames. The timeout acquire is refreshed on every
+	 * submission (idempotent in the PM core); the runtime-PM
+	 * prevent is taken only on the held-flag transition so
+	 * it stays balanced with the single release in desc_put.
+	 */
 	qdf_wake_lock_timeout_acquire(&mgmt_txrx_pdev_ctx->wakelock_tx_cmp,
 				      MGMT_TXRX_WAKELOCK_TIMEOUT_TX_CMP);
-	qdf_runtime_pm_prevent_suspend(
-		&mgmt_txrx_pdev_ctx->wakelock_tx_runtime_cmp);
+	if (acquire_wakelock)
+		qdf_runtime_pm_prevent_suspend(
+			&mgmt_txrx_pdev_ctx->wakelock_tx_runtime_cmp);
 
 	return mgmt_txrx_desc;
+}
+
+void wlan_mgmt_txrx_desc_submitted(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id, uint32_t submit_seq)
+{
+	struct mgmt_txrx_desc_elem_t *desc;
+
+	if (!mgmt_txrx_pdev_ctx || desc_id >= MGMT_DESC_POOL_MAX)
+		return;
+
+	desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
+	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	/*
+	 * Only the submitting incarnation may clear the flag: if
+	 * a firmware completion already claimed/retired this
+	 * descriptor (state changed) or the slot was reallocated
+	 * to a new submission (sequence changed), this is a stale
+	 * clear and must not expose the new frame to synthetic
+	 * retirement.
+	 */
+	if (desc->state == MGMT_TXRX_DESC_ACTIVE &&
+	    desc->submit_seq == submit_seq)
+		desc->submitting = false;
+	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 }
 
 void wlan_mgmt_txrx_desc_put(
@@ -592,6 +825,7 @@ void wlan_mgmt_txrx_desc_put(
 	case MGMT_TXRX_DESC_ACTIVE:
 		/* Firmware completion retire / submission failure. */
 		desc->state = MGMT_TXRX_DESC_FREE;
+		desc->submitting = false;
 		desc->context = NULL;
 		desc->peer = NULL;
 		desc->vdev = NULL;
@@ -616,6 +850,7 @@ void wlan_mgmt_txrx_desc_put(
 		desc->tx_dwnld_cmpl_cb = NULL;
 		desc->tx_ota_cmpl_cb = NULL;
 		desc->vdev_id = WLAN_UMAC_VDEV_ID_MAX;
+		desc->submitting = false;
 		break;
 	case MGMT_TXRX_DESC_FREE:
 	default:
@@ -625,11 +860,19 @@ void wlan_mgmt_txrx_desc_put(
 		return;
 	}
 
-	/* release the wakelock if there are no pending mgmt tx frames */
-	if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.count +
+	/*
+	 * Release the wakelock if there are no pending mgmt tx
+	 * frames, but only on the held-flag transition: repeated
+	 * puts at zero pending (e.g. every descriptor quarantined)
+	 * must not repeatedly allow suspend / relax.
+	 */
+	if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held &&
+	    mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.count +
 	    mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined >=
-	    mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.max_size)
+	    mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.max_size) {
+		mgmt_txrx_pdev_ctx->mgmt_desc_pool.wakelock_held = false;
 		release_wakelock = true;
+	}
 
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
@@ -647,6 +890,8 @@ static void mgmt_txrx_desc_snapshot_locked(
 			struct mgmt_txrx_completion_snapshot *snapshot)
 {
 	desc->state = MGMT_TXRX_DESC_COMPLETING;
+	desc->submitting = false;
+	snapshot->desc_id = desc->desc_id;
 	snapshot->tx_dwnld_cmpl_cb = desc->tx_dwnld_cmpl_cb;
 	snapshot->tx_ota_cmpl_cb = desc->tx_ota_cmpl_cb;
 	snapshot->nbuf = desc->nbuf;
@@ -661,6 +906,7 @@ static QDF_STATUS mgmt_txrx_desc_claim_internal(
 			uint32_t desc_id,
 			struct wlan_objmgr_vdev *match_vdev,
 			bool lifetime_ref_held,
+			bool reject_submitting,
 			struct mgmt_txrx_completion_snapshot *snapshot)
 {
 	struct mgmt_txrx_desc_elem_t *desc;
@@ -671,7 +917,15 @@ static QDF_STATUS mgmt_txrx_desc_claim_internal(
 
 	desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
 	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	/*
+	 * Synthetic claims (reject_submitting) must not retire a
+	 * descriptor whose mgmt_tx_send() has not returned: the
+	 * submitter may still hand it to firmware. A firmware
+	 * claim proves ownership, so it accepts submitting
+	 * descriptors (completion can race the send return).
+	 */
 	if (desc->state != MGMT_TXRX_DESC_ACTIVE ||
+	    (reject_submitting && desc->submitting) ||
 	    (match_vdev && (desc->vdev != match_vdev ||
 			    desc->vdev_id != wlan_vdev_get_id(match_vdev)))) {
 		qdf_spin_unlock_bh(
@@ -692,7 +946,7 @@ QDF_STATUS wlan_mgmt_txrx_desc_claim(
 			struct mgmt_txrx_completion_snapshot *snapshot)
 {
 	return mgmt_txrx_desc_claim_internal(mgmt_txrx_pdev_ctx, desc_id,
-					     NULL, true, snapshot);
+					     NULL, true, false, snapshot);
 }
 
 QDF_STATUS wlan_mgmt_txrx_desc_claim_vdev(
@@ -704,7 +958,7 @@ QDF_STATUS wlan_mgmt_txrx_desc_claim_vdev(
 	if (!vdev)
 		return QDF_STATUS_E_INVAL;
 	return mgmt_txrx_desc_claim_internal(mgmt_txrx_pdev_ctx, desc_id,
-					     vdev, true, snapshot);
+					     vdev, true, true, snapshot);
 }
 
 QDF_STATUS wlan_mgmt_txrx_desc_claim_closed(
@@ -713,7 +967,7 @@ QDF_STATUS wlan_mgmt_txrx_desc_claim_closed(
 			struct mgmt_txrx_completion_snapshot *snapshot)
 {
 	return mgmt_txrx_desc_claim_internal(mgmt_txrx_pdev_ctx, desc_id,
-					     NULL, false, snapshot);
+					     NULL, false, true, snapshot);
 }
 
 void wlan_mgmt_txrx_desc_quarantine(
@@ -737,26 +991,22 @@ void wlan_mgmt_txrx_desc_quarantine(
 				   desc_pool_lock);
 		return;
 	}
+	/*
+	 * Set the persistent bit before dropping pool protection,
+	 * nested pool -> quarantine (the only nesting order; the
+	 * pool-init query takes quarantine standalone and no path
+	 * reverses it), so a recreated pool can never observe the
+	 * ID as unquarantined in between.
+	 */
+	qdf_spin_lock_bh(&mgmt_txrx_quarantine_lock);
+	mgmt_txrx_desc_quarantine_set_locked(
+		wlan_objmgr_pdev_get_pdev_id(mgmt_txrx_pdev_ctx->pdev),
+		desc_id);
+	qdf_spin_unlock_bh(&mgmt_txrx_quarantine_lock);
 	desc->state = MGMT_TXRX_DESC_QUARANTINED;
 	mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined++;
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
-	/* Persistent per-pdev set, under its own lock, never nested. */
-	if (desc_id < 64) {
-		uint8_t pdev_id = wlan_objmgr_pdev_get_pdev_id(
-						mgmt_txrx_pdev_ctx->pdev);
-
-		if (pdev_id < WLAN_UMAC_MAX_PDEVS) {
-			qdf_spin_lock_bh(&mgmt_txrx_quarantine_lock);
-			mgmt_txrx_desc_quarantine_bitmap[pdev_id] |=
-				(1ULL << desc_id);
-			qdf_spin_unlock_bh(&mgmt_txrx_quarantine_lock);
-		} else {
-			mgmt_txrx_err("pdev_id %u out of range, desc %u quarantine not persisted",
-				      pdev_id, desc_id);
-			qdf_assert_always(0);
-		}
-	}
 	mgmt_txrx_err("desc %u quarantined, pool quarantined %u",
 		      desc_id,
 		      mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined);

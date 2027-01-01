@@ -109,6 +109,35 @@ QDF_STATUS qdf_event_set(qdf_event_t *event)
 qdf_export_symbol(qdf_event_set);
 
 /**
+ * qdf_event_set_all() - signals a QDF event to all waiters
+ * @event: The event to set to the signalled state
+ *
+ * complete_all() semantics: every current waiter is woken and
+ * the event stays signalled until qdf_event_reset(). See the
+ * reset discipline documented in qdf_event.h. Non-sleeping and
+ * IRQ-safe, like qdf_event_set().
+ *
+ * Return: QDF status
+ */
+QDF_STATUS qdf_event_set_all(qdf_event_t *event)
+{
+	QDF_BUG(event);
+	if (!event)
+		return QDF_STATUS_E_FAULT;
+
+	/* ensure event is initialized */
+	QDF_BUG(event->cookie == LINUX_EVENT_COOKIE);
+	if (event->cookie != LINUX_EVENT_COOKIE)
+		return QDF_STATUS_E_INVAL;
+
+	event->done = true;
+	complete_all(&event->complete);
+
+	return QDF_STATUS_SUCCESS;
+}
+qdf_export_symbol(qdf_event_set_all);
+
+/**
  * qdf_event_reset() - resets a QDF event
  * @event: The event to set to the NOT signalled state
  *

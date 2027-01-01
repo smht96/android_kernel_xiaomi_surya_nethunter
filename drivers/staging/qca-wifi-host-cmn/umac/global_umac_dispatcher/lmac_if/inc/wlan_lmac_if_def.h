@@ -1050,7 +1050,9 @@ struct wlan_lmac_if_tx_ops {
  * @mgmt_tx_completion_handler: function pointer to give tx completions
  *                              to mgmt txrx comp.
  * @mgmt_rx_frame_handler: function pointer to give rx frame to mgmt txrx comp.
- * @mgmt_txrx_get_peer_from_desc_id: function pointer to get peer from desc id
+ * @mgmt_txrx_get_peer_from_desc_id: function pointer to get peer from desc id;
+ *                                   peer returned with a WLAN_MGMT_NB_ID
+ *                                   reference the caller must release
  * @mgmt_txrx_get_vdev_id_from_desc_id: function pointer to get vdev id from
  *                                      desc id
  */

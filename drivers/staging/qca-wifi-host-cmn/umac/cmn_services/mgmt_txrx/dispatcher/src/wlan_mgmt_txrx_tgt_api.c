@@ -946,6 +946,12 @@ QDF_STATUS tgt_mgmt_txrx_rx_frame_handler(
 		return QDF_STATUS_E_INVAL;
 	}
 
+	if (!mgmt_rx_params) {
+		mgmt_txrx_err("mgmt rx params passed is NULL");
+		qdf_nbuf_free(buf);
+		return QDF_STATUS_E_INVAL;
+	}
+
 	data = (uint8_t *)qdf_nbuf_data(buf);
 	wh = (struct ieee80211_frame *)data;
 	buflen = qdf_nbuf_len(buf);
@@ -1045,6 +1051,11 @@ QDF_STATUS tgt_mgmt_txrx_rx_frame_handler(
 	mgmt_txrx_psoc_ctx = (struct mgmt_txrx_priv_psoc_context *)
 			wlan_objmgr_psoc_get_comp_private_obj(psoc,
 				WLAN_UMAC_COMP_MGMT_TXRX);
+	if (!mgmt_txrx_psoc_ctx) {
+		mgmt_txrx_err("mgmt txrx psoc context is NULL");
+		qdf_nbuf_free(buf);
+		return QDF_STATUS_E_FAILURE;
+	}
 
 	qdf_spin_lock_bh(&mgmt_txrx_psoc_ctx->mgmt_txrx_psoc_ctx_lock);
 	rx_handler = mgmt_txrx_psoc_ctx->mgmt_rx_comp_cb[frm_type];
@@ -1164,6 +1175,18 @@ QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
 	if (!snapshot || !snapshot->pool_ctx)
 		return QDF_STATUS_E_NULL_VALUE;
 	mgmt_txrx_pdev_ctx = snapshot->pool_ctx;
+
+	/*
+	 * The snapshot's desc_id, captured under the pool lock at
+	 * claim time, is authoritative: a mismatched argument
+	 * must never return a different descriptor to the pool.
+	 */
+	if (desc_id != snapshot->desc_id) {
+		mgmt_txrx_err("retire desc_id %u != snapshot desc_id %u, using snapshot",
+			      desc_id, snapshot->desc_id);
+		qdf_assert_always(0);
+		desc_id = snapshot->desc_id;
+	}
 
 	/*
 	 * Winner-only from here: callbacks run outside the pool

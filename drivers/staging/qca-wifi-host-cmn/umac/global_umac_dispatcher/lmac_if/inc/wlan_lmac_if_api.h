@@ -219,9 +219,12 @@ mgmt_txrx_rx_handler(struct wlan_objmgr_psoc *psoc, qdf_nbuf_t nbuf,
  * @pdev: pdev context
  * @desc_id: mgmt desc_id
  *
- * API to retrieve the peer from mgmt desc_id
+ * API to retrieve the peer from mgmt desc_id. ACTIVE
+ * descriptors only. On success the peer is returned with a
+ * WLAN_MGMT_NB_ID reference held; the caller must release it
+ * with wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID).
  *
- * Return: objmgr peer pointer
+ * Return: objmgr peer pointer, or NULL on failure
  */
 static inline struct wlan_objmgr_peer *
 mgmt_txrx_get_peer(struct wlan_objmgr_pdev *pdev, uint32_t desc_id)

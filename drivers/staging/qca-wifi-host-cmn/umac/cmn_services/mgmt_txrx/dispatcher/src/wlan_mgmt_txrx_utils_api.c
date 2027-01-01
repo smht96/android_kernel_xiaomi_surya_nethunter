@@ -381,6 +381,7 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 	struct wlan_objmgr_pdev *pdev;
 	struct mgmt_txrx_priv_pdev_context *txrx_ctx;
 	struct wlan_objmgr_vdev *vdev;
+	uint32_t desc_id, submit_seq;
 	QDF_STATUS status;
 
 	if (!peer) {
@@ -434,27 +435,39 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 		return QDF_STATUS_E_NULL_VALUE;
 	}
 
-	/* Fields populated under the pool lock before ACTIVE. */
+	/*
+	 * Fields populated under the pool lock before ACTIVE,
+	 * with submitting set until the send below returns.
+	 * desc_id is immutable per slot and the incarnation
+	 * sequence is captured under the pool lock: after the
+	 * send, a firmware completion may already have retired
+	 * and reallocated the slot, so desc fields must not be
+	 * re-read then.
+	 */
 	desc = wlan_mgmt_txrx_desc_get(txrx_ctx, peer, vdev, buf,
-				       tx_comp_cb, tx_ota_comp_cb, context);
+				       tx_comp_cb, tx_ota_comp_cb, context,
+				       &submit_seq);
 	if (!desc) {
 		wlan_mgmt_txrx_ctx_put(txrx_ctx);
 		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 		return QDF_STATUS_E_RESOURCES;
 	}
+	desc_id = desc->desc_id;
 
 	if (!psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.mgmt_tx_send) {
 		mgmt_txrx_err(
 				"mgmt txrx txop to send mgmt frame is NULL for psoc: %pK",
 				psoc);
-		wlan_mgmt_txrx_desc_put(txrx_ctx, desc->desc_id);
+		wlan_mgmt_txrx_desc_submitted(txrx_ctx, desc_id,
+					      submit_seq);
+		wlan_mgmt_txrx_desc_put(txrx_ctx, desc_id);
 		wlan_mgmt_txrx_ctx_put(txrx_ctx);
 		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 		return QDF_STATUS_E_FAILURE;
 	}
 
 	if (psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.mgmt_tx_send(
-			vdev, buf, desc->desc_id, mgmt_tx_params)) {
+			vdev, buf, desc_id, mgmt_tx_params)) {
 		mgmt_txrx_err("Mgmt send fail for peer %pK psoc %pK pdev: %pK",
 				peer, psoc, pdev);
 		/*
@@ -465,11 +478,22 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 		 * snapshot a released peer. Caller retains the
 		 * nbuf.
 		 */
-		wlan_mgmt_txrx_desc_put(txrx_ctx, desc->desc_id);
+		wlan_mgmt_txrx_desc_submitted(txrx_ctx, desc_id,
+					      submit_seq);
+		wlan_mgmt_txrx_desc_put(txrx_ctx, desc_id);
 		wlan_mgmt_txrx_ctx_put(txrx_ctx);
 		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
 		return QDF_STATUS_E_FAILURE;
 	}
+	/*
+	 * Send returned: synthetic retirement may now claim the
+	 * descriptor. Clear submitting (sequence-guarded against
+	 * an already-completed/reallocated slot) while still
+	 * holding the pool lifetime reference, so close-and-drain
+	 * cannot pass this submission before the flag is clear.
+	 * The helper path reaches this through this function.
+	 */
+	wlan_mgmt_txrx_desc_submitted(txrx_ctx, desc_id, submit_seq);
 	wlan_mgmt_txrx_ctx_put(txrx_ctx);
 	return QDF_STATUS_SUCCESS;
 }
@@ -720,6 +744,9 @@ static QDF_STATUS wlan_mgmt_txrx_create_rx_handler(
 {
 	struct mgmt_rx_handler *rx_handler;
 
+	if (frm_type < 0 || frm_type >= MGMT_MAX_FRAME_TYPE)
+		return QDF_STATUS_E_INVAL;
+
 	rx_handler = qdf_mem_malloc(sizeof(*rx_handler));
 	if (!rx_handler)
 		return QDF_STATUS_E_NOMEM;
@@ -757,6 +784,9 @@ static QDF_STATUS wlan_mgmt_txrx_delete_rx_handler(
 {
 	struct mgmt_rx_handler *rx_handler = NULL, *rx_handler_prev = NULL;
 	bool delete = false;
+
+	if (frm_type < 0 || frm_type >= MGMT_MAX_FRAME_TYPE)
+		return QDF_STATUS_E_INVAL;
 
 	qdf_spin_lock_bh(&mgmt_txrx_psoc_ctx->mgmt_txrx_psoc_ctx_lock);
 	rx_handler = mgmt_txrx_psoc_ctx->mgmt_rx_comp_cb[frm_type];
@@ -830,6 +860,16 @@ QDF_STATUS wlan_mgmt_txrx_register_rx_cb(
 		return QDF_STATUS_E_FAILURE;
 	}
 
+	/* Validate all frame types before registering any. */
+	for (i = 0; i < num_entries; i++) {
+		if (frm_cb_info[i].frm_type < 0 ||
+		    frm_cb_info[i].frm_type >= MGMT_MAX_FRAME_TYPE) {
+			mgmt_txrx_err("Invalid frm_type: %d passed",
+				      frm_cb_info[i].frm_type);
+			return QDF_STATUS_E_INVAL;
+		}
+	}
+
 	for (i = 0; i < num_entries; i++) {
 		status = wlan_mgmt_txrx_create_rx_handler(mgmt_txrx_psoc_ctx,
 				frm_cb_info[i].mgmt_rx_cb, comp_id,
@@ -887,6 +927,15 @@ QDF_STATUS wlan_mgmt_txrx_deregister_rx_cb(
 	}
 
 	for (i = 0; i < num_entries; i++) {
+		if (frm_cb_info[i].frm_type < 0 ||
+		    frm_cb_info[i].frm_type >= MGMT_MAX_FRAME_TYPE) {
+			mgmt_txrx_err("Invalid frm_type: %d passed",
+				      frm_cb_info[i].frm_type);
+			return QDF_STATUS_E_INVAL;
+		}
+	}
+
+	for (i = 0; i < num_entries; i++) {
 		wlan_mgmt_txrx_delete_rx_handler(mgmt_txrx_psoc_ctx,
 				frm_cb_info[i].mgmt_rx_cb, comp_id,
 				frm_cb_info[i].frm_type);
@@ -912,10 +961,13 @@ QDF_STATUS wlan_mgmt_txrx_pdev_open(struct wlan_objmgr_pdev *pdev)
 	 * drained all in-flight users before returning, so no
 	 * stale completion can still be running against the
 	 * reopened pool; synthetically retired descriptor IDs
-	 * stay quarantined.
+	 * stay quarantined. Propagate a refused reopen (teardown
+	 * still in progress / no context): the dispatcher caller
+	 * unwinds the other components on failure and does not
+	 * call pdev_close for this component, leaving the pool
+	 * closed for a later retry instead of silently wedged.
 	 */
-	wlan_mgmt_txrx_pool_reopen_pdev(pdev);
-	return QDF_STATUS_SUCCESS;
+	return wlan_mgmt_txrx_pool_reopen_pdev(pdev);
 }
 
 QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
@@ -995,8 +1047,11 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 	 * Drain + synthetic retirement finished: a later pdev
 	 * open may now reopen admission. Until this point reopen
 	 * is refused, so no new user can race the loop above.
+	 * Drop the fetch reference last: it kept the context
+	 * alive against a concurrent detach+deinit throughout.
 	 */
 	wlan_mgmt_txrx_pool_close_complete(mgmt_txrx_pdev_ctx);
+	wlan_mgmt_txrx_ctx_fetch_put(mgmt_txrx_pdev_ctx);
 	return QDF_STATUS_SUCCESS;
 }
 

@@ -43,6 +43,21 @@ QDF_STATUS qdf_event_create(qdf_event_t *event);
 
 QDF_STATUS qdf_event_set(qdf_event_t *event);
 
+/**
+ * qdf_event_set_all() - signal an event to all waiters
+ * @event: The event to set to the signalled state
+ *
+ * Like qdf_event_set(), but wakes every current waiter and
+ * leaves the event signalled for later waiters (complete_all()
+ * semantics), instead of waking a single waiter. The caller
+ * must qdf_event_reset() the event before reusing it for a new
+ * wait cycle, and must ensure all waiters of the previous cycle
+ * have finished waiting before that reset.
+ *
+ * Return: QDF status
+ */
+QDF_STATUS qdf_event_set_all(qdf_event_t *event);
+
 QDF_STATUS qdf_event_reset(qdf_event_t *event);
 
 QDF_STATUS qdf_event_destroy(qdf_event_t *event);
