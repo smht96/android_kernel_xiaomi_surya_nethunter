@@ -1364,3 +1364,27 @@ The strongest next candidate is now a narrow monitor-vdev `cdp_mgmt_send_ext()`/
 4. Verify immediate HTT send failure reporting, since `ol_txrx_mgmt_send_ext()` currently returns zero after its send helper even when the helper handles an immediate failure internally.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — legacy OL send acceptance and completion semantics (2027-01-01)
+
+A closer pass through `ol_txrx_mgmt_send_ext()`, `ol_txrx_mgmt_send_frame()`, `ol_tx_send_nonstd()`, `htt_tx_send_nonstd()`, and the single-frame HTT completion handler adds several important qualifications:
+
+- `ol_txrx_mgmt_send_ext()` rejects a missing vdev/pdev and rejects descriptor-allocation failure. It creates a management descriptor with `peer = NULL`, marks the packet as management, and calls `ol_txrx_mgmt_send_frame()`.
+- `ol_txrx_mgmt_send_frame()` sets the channel frequency and calls `ol_tx_send_nonstd()`. The latter initializes two independent references: host download completion and target firmware TX completion. The original nbuf is unmapped/freed only after both references have been released, or on a reported send/download error.
+- HTT's management TX completion indication is dispatched to `ol_tx_single_completion_handler()`; the descriptor's status is recorded and its target reference is released. The download-done callback releases the other reference. This confirms a real, pre-existing two-stage ownership model for legacy management TX.
+- **The send API's return value is weaker than its name/comment suggests.** `ol_txrx_mgmt_send_ext()` stores the return from `ol_txrx_mgmt_send_frame()` in a local `result` variable but never uses it; it returns zero after calling the send path. `ol_txrx_mgmt_send_frame()` itself also returns zero after calling `ol_tx_send_nonstd()`. The latter can detect a synchronous `htt_tx_send_nonstd()` failure and free the descriptor/frame, but that failure is not propagated to the caller. Therefore WMA can report `QDF_STATUS_SUCCESS` even when the lower layer rejected the actual HTT submission.
+- In this LL implementation, `htt_tx_send_nonstd()` delegates to `htt_tx_send_std()`; HTC packet allocation can fail, but after the packet is handed to `htc_send_data_pkt()`, the call returns success without an immediate HIF completion result. The asynchronous download callback remains part of the ownership lifecycle.
+- The management TX completion request field is explicitly initialized to zero in `ol_txrx_mgmt_tx_desc_alloc()` for LL; the `HTT_TX_DESC_TX_COMP_SET` write is conditional on high-latency mode in `htt_tx_desc_init()`. The legacy LL code still expects the target's management TX completion indication to release its second descriptor reference. This needs to be verified against the target firmware's actual behavior; the host source alone cannot prove that this particular firmware will emit it for a monitor-vdev submission.
+- The `do_tx_complete` member is set according to whether an OTA-ack callback is registered, but the inspected LL descriptor initializer does not encode that member into the LL HTT descriptor. Do not use that field as evidence that completion will or will not occur on this target without tracing the actual compiled LL code and firmware protocol.
+
+### Design implication
+
+The peerless OL/HTT route remains the best host-side candidate, but it is not yet safe to wire directly to the candidate injection queue. A safe integration must:
+1. Use the actual monitor vdev ID and preserve the existing OL descriptor allocator.
+2. Define an explicit management packet type value and register a completion callback only if the callback's global-per-pdev semantics are safe; the existing `tx_mgmt_cb` storage is one shared callback/context on the pdev, not per-descriptor.
+3. Correct or wrap the misleading send return path so a descriptor-allocation failure is distinguishable from an accepted submission; synchronous HTT/HTC failures must be reported without double-freeing a buffer already consumed by the OL error path.
+4. Track outstanding injection submissions separately for shutdown accounting, but never free their DMA buffers on a timer. Let the OL completion/download paths own freeing.
+5. Verify monitor-vdev firmware completion on this firmware build before enabling the feature. A missing target completion would strand the OL descriptor's second reference until pdev teardown.
+
+No kernel source files or device settings were changed.
