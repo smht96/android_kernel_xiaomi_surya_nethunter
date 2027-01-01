@@ -256,8 +256,8 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 		QDF_STATUS_SUCCESS : QDF_STATUS_E_FAILURE;
 }
 
-QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
-		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms)
+QDF_STATUS wlan_vdev_mgmt_tx_helper_close_admission(
+		struct wlan_objmgr_vdev *vdev)
 {
 	struct vdev_mlme_obj *vdev_mlme;
 
@@ -270,6 +270,28 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
 
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	vdev_mlme->mgmt_tx_helper_closing = true;
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+
+	return QDF_STATUS_SUCCESS;
+}
+
+QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
+		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms)
+{
+	struct vdev_mlme_obj *vdev_mlme;
+
+	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
+		return QDF_STATUS_E_INVAL;
+
+	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return QDF_STATUS_E_FAILURE;
+
+	status = wlan_vdev_mgmt_tx_helper_close_admission(vdev);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	if (!qdf_atomic_read(&vdev_mlme->mgmt_tx_helper_inflight))
 		qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
