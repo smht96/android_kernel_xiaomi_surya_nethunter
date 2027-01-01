@@ -260,7 +260,8 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
  * Return: success only when the helper is parked in START_CONN_PROGRESS
  */
 QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
-		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms);
+		struct wlan_objmgr_vdev *vdev, const struct wlan_channel *channel,
+		uint32_t timeout_ms);
 
 /**
  * wlan_vdev_mgmt_tx_helper_stop_and_wait() - stop helper after TX quiescence
