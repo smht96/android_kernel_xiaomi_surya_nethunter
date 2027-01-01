@@ -4571,6 +4571,34 @@ release_ref:
 	return status;
 }
 
+
+/**
+ * sme_vdev_create_mgmt_tx_helper() - Create the internal management TX STA
+ * @mac_handle: SME handle
+ * @vdev_params: normal STA VDEV creation parameters, including unique MAC
+ *
+ * Use the ordinary object-manager, WMA, CSR-session and self-peer setup path,
+ * while marking the VDEV before MLME ops registration.  The caller owns the
+ * returned VDEV and must tear it down through sme_vdev_delete().
+ *
+ * Return: newly created helper VDEV, or NULL on failure
+ */
+struct wlan_objmgr_vdev *
+sme_vdev_create_mgmt_tx_helper(mac_handle_t mac_handle,
+			       const struct wlan_vdev_create_params *vdev_params)
+{
+	struct wlan_vdev_create_params helper_params;
+
+	if (!vdev_params || vdev_params->opmode != QDF_STA_MODE)
+		return NULL;
+
+	qdf_mem_copy(&helper_params, vdev_params, sizeof(helper_params));
+	helper_params.flags &= ~WLAN_VDEV_C_MONITOR;
+	helper_params.flags |= WLAN_VDEV_C_MGMT_TX_HELPER;
+
+	return sme_vdev_create(mac_handle, &helper_params);
+}
+
 struct wlan_objmgr_vdev *sme_vdev_create(mac_handle_t mac_handle,
 				    struct wlan_vdev_create_params *vdev_params)
 {
