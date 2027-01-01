@@ -221,3 +221,60 @@ source. No timeout reaper or custom cache transplant is used.
 This remains unprovable from host source alone and is a
 blocker, with firmware-completion emission for helper
 submissions, before any device TX testing.
+
+### Review follow-up: reopen race, get_nbuf, quarantine scope, lock init
+
+Pool reopen / drained event: the lost-wakeup race was real at
+code level. Reopen cleared `closing`, dropped the pool lock, then
+reset `users_drained`; a concurrent close plus last-user signal
+in between could be cleared by that reset, hanging the closer.
+Whether HDD/dispatcher lifecycle actually runs pdev open/close
+concurrently was not proven, so the protocol was fixed rather
+than relying on lifecycle serialization. Now only the
+open->closing transition (in close-and-drain or detach) resets
+the event, under the pool lock atomically with setting
+`closing`; `ctx_put` signals only on a 1->0 decrement observed
+while closing under the same lock, so reset strictly precedes
+any signal of that cycle. A second concurrent closer does not
+reset. Reopen never touches the event and refuses admission
+while `teardown_in_progress` (set by close/detach, cleared by
+`pool_close_complete()` after pdev-close synthetic retirement),
+so reopen cannot race retirement. Detach applies the same
+reset discipline, preventing deinit waiting on a stale signal
+from an earlier cycle. No sleeping under spinlock:
+`qdf_event_reset` is INIT_COMPLETION plus flag stores.
+
+`get_nbuf`: the borrowed-pointer accessor was not lifetime-safe
+(concurrent completion could claim and free the buffer after
+the accessor dropped the pool lock; calling it "borrowed" does
+not keep it alive, and there is no refcount to take without
+racing that free). Caller audit found no dereferencing in-tree
+caller: the only use was the lmac_if no-handler fallback
+discarding the result. The whole chain was therefore removed
+(core accessor, tgt_api wrapper, lmac_if ops field/wrapper/
+registration); buffer ownership is via single-winner claim.
+
+Quarantine scope: objmgr supports up to `WLAN_UMAC_MAX_PDEVS`
+pdevs (surya Kbuild defaults `WLAN_MAX_PDEVS=1`, not relied
+upon). The persistent bitmap is now per pdev ID, so concurrent
+pdevs cannot consume each other's descriptor IDs; sequential
+pools reusing a pdev ID intentionally inherit quarantine (the
+stale-completion case). Out-of-range pdev ID fails safe
+(all IDs treated quarantined, assertion).
+
+Static lock initialization: quarantine, ctx and orphan locks
+were lazily created behind unsynchronized boolean flags — two
+concurrent first users could both create, and a reader could
+observe ready before lock init was visible. They now initialize
+once in `wlan_mgmt_txrx_init()` (dispatcher init, serialized)
+before any objmgr handler registration; ready flags are
+assertions of that ordering, not synchronization. Re-init is a
+no-op; locks/bitmaps/orphans persist intentionally.
+
+Duplicate `wlan_mgmt_txrx_main_i.h` include removed.
+
+No build was performed for this follow-up (explicit instruction:
+kernel not ready yet); validation is source reasoning plus
+`git diff --check`. Compilation, firmware completion emission,
+monitor RX non-interference, SSR and DMA quiescence remain
+unverified; SNOC `hif_reset_soc` dummy verdict unchanged.
