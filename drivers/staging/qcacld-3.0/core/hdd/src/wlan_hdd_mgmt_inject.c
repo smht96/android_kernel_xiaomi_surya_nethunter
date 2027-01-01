@@ -65,6 +65,7 @@ struct hdd_mgmt_inject_state {
 	struct hdd_adapter *adapter;
 	struct hdd_adapter *pending_adapter;
 	uint32_t pending_freq;
+	bool teardown_pending;
 	mac_handle_t mac_handle;
 	struct work_struct ensure_work;
 	struct wlan_objmgr_vdev *helper_vdev;
@@ -138,6 +139,7 @@ static void hdd_mgmt_inject_destroy_helper_locked(void)
 	hdd_mgmt_inject.helper_freq = 0;
 	hdd_mgmt_inject.adapter = NULL;
 	hdd_mgmt_inject.mac_handle = NULL;
+	hdd_mgmt_inject.teardown_pending = false;
 }
 
 static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
@@ -209,6 +211,14 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 	uint32_t freq;
 
 	mutex_lock(&hdd_mgmt_inject.lock);
+	if (hdd_mgmt_inject.teardown_pending &&
+	    hdd_mgmt_inject.helper_vdev) {
+		hdd_mgmt_inject_destroy_helper_locked();
+		if (hdd_mgmt_inject.helper_vdev) {
+			mutex_unlock(&hdd_mgmt_inject.lock);
+			return;
+		}
+	}
 	adapter = hdd_mgmt_inject.pending_adapter;
 	freq = hdd_mgmt_inject.pending_freq;
 	hdd_mgmt_inject.pending_adapter = NULL;
@@ -221,6 +231,7 @@ static bool hdd_mgmt_inject_helper_ready_locked(struct hdd_adapter *adapter,
 						uint32_t freq)
 {
 	return hdd_mgmt_inject.helper_vdev &&
+	       !hdd_mgmt_inject.teardown_pending &&
 	       hdd_mgmt_inject.adapter == adapter &&
 	       hdd_mgmt_inject.helper_freq == freq;
 }
@@ -373,8 +384,19 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 	if (hdd_mgmt_inject.pending_adapter == adapter)
 		hdd_mgmt_inject.pending_adapter = NULL;
 	if (hdd_mgmt_inject.helper_vdev &&
-	    hdd_mgmt_inject.adapter == adapter)
+	    hdd_mgmt_inject.adapter == adapter) {
 		hdd_mgmt_inject_destroy_helper_locked();
+		if (hdd_mgmt_inject.helper_vdev) {
+			/*
+			 * Delete deferred (completions outstanding): keep
+			 * admission closed and retry from work context
+			 * instead of leaving a closing helper that TX
+			 * would treat as ready.
+			 */
+			hdd_mgmt_inject.teardown_pending = true;
+			schedule_work(&hdd_mgmt_inject.ensure_work);
+		}
+	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }
 
