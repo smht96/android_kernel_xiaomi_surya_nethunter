@@ -930,6 +930,10 @@ static bool mlme_vdev_subst_start_conn_progress_event(void *ctx,
 		break;
 
 	case WLAN_VDEV_SM_EV_DFS_CAC_WAIT:
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			status = false;
+			break;
+		}
 		mlme_vdev_sm_transition_to(vdev_mlme, WLAN_VDEV_S_DFS_CAC_WAIT);
 		mlme_vdev_sm_deliver_event(vdev_mlme, event,
 					   event_data_len, event_data);
@@ -937,6 +941,10 @@ static bool mlme_vdev_subst_start_conn_progress_event(void *ctx,
 		break;
 
 	case WLAN_VDEV_SM_EV_START_SUCCESS:
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			status = false;
+			break;
+		}
 		mlme_vdev_sm_transition_to(vdev_mlme, WLAN_VDEV_S_UP);
 		mlme_vdev_sm_deliver_event(vdev_mlme, event,
 					   event_data_len, event_data);
@@ -944,6 +952,11 @@ static bool mlme_vdev_subst_start_conn_progress_event(void *ctx,
 		break;
 
 	case WLAN_VDEV_SM_EV_STA_CONN_START:
+		/* The hidden helper never starts the legacy STA connection SM. */
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			status = false;
+			break;
+		}
 		/* This event triggers station connection, if it is blocked for
 		 * CAC WAIT
 		 */
