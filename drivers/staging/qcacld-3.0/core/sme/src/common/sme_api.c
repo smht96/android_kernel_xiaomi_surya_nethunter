@@ -24,6 +24,8 @@
  */
 
 /* Include Files */
+#include <linux/completion.h>
+#include <linux/spinlock.h>
 #include <sir_common.h>
 #include <ani_global.h>
 #include "sme_api.h"
@@ -4581,7 +4583,8 @@ release_ref:
  *
  * Use the ordinary object-manager, WMA, CSR-session and self-peer setup path,
  * while marking the VDEV before MLME ops registration.  The caller owns the
- * returned VDEV and must tear it down through sme_vdev_delete().
+ * returned VDEV and must tear it down through
+ * sme_vdev_delete_mgmt_tx_helper().
  *
  * Return: newly created helper VDEV, or NULL on failure
  */
@@ -4689,14 +4692,60 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
 	return status;
 }
 
+/*
+ * The CSR delete is asynchronous: csr_issue_vdev_del_req() posts to PE/WMA
+ * and the response handler invokes the session-close callback with only
+ * the vdev id (no context). The helper has no HDD adapter, so the default
+ * callback cannot signal anyone and nobody called
+ * wlan_objmgr_vdev_obj_delete(), leaking the objmgr vdev. This state lets
+ * sme_vdev_delete_mgmt_tx_helper() wait for its own callback, mirroring
+ * the HDD adapter ordering (post delete, wait response, obj_delete,
+ * release ref). Helper deletes are serialized by the HDD inject lock;
+ * the spinlock only guards against the response callback.
+ *
+ * If a delete response never arrives, @pending stays set: a late
+ * callback is matched by vdev id and clears it, and the leaked objmgr
+ * object keeps that vdev id allocated, so a later helper cannot reuse
+ * the id and be completed early by the stale callback.
+ */
+static DECLARE_COMPLETION(sme_helper_del_done);
+static DEFINE_SPINLOCK(sme_helper_del_lock);
+static bool sme_helper_del_pending;
+static uint8_t sme_helper_del_vdev_id;
+
+static QDF_STATUS sme_helper_del_cb(uint8_t vdev_id)
+{
+	spin_lock_bh(&sme_helper_del_lock);
+	if (sme_helper_del_pending && vdev_id == sme_helper_del_vdev_id) {
+		sme_helper_del_pending = false;
+		complete(&sme_helper_del_done);
+	}
+	spin_unlock_bh(&sme_helper_del_lock);
+	return QDF_STATUS_SUCCESS;
+}
+
+static bool sme_helper_del_is_pending(void)
+{
+	bool pending;
+
+	spin_lock_bh(&sme_helper_del_lock);
+	pending = sme_helper_del_pending;
+	spin_unlock_bh(&sme_helper_del_lock);
+	return pending;
+}
+
 QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		mac_handle_t mac_handle, struct wlan_objmgr_vdev *vdev,
 		uint32_t tx_timeout_ms, uint32_t stop_timeout_ms)
 {
+	struct mac_context *mac = MAC_CONTEXT(mac_handle);
+	uint8_t vdev_id;
 	QDF_STATUS status;
+	unsigned long rc;
 
 	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
 		return QDF_STATUS_E_INVAL;
+	vdev_id = wlan_vdev_get_id(vdev);
 
 	status = wlan_vdev_mgmt_tx_helper_stop_and_wait(vdev, tx_timeout_ms,
 							stop_timeout_ms);
@@ -4705,7 +4754,92 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		return status;
 	}
 
-	return sme_vdev_delete(mac_handle, vdev);
+	/*
+	 * A previous helper delete is still awaiting its response. Wait
+	 * briefly for it; if it is still outstanding, leave this helper
+	 * untouched (retryable) rather than overwriting the pending
+	 * state and losing track of the earlier delete.
+	 */
+	if (sme_helper_del_is_pending()) {
+		wait_for_completion_timeout(
+			&sme_helper_del_done,
+			msecs_to_jiffies(stop_timeout_ms));
+		if (sme_helper_del_is_pending()) {
+			sme_err("previous helper vdev delete still pending");
+			return QDF_STATUS_E_ALREADY;
+		}
+	}
+
+	/*
+	 * Hold an extra reference across the asynchronous delete so the
+	 * object stays valid for obj_delete after the response, the same
+	 * role the HDD reference plays for adapter vdevs. The create
+	 * reference is released once the delete is posted, as in
+	 * sme_vdev_delete().
+	 */
+	status = wlan_objmgr_vdev_try_get_ref(vdev, WLAN_LEGACY_SME_ID);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	spin_lock_bh(&sme_helper_del_lock);
+	reinit_completion(&sme_helper_del_done);
+	sme_helper_del_vdev_id = vdev_id;
+	sme_helper_del_pending = true;
+	spin_unlock_bh(&sme_helper_del_lock);
+
+	status = sme_acquire_global_lock(&mac->sme);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		/* Delete not posted; fully retryable. */
+		spin_lock_bh(&sme_helper_del_lock);
+		sme_helper_del_pending = false;
+		spin_unlock_bh(&sme_helper_del_lock);
+		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+		return status;
+	}
+	status = csr_roam_vdev_delete_with_cb(mac, vdev_id,
+					      sme_helper_del_cb);
+	sme_release_global_lock(&mac->sme);
+
+	/* Release the reference acquired during vdev create. */
+	wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+
+	if (QDF_IS_STATUS_ERROR(status)) {
+		/*
+		 * The delete request was not posted (session already
+		 * gone or scheduler failure) but CSR session state has
+		 * been mutated, so this must not be retried: a retry
+		 * would release the create reference again. Mirror
+		 * hdd_vdev_destroy(), which obj-deletes even when
+		 * sme_vdev_delete() fails, and report E_PENDING so the
+		 * caller drops its pointer.
+		 */
+		sme_err("helper vdev delete post failed: %d", status);
+		spin_lock_bh(&sme_helper_del_lock);
+		sme_helper_del_pending = false;
+		spin_unlock_bh(&sme_helper_del_lock);
+		wlan_objmgr_vdev_obj_delete(vdev);
+		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+		return QDF_STATUS_E_PENDING;
+	}
+
+	rc = wait_for_completion_timeout(&sme_helper_del_done,
+					 msecs_to_jiffies(stop_timeout_ms));
+	if (!rc) {
+		/*
+		 * Delete posted but unconfirmed. Do not obj-delete while
+		 * WMA/CSR may still reference the object, and do not let
+		 * the caller retry (create reference already released).
+		 * The objmgr object leaks until the late response clears
+		 * the pending state; that is preferable to a UAF.
+		 */
+		sme_err("helper vdev %d delete response timeout", vdev_id);
+		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+		return QDF_STATUS_E_PENDING;
+	}
+
+	wlan_objmgr_vdev_obj_delete(vdev);
+	wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+	return QDF_STATUS_SUCCESS;
 }
 
 void sme_cleanup_session(mac_handle_t mac_handle, uint8_t vdev_id)

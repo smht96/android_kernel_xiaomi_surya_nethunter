@@ -260,6 +260,22 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 				vdev, WLAN_VDEV_SM_EV_CONNECTION_FAIL, 0, NULL);
 		if (QDF_IS_STATUS_ERROR(status))
 			return status;
+	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
+		   vdev->vdev_mlme.mlme_substate ==
+				WLAN_VDEV_SS_START_DISCONN_PROGRESS) {
+		/*
+		 * Teardown is already in progress (a previous stop wait
+		 * timed out, or DOWN was delivered while START was
+		 * outstanding). START_RESP/START_REQ_FAIL in this
+		 * substate drives STOP/DOWN to INIT and signals stopped;
+		 * just wait for it instead of failing with E_BUSY, which
+		 * would strand every teardown retry. Reset first to drop
+		 * a stale stopped signal, then re-check INIT in case the
+		 * transition raced the reset.
+		 */
+		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
+			return QDF_STATUS_SUCCESS;
 	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_STOP) {
 		/* Ignore the initially-signaled/stale stopped event. */
 		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);

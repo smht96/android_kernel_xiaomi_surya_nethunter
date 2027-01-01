@@ -17766,8 +17766,9 @@ void csr_cleanup_vdev_session(struct mac_context *mac, uint8_t vdev_id)
 	}
 }
 
-QDF_STATUS csr_roam_vdev_delete(struct mac_context *mac_ctx,
-				uint8_t vdev_id, bool cleanup)
+QDF_STATUS csr_roam_vdev_delete_with_cb(struct mac_context *mac_ctx,
+					uint8_t vdev_id,
+					csr_session_close_cb callback)
 {
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	struct csr_roam_session *session;
@@ -17778,10 +17779,6 @@ QDF_STATUS csr_roam_vdev_delete(struct mac_context *mac_ctx,
 	session = CSR_GET_SESSION(mac_ctx, vdev_id);
 	/* Vdev going down stop roaming */
 	session->fCancelRoaming = true;
-	if (cleanup) {
-		csr_cleanup_vdev_session(mac_ctx, vdev_id);
-		return status;
-	}
 
 	if (CSR_IS_WAIT_FOR_KEY(mac_ctx, vdev_id)) {
 		sme_debug("Stop Wait for key timer and change substate to eCSR_ROAM_SUBSTATE_NONE");
@@ -17795,14 +17792,30 @@ QDF_STATUS csr_roam_vdev_delete(struct mac_context *mac_ctx,
 	 * as expected by firmware and should not be flushed.
 	 */
 	csr_purge_vdev_all_scan_ser_cmd_list(mac_ctx, vdev_id);
-	if (!mac_ctx->session_close_cb) {
+	if (!callback) {
 		sme_err("no close session callback registered");
 		return QDF_STATUS_E_FAILURE;
 	}
 	status = csr_issue_vdev_del_req(mac_ctx, vdev_id,
 					session->self_mac_addr.bytes,
-					mac_ctx->session_close_cb, NULL);
+					callback, NULL);
 	return status;
+}
+
+QDF_STATUS csr_roam_vdev_delete(struct mac_context *mac_ctx,
+				uint8_t vdev_id, bool cleanup)
+{
+	if (!CSR_IS_SESSION_VALID(mac_ctx, vdev_id))
+		return QDF_STATUS_E_INVAL;
+
+	if (cleanup) {
+		CSR_GET_SESSION(mac_ctx, vdev_id)->fCancelRoaming = true;
+		csr_cleanup_vdev_session(mac_ctx, vdev_id);
+		return QDF_STATUS_SUCCESS;
+	}
+
+	return csr_roam_vdev_delete_with_cb(mac_ctx, vdev_id,
+					    mac_ctx->session_close_cb);
 }
 
 static void csr_init_session(struct mac_context *mac, uint32_t sessionId)

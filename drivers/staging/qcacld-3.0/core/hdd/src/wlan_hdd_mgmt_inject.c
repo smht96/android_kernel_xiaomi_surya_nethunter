@@ -52,20 +52,44 @@
 #define HDD_MGMT_INJECT_TX_TIMEOUT_MS 3000
 #define HDD_MGMT_INJECT_STOP_TIMEOUT_MS 3000
 #define HDD_MGMT_INJECT_MAX_INFLIGHT 16
+#define HDD_MGMT_INJECT_TEARDOWN_RETRY_MS 500
+/* Bounded teardown retries: ~20 attempts, each already waits for TX/STOP. */
+#define HDD_MGMT_INJECT_TEARDOWN_MAX_RETRIES 20
 #define HDD_MGMT_INJECT_DEFAULT_FREQ 2412
 #define IEEE80211_MGMT_HDR_LEN 24
 #define HDD_MGMT_INJECT_MAX_FRAME_LEN 4096
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
 
+/*
+ * Helper creation/start sleeps (SME/MLME waits), so it must not run in
+ * ndo_start_xmit context. Frames arriving before the helper is ready
+ * are dropped and creation is scheduled here; injection tools retry.
+ */
 static void hdd_mgmt_inject_ensure_work(struct work_struct *work);
 
 struct hdd_mgmt_inject_state {
 	struct mutex lock;
+	/*
+	 * The adapter is the monitor netdev's private data, so holding a
+	 * netdev reference pins the adapter allocation. The dev pointers
+	 * are stored separately because hdd_uninit() NULLs adapter->dev
+	 * while a reference may still be held here.
+	 */
 	struct hdd_adapter *adapter;
+	struct net_device *adapter_dev;
 	struct hdd_adapter *pending_adapter;
+	struct net_device *pending_dev;
 	uint32_t pending_freq;
 	bool teardown_pending;
+	unsigned int teardown_retries;
+	/*
+	 * Set when SME reported the helper delete was attempted but not
+	 * confirmed (QDF_STATUS_E_PENDING): the helper pointer has been
+	 * dropped and the delete must never be retried, or the create
+	 * reference would be released twice. Cleared on next creation.
+	 */
+	bool delete_attempted;
 	mac_handle_t mac_handle;
 	struct delayed_work ensure_work;
 	struct wlan_objmgr_vdev *helper_vdev;
@@ -75,6 +99,8 @@ struct hdd_mgmt_inject_state {
 	atomic64_t completed_ok;
 	atomic64_t completed_other;
 	atomic64_t rejected;
+	atomic64_t rejected_validate;
+	atomic64_t rejected_trylock;
 };
 
 static struct hdd_mgmt_inject_state hdd_mgmt_inject = {
@@ -107,34 +133,140 @@ static QDF_STATUS hdd_mgmt_inject_download_cb(void *context,
 	return QDF_STATUS_SUCCESS;
 }
 
-static void hdd_mgmt_inject_destroy_helper_locked(void)
+/* Caller holds hdd_mgmt_inject.lock. */
+static void hdd_mgmt_inject_clear_pending_locked(void)
+{
+	if (hdd_mgmt_inject.pending_dev)
+		dev_put(hdd_mgmt_inject.pending_dev);
+	hdd_mgmt_inject.pending_adapter = NULL;
+	hdd_mgmt_inject.pending_dev = NULL;
+	hdd_mgmt_inject.pending_freq = 0;
+}
+
+/* Caller holds hdd_mgmt_inject.lock. */
+static void hdd_mgmt_inject_set_pending_locked(struct hdd_adapter *adapter,
+					       uint32_t freq)
+{
+	if (hdd_mgmt_inject.pending_adapter == adapter) {
+		hdd_mgmt_inject.pending_freq = freq;
+		return;
+	}
+	hdd_mgmt_inject_clear_pending_locked();
+	dev_hold(adapter->dev);
+	hdd_mgmt_inject.pending_adapter = adapter;
+	hdd_mgmt_inject.pending_dev = adapter->dev;
+	hdd_mgmt_inject.pending_freq = freq;
+}
+
+/* Caller holds hdd_mgmt_inject.lock. */
+static void hdd_mgmt_inject_clear_adapter_locked(void)
+{
+	if (hdd_mgmt_inject.adapter_dev)
+		dev_put(hdd_mgmt_inject.adapter_dev);
+	hdd_mgmt_inject.adapter = NULL;
+	hdd_mgmt_inject.adapter_dev = NULL;
+}
+
+/* Caller holds hdd_mgmt_inject.lock. */
+static void hdd_mgmt_inject_set_adapter_locked(struct hdd_adapter *adapter)
+{
+	if (hdd_mgmt_inject.adapter == adapter)
+		return;
+	hdd_mgmt_inject_clear_adapter_locked();
+	dev_hold(adapter->dev);
+	hdd_mgmt_inject.adapter = adapter;
+	hdd_mgmt_inject.adapter_dev = adapter->dev;
+}
+
+/*
+ * Drop every helper pointer without dereferencing the helper. Only for
+ * SSR/target-not-ready, where recovery shutdown deletes host vdevs and
+ * drains descriptors through pdev close. Caller holds the lock.
+ */
+static void hdd_mgmt_inject_invalidate_locked(void)
+{
+	hdd_mgmt_inject.helper_vdev = NULL;
+	hdd_mgmt_inject.helper_freq = 0;
+	hdd_mgmt_inject.mac_handle = NULL;
+	hdd_mgmt_inject.teardown_pending = false;
+	hdd_mgmt_inject.teardown_retries = 0;
+	hdd_mgmt_inject.delete_attempted = false;
+	hdd_mgmt_inject_clear_adapter_locked();
+	hdd_mgmt_inject_clear_pending_locked();
+}
+
+/*
+ * Destroy the helper. Caller holds hdd_mgmt_inject.lock.
+ *
+ * On a retryable failure the helper is kept, admission stays closed
+ * (teardown_pending) and a bounded delayed retry is scheduled here so
+ * no caller can strand it. On QDF_STATUS_E_PENDING the SME delete was
+ * attempted but unconfirmed: the pointer is dropped and never retried.
+ */
+static QDF_STATUS hdd_mgmt_inject_destroy_helper_locked(void)
 {
 	QDF_STATUS status;
 
 	if (!hdd_mgmt_inject.helper_vdev)
-		return;
+		return QDF_STATUS_SUCCESS;
 
 	status = sme_vdev_delete_mgmt_tx_helper(
 		hdd_mgmt_inject.mac_handle,
 		hdd_mgmt_inject.helper_vdev,
 		HDD_MGMT_INJECT_TX_TIMEOUT_MS,
 		HDD_MGMT_INJECT_STOP_TIMEOUT_MS);
+	if (status == QDF_STATUS_E_PENDING) {
+		hdd_err("helper delete attempted but unconfirmed; "
+			"dropping helper without retry");
+		hdd_mgmt_inject.delete_attempted = true;
+		hdd_mgmt_inject.helper_vdev = NULL;
+		hdd_mgmt_inject.helper_freq = 0;
+		hdd_mgmt_inject.mac_handle = NULL;
+		hdd_mgmt_inject.teardown_pending = false;
+		hdd_mgmt_inject.teardown_retries = 0;
+		hdd_mgmt_inject_clear_adapter_locked();
+		return status;
+	}
 	if (QDF_IS_STATUS_ERROR(status)) {
 		/*
 		 * Completions outstanding or stop incomplete: keep the
 		 * helper (and its admission closed) rather than freeing
-		 * state firmware/callbacks may still reference. A later
-		 * teardown retries.
+		 * state firmware/callbacks may still reference.
 		 */
-		hdd_err("helper delete deferred status %d inflight %d",
-			status, atomic_read(&hdd_mgmt_inject.inflight));
-		return;
+		hdd_mgmt_inject.teardown_pending = true;
+		if (hdd_mgmt_inject.teardown_retries <
+		    HDD_MGMT_INJECT_TEARDOWN_MAX_RETRIES) {
+			hdd_mgmt_inject.teardown_retries++;
+			schedule_delayed_work(
+				&hdd_mgmt_inject.ensure_work,
+				msecs_to_jiffies(
+					HDD_MGMT_INJECT_TEARDOWN_RETRY_MS));
+			hdd_err("helper delete deferred status %d "
+				"inflight %d retry %u", status,
+				atomic_read(&hdd_mgmt_inject.inflight),
+				hdd_mgmt_inject.teardown_retries);
+		} else {
+			/*
+			 * Give up retrying rather than loop forever (e.g.
+			 * firmware never completes). Admission stays
+			 * closed and the helper stays allocated; an
+			 * explicit teardown or SSR invalidate resets this.
+			 */
+			hdd_err("helper delete deferred status %d "
+				"inflight %d; teardown retries exhausted",
+				status,
+				atomic_read(&hdd_mgmt_inject.inflight));
+		}
+		return status;
 	}
 	hdd_mgmt_inject.helper_vdev = NULL;
 	hdd_mgmt_inject.helper_freq = 0;
-	hdd_mgmt_inject.adapter = NULL;
 	hdd_mgmt_inject.mac_handle = NULL;
 	hdd_mgmt_inject.teardown_pending = false;
+	hdd_mgmt_inject.teardown_retries = 0;
+	hdd_mgmt_inject.delete_attempted = false;
+	hdd_mgmt_inject_clear_adapter_locked();
+	return QDF_STATUS_SUCCESS;
 }
 
 static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
@@ -145,6 +277,9 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	struct wlan_channel channel = {0};
 	struct wlan_objmgr_vdev *helper;
 	QDF_STATUS status;
+
+	if (hdd_mgmt_inject.teardown_pending)
+		return QDF_STATUS_E_BUSY;
 
 	if (hdd_mgmt_inject.helper_vdev &&
 	    hdd_mgmt_inject.adapter == adapter &&
@@ -160,8 +295,12 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	params.opmode = QDF_STA_MODE;
 	qdf_mem_copy(params.macaddr, adapter->mac_addr.bytes,
 		     QDF_MAC_ADDR_SIZE);
-	/* locally administered, unicast, distinct from monitor MAC */
-	params.macaddr[0] = (params.macaddr[0] | 0x02) & ~0x01;
+	/*
+	 * Flip the locally-administered bit so the helper MAC is always
+	 * distinct from the monitor MAC, even when the monitor MAC
+	 * already has the bit set; force unicast.
+	 */
+	params.macaddr[0] = (params.macaddr[0] ^ 0x02) & ~0x01;
 	qdf_mem_copy(params.mataddr, params.macaddr, QDF_MAC_ADDR_SIZE);
 
 	helper = sme_vdev_create_mgmt_tx_helper(
@@ -179,20 +318,41 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 					HDD_MGMT_INJECT_START_TIMEOUT_MS);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		hdd_err("helper start failed status %d freq %u", status, freq);
-		hdd_mgmt_inject.adapter = adapter;
+		hdd_mgmt_inject_set_adapter_locked(adapter);
 		hdd_mgmt_inject.mac_handle = adapter->hdd_ctx->mac_handle;
 		hdd_mgmt_inject.helper_vdev = helper;
+		hdd_mgmt_inject.delete_attempted = false;
 		hdd_mgmt_inject_destroy_helper_locked();
 		return status;
 	}
 
-	hdd_mgmt_inject.adapter = adapter;
+	hdd_mgmt_inject_set_adapter_locked(adapter);
 	hdd_mgmt_inject.mac_handle = adapter->hdd_ctx->mac_handle;
 	hdd_mgmt_inject.helper_vdev = helper;
 	hdd_mgmt_inject.helper_freq = freq;
+	hdd_mgmt_inject.delete_attempted = false;
 	hdd_info("mgmt tx helper ready vdev %u freq %u",
 		 wlan_vdev_get_id(helper), freq);
 	return QDF_STATUS_SUCCESS;
+}
+
+/*
+ * The pending netdev reference pins the adapter allocation; this checks
+ * the adapter is still a live, opened monitor interface before the
+ * work dereferences hdd_ctx/mac_addr to create a helper for it.
+ * Caller holds hdd_mgmt_inject.lock.
+ */
+static bool hdd_mgmt_inject_pending_valid_locked(void)
+{
+	struct hdd_adapter *adapter = hdd_mgmt_inject.pending_adapter;
+
+	return adapter &&
+	       adapter->magic == WLAN_HDD_ADAPTER_MAGIC &&
+	       adapter->device_mode == QDF_MONITOR_MODE &&
+	       adapter->dev == hdd_mgmt_inject.pending_dev &&
+	       adapter->hdd_ctx &&
+	       test_bit(NET_DEVICE_REGISTERED, &adapter->event_flags) &&
+	       test_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
 }
 
 /*
@@ -206,22 +366,38 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 	uint32_t freq;
 
 	mutex_lock(&hdd_mgmt_inject.lock);
-	if (hdd_mgmt_inject.teardown_pending &&
-	    hdd_mgmt_inject.helper_vdev) {
-		hdd_mgmt_inject_destroy_helper_locked();
-		if (hdd_mgmt_inject.helper_vdev) {
-			/* completions still outstanding; retry shortly */
-			schedule_delayed_work(&hdd_mgmt_inject.ensure_work,
-					      msecs_to_jiffies(500));
-			mutex_unlock(&hdd_mgmt_inject.lock);
-			return;
-		}
+	if (hdd_mgmt_inject.teardown_pending) {
+		/*
+		 * Teardown wins over creation: destroy (the destroy path
+		 * schedules its own bounded retry on failure), drop any
+		 * pending creation request, and never recreate in the
+		 * same run. A later frame re-records pending if the
+		 * interface is still injecting.
+		 */
+		if (hdd_mgmt_inject.helper_vdev)
+			hdd_mgmt_inject_destroy_helper_locked();
+		else
+			hdd_mgmt_inject.teardown_pending = false;
+		if (!hdd_mgmt_inject.helper_vdev)
+			hdd_mgmt_inject_clear_pending_locked();
+		mutex_unlock(&hdd_mgmt_inject.lock);
+		return;
 	}
+	if (!cds_is_target_ready() ||
+	    !hdd_mgmt_inject_pending_valid_locked()) {
+		hdd_mgmt_inject_clear_pending_locked();
+		mutex_unlock(&hdd_mgmt_inject.lock);
+		return;
+	}
+	/*
+	 * Keep the pending reference held across ensure so the adapter
+	 * stays pinned while it is dereferenced; clear it afterwards.
+	 */
 	adapter = hdd_mgmt_inject.pending_adapter;
 	freq = hdd_mgmt_inject.pending_freq;
-	hdd_mgmt_inject.pending_adapter = NULL;
-	if (adapter)
-		hdd_mgmt_inject_ensure_helper_locked(adapter, freq);
+	hdd_mgmt_inject_ensure_helper_locked(adapter, freq);
+	if (hdd_mgmt_inject.pending_adapter == adapter)
+		hdd_mgmt_inject_clear_pending_locked();
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }
 
@@ -284,14 +460,18 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	QDF_STATUS status;
 
 	offset = hdd_mgmt_inject_validate(skb);
-	if (offset < 0)
+	if (offset < 0) {
+		atomic64_inc(&hdd_mgmt_inject.rejected_validate);
 		goto drop;
+	}
 	frame_len = skb->len - offset;
 	freq = adapter->mon_chan_freq ? adapter->mon_chan_freq :
 					HDD_MGMT_INJECT_DEFAULT_FREQ;
 
-	if (!mutex_trylock(&hdd_mgmt_inject.lock))
+	if (!mutex_trylock(&hdd_mgmt_inject.lock)) {
+		atomic64_inc(&hdd_mgmt_inject.rejected_trylock);
 		goto drop;
+	}
 	if (!cds_is_target_ready()) {
 		/*
 		 * SSR: firmware helper vdev is gone and recovery shutdown
@@ -300,21 +480,24 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 		 * never submit to a stale helper vdev id. The next TX
 		 * after reinit recreates the helper.
 		 */
-		hdd_mgmt_inject.helper_vdev = NULL;
-		hdd_mgmt_inject.adapter = NULL;
-		hdd_mgmt_inject.mac_handle = NULL;
-		hdd_mgmt_inject.helper_freq = 0;
-		hdd_mgmt_inject.teardown_pending = false;
-		hdd_mgmt_inject.pending_adapter = NULL;
+		hdd_mgmt_inject_invalidate_locked();
 		goto drop_locked;
 	}
 	if (atomic_read(&hdd_mgmt_inject.inflight) >=
 	    HDD_MGMT_INJECT_MAX_INFLIGHT)
 		goto drop_locked;
 	if (!hdd_mgmt_inject_helper_ready_locked(adapter, freq)) {
-		hdd_mgmt_inject.pending_adapter = adapter;
-		hdd_mgmt_inject.pending_freq = freq;
-		schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
+		/*
+		 * Never record a creation request while teardown is
+		 * pending: the work would recreate the helper for an
+		 * interface that is going away. The frame is dropped;
+		 * injection tools retry.
+		 */
+		if (!hdd_mgmt_inject.teardown_pending) {
+			hdd_mgmt_inject_set_pending_locked(adapter, freq);
+			schedule_delayed_work(&hdd_mgmt_inject.ensure_work,
+					      0);
+		}
 		goto drop_locked;
 	}
 
@@ -348,7 +531,7 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 					WLAN_UMAC_COMP_MLME, &mgmt_param);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		atomic_dec(&hdd_mgmt_inject.inflight);
-		hdd_err("mgmt tx submit failed status %d", status);
+		hdd_err_rl("mgmt tx submit failed status %d", status);
 		goto drop_locked;
 	}
 	/* nbuf ownership transferred to completion lifecycle */
@@ -373,20 +556,42 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 	cancel_delayed_work_sync(&hdd_mgmt_inject.ensure_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
 	if (hdd_mgmt_inject.pending_adapter == adapter)
-		hdd_mgmt_inject.pending_adapter = NULL;
+		hdd_mgmt_inject_clear_pending_locked();
+	if (!cds_is_target_ready()) {
+		/*
+		 * Firmware is down (SSR/unload): STOP/DELETE responses may
+		 * never arrive and recovery shutdown deletes host vdevs.
+		 * Invalidate instead of attempting an SME delete.
+		 */
+		hdd_mgmt_inject_invalidate_locked();
+		mutex_unlock(&hdd_mgmt_inject.lock);
+		return;
+	}
 	if (hdd_mgmt_inject.helper_vdev &&
 	    hdd_mgmt_inject.adapter == adapter) {
+		/*
+		 * Close admission before destroying so a racing frame
+		 * cannot treat the closing helper as ready or record a
+		 * recreation request. An explicit teardown also resets
+		 * the bounded retry budget. Idempotent: a second call
+		 * (e.g. __hdd_stop then adapter cleanup) finds no helper
+		 * or retries a deferred destroy.
+		 */
+		hdd_mgmt_inject.teardown_pending = true;
+		hdd_mgmt_inject.teardown_retries = 0;
 		hdd_mgmt_inject_destroy_helper_locked();
-		if (hdd_mgmt_inject.helper_vdev) {
-			/*
-			 * Delete deferred (completions outstanding): keep
-			 * admission closed and retry from work context
-			 * instead of leaving a closing helper that TX
-			 * would treat as ready.
-			 */
-			hdd_mgmt_inject.teardown_pending = true;
-			schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
-		}
+	} else if (hdd_mgmt_inject.teardown_pending &&
+		   hdd_mgmt_inject.helper_vdev) {
+		/*
+		 * A previous teardown is still stranded (its retry work
+		 * was cancelled above, or retries were exhausted) and
+		 * this adapter does not own the helper. Reschedule the
+		 * retry regardless of which adapter asked, with a fresh
+		 * retry budget, so the helper is not left closing
+		 * forever.
+		 */
+		hdd_mgmt_inject.teardown_retries = 0;
+		schedule_delayed_work(&hdd_mgmt_inject.ensure_work, 0);
 	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }
@@ -406,12 +611,7 @@ void hdd_mon_mgmt_inject_ssr_invalidate(void)
 	 */
 	cancel_delayed_work_sync(&hdd_mgmt_inject.ensure_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
-	hdd_mgmt_inject.helper_vdev = NULL;
-	hdd_mgmt_inject.adapter = NULL;
-	hdd_mgmt_inject.mac_handle = NULL;
-	hdd_mgmt_inject.helper_freq = 0;
-	hdd_mgmt_inject.teardown_pending = false;
-	hdd_mgmt_inject.pending_adapter = NULL;
+	hdd_mgmt_inject_invalidate_locked();
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }
 

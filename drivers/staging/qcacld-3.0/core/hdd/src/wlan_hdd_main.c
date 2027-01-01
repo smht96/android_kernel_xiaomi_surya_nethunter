@@ -5699,6 +5699,16 @@ static void hdd_cleanup_adapter(struct hdd_context *hdd_ctx,
 		return;
 	}
 
+	/*
+	 * Interface delete/unload can reach here without __hdd_stop()
+	 * having run (never opened, SSR early-return, or DEVICE_IFACE_OPENED
+	 * cleared below so the unregister-triggered ndo_stop returns
+	 * -ENODEV). Destroy the hidden mgmt-TX helper before unregister;
+	 * teardown is idempotent against the __hdd_stop() call.
+	 */
+	if (adapter->device_mode == QDF_MONITOR_MODE)
+		hdd_mon_mgmt_inject_teardown(adapter);
+
 	hdd_nud_deinit_tracking(adapter);
 	hdd_mic_deinit_work(adapter);
 	qdf_mutex_destroy(&adapter->disconnection_status_lock);

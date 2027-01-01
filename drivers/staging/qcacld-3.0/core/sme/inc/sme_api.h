@@ -384,7 +384,8 @@ struct wlan_objmgr_vdev *sme_vdev_create(mac_handle_t mac_handle,
  * @vdev_params: normal STA VDEV parameters with a unique MAC address
  *
  * Creates a hidden STA helper through the standard VDEV setup lifecycle.
- * The returned object must be deleted with sme_vdev_delete().
+ * The returned object must be deleted with
+ * sme_vdev_delete_mgmt_tx_helper().
  *
  * Return: newly created VDEV object or NULL on failure
  */
@@ -419,7 +420,16 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
  * @stop_timeout_ms: maximum wait for VDEV STOP/DOWN completion
  *
  * Prevents new helper TX, waits for every accepted descriptor completion,
- * stops the parked STA helper, then uses the normal SME VDEV delete path.
+ * stops the parked STA helper, then posts the normal CSR VDEV delete,
+ * waits for its response and deletes the objmgr VDEV object.
+ *
+ * Return: QDF_STATUS_SUCCESS - helper fully deleted, @vdev invalid.
+ *         QDF_STATUS_E_PENDING - delete attempted but unconfirmed (or
+ *         post failed after CSR state mutation); the create reference
+ *         has been released, so the caller must drop @vdev and must
+ *         never retry the delete.
+ *         Other errors - delete not attempted; @vdev remains valid
+ *         and the call may be retried.
  */
 QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		mac_handle_t mac_handle, struct wlan_objmgr_vdev *vdev,

@@ -391,6 +391,16 @@ QDF_STATUS csr_roam_vdev_delete(struct mac_context *mac_ctx,
 				uint8_t vdev_id, bool cleanup);
 
 /*
+ * csr_roam_vdev_delete_with_cb() - CSR api to delete vdev with a
+ * caller-supplied session-close callback, invoked from the delete
+ * response handler with the vdev id. Used by the hidden mgmt TX
+ * helper, which has no HDD adapter for the default callback to find.
+ */
+QDF_STATUS csr_roam_vdev_delete_with_cb(struct mac_context *mac_ctx,
+					uint8_t vdev_id,
+					csr_session_close_cb callback);
+
+/*
  * csr_cleanup_vdev_session() - CSR api to cleanup vdev
  * @mac_ctx: pointer to mac context
  * @vdev_id: vdev id to be deleted.

@@ -1262,6 +1262,14 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 		enum wlan_vdev_sm_evt event;
 
 		/*
+		 * Every failure below must still deliver START_REQ_FAIL:
+		 * start_and_wait()/stop_and_wait() wait on the ready/
+		 * stopped events that only the MLME transition to INIT
+		 * signals, so a bare error return would strand them
+		 * until timeout with the SM stuck in START_PROGRESS.
+		 */
+
+		/*
 		 * Unlike a normal STA, the helper intentionally never sends
 		 * VDEV_UP. Release the START wakelock on every response path.
 		 */
@@ -1272,7 +1280,10 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 			if (wlan_res_cfg->use_pdev_id) {
 				if (rsp->mac_id == OL_TXRX_PDEV_ID) {
 					wma_err("soc level id received for helper mac id");
-					return QDF_STATUS_E_INVAL;
+					return wlan_vdev_mlme_sm_deliver_evt(
+						iface->vdev,
+						WLAN_VDEV_SM_EV_START_REQ_FAIL,
+						sizeof(*rsp), rsp);
 				}
 				iface->mac_id = WMA_PDEV_TO_MAC_MAP(rsp->mac_id);
 			} else {
@@ -1280,7 +1291,10 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 			}
 			if (!iface->vdev->vdev_mlme.bss_chan ||
 			    !iface->vdev->vdev_mlme.des_chan)
-				return QDF_STATUS_E_INVAL;
+				return wlan_vdev_mlme_sm_deliver_evt(
+					iface->vdev,
+					WLAN_VDEV_SM_EV_START_REQ_FAIL,
+					sizeof(*rsp), rsp);
 			qdf_mem_copy(iface->vdev->vdev_mlme.bss_chan,
 				     iface->vdev->vdev_mlme.des_chan,
 				     sizeof(struct wlan_channel));
@@ -1288,7 +1302,9 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 
 		helper_mlme = wlan_vdev_mlme_get_cmpt_obj(iface->vdev);
 		if (!helper_mlme)
-			return QDF_STATUS_E_INVAL;
+			return wlan_vdev_mlme_sm_deliver_evt(
+				iface->vdev, WLAN_VDEV_SM_EV_START_REQ_FAIL,
+				sizeof(*rsp), rsp);
 		helper_mlme->mgmt.generic.tx_pwrlimit =
 			rsp->max_allowed_tx_power;
 
