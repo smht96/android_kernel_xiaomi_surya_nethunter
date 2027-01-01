@@ -968,3 +968,15 @@ Compared the monitor-specific datapath guard with the existing WMA/WMI managemen
 **Conclusion:** a narrow research lead remains: the WMI management-TX route may avoid the ordinary datapath TX path that carries the monitor self-peer assert warning. But it still depends on a legitimate host peer and the normal MGMT_TXRX lifecycle, and monitor-vdev firmware support is unproven. Do not bypass the peer requirement, fabricate descriptor IDs, or treat the WMI service's presence in source as proof it is enabled by surya firmware. Next evidence needed is the actual target service-ready capability and a source-backed, lifecycle-correct monitor peer creation path; only then could a controlled build/test be justified.
 
 No kernel source or device settings changed.
+
+
+## Stage 1 follow-up — how actual firmware WMI management-TX support is determined
+
+Traced the target service-ready handling in core/wma/src/wma_main.c:
+
+- wma_rx_service_ready_event() copies the service bitmap received through the target-interface capability state into wma_handle->wmi_service_bitmap.
+- It then checks wmi_service_mgmt_tx_wmi and configures CDP's management-over-WMI selection from that runtime firmware capability.
+- If the bit is enabled, WMA logs "Firmware supports management TX over WMI" and registers wma_mgmt_tx_completion_handler for the WMI management-TX completion event. Registration failure aborts the service-ready processing path.
+- If the bit is not enabled, wma_mgmt_unified_cmd_send() uses cdp_mgmt_send_ext() instead of the WMI command route.
+
+**Conclusion:** this is not a compile-time assumption: the active firmware service-ready bitmap chooses the management TX transport at runtime, and the completion event handler is registered only for the WMI-supported case. The source confirms exactly what runtime evidence is needed, but the phone's previously collected logs did not establish whether this service bit is set. The next safe device-side evidence, if needed, is a read-only capture of the WMA service-ready log around WLAN initialization; no firmware or kernel changes are warranted. Even a positive service bit would not resolve the missing monitor peer creation/lifecycle issue or prove monitor-vdev injection support.
