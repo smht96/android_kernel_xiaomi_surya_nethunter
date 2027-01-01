@@ -121,33 +121,6 @@ wlan_lmac_if_get_green_ap_rx_ops(struct wlan_objmgr_psoc *psoc)
 #endif
 
 /**
- * mgmt_txrx_get_nbuf() - retrieve nbuf from mgmt desc_id
- * @pdev: pdev context
- * @desc_id: mgmt desc_id
- *
- * API to retrieve the nbuf from mgmt desc_id. Borrowed pointer,
- * ACTIVE descriptors only: descriptor retains ownership, caller
- * must not free or retain it.
- *
- * Return: nbuf
- */
-static inline qdf_nbuf_t
-mgmt_txrx_get_nbuf(struct wlan_objmgr_pdev *pdev, uint32_t desc_id)
-{
-	struct wlan_lmac_if_mgmt_txrx_rx_ops *mgmt_rx_ops;
-	struct wlan_objmgr_psoc *psoc;
-
-	psoc = wlan_pdev_get_psoc(pdev);
-	mgmt_rx_ops = wlan_lmac_if_get_mgmt_txrx_rx_ops(psoc);
-
-	if (mgmt_rx_ops && mgmt_rx_ops->mgmt_txrx_get_nbuf_from_desc_id)
-		return mgmt_rx_ops->mgmt_txrx_get_nbuf_from_desc_id(pdev,
-								     desc_id);
-
-	return NULL;
-}
-
-/**
  * mgmt_txrx_tx_completion_handler() - mgmt tx completion handler
  * @pdev: pdev context
  * @desc_id: mgmt desc_id
@@ -174,13 +147,12 @@ mgmt_txrx_tx_completion_handler(struct wlan_objmgr_pdev *pdev,
 							status, params);
 
 	/*
-	 * No completion handler registered: do not free through
-	 * the borrowed-pointer accessor. The descriptor may be
-	 * claimed/retired concurrently and DMA ownership is
-	 * unproven; leak-safe retention wins over a double-free.
+	 * No completion handler registered: there is no safe
+	 * borrowed-nbuf accessor to free through (a concurrent
+	 * completion could claim/free the buffer first, and DMA
+	 * ownership is unproven); leak-safe retention wins over
+	 * a double-free.
 	 */
-	(void)mgmt_txrx_get_nbuf(pdev, desc_id);
-
 	return QDF_STATUS_E_NULL_VALUE;
 }
 

@@ -1050,7 +1050,6 @@ struct wlan_lmac_if_tx_ops {
  * @mgmt_tx_completion_handler: function pointer to give tx completions
  *                              to mgmt txrx comp.
  * @mgmt_rx_frame_handler: function pointer to give rx frame to mgmt txrx comp.
- * @mgmt_txrx_get_nbuf_from_desc_id: function pointer to get nbuf from desc id
  * @mgmt_txrx_get_peer_from_desc_id: function pointer to get peer from desc id
  * @mgmt_txrx_get_vdev_id_from_desc_id: function pointer to get vdev id from
  *                                      desc id
@@ -1064,9 +1063,6 @@ struct wlan_lmac_if_mgmt_txrx_rx_ops {
 			struct wlan_objmgr_psoc *psoc,
 			qdf_nbuf_t buf,
 			struct mgmt_rx_event_params *mgmt_rx_params);
-	qdf_nbuf_t (*mgmt_txrx_get_nbuf_from_desc_id)(
-			struct wlan_objmgr_pdev *pdev,
-			uint32_t desc_id);
 	struct wlan_objmgr_peer * (*mgmt_txrx_get_peer_from_desc_id)(
 			struct wlan_objmgr_pdev *pdev, uint32_t desc_id);
 	uint8_t (*mgmt_txrx_get_vdev_id_from_desc_id)(

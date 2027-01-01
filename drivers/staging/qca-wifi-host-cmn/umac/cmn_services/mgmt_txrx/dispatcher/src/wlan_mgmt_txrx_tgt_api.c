@@ -1216,22 +1216,6 @@ QDF_STATUS tgt_mgmt_txrx_tx_completion_handler(
 							&snapshot);
 }
 
-qdf_nbuf_t tgt_mgmt_txrx_get_nbuf_from_desc_id(
-			struct wlan_objmgr_pdev *pdev,
-			uint32_t desc_id)
-{
-	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	qdf_nbuf_t buf;
-
-	mgmt_txrx_pdev_ctx = wlan_mgmt_txrx_ctx_get(pdev);
-	if (!mgmt_txrx_pdev_ctx)
-		return NULL;
-	buf = wlan_mgmt_txrx_desc_get_nbuf(mgmt_txrx_pdev_ctx, desc_id);
-	wlan_mgmt_txrx_ctx_put(mgmt_txrx_pdev_ctx);
-	/* Borrowed pointer; see header ownership contract. */
-	return buf;
-}
-
 struct wlan_objmgr_peer *
 tgt_mgmt_txrx_get_peer_from_desc_id(
 			struct wlan_objmgr_pdev *pdev,

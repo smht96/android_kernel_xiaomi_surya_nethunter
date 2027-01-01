@@ -636,8 +636,6 @@ wlan_lmac_if_umac_rx_ops_register(struct wlan_lmac_if_rx_ops *rx_ops)
 			tgt_mgmt_txrx_tx_completion_handler;
 	mgmt_txrx_rx_ops->mgmt_rx_frame_handler =
 			tgt_mgmt_txrx_rx_frame_handler;
-	mgmt_txrx_rx_ops->mgmt_txrx_get_nbuf_from_desc_id =
-			tgt_mgmt_txrx_get_nbuf_from_desc_id;
 	mgmt_txrx_rx_ops->mgmt_txrx_get_peer_from_desc_id =
 			tgt_mgmt_txrx_get_peer_from_desc_id;
 	mgmt_txrx_rx_ops->mgmt_txrx_get_vdev_id_from_desc_id =

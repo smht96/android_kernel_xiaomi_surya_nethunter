@@ -142,6 +142,10 @@ struct mgmt_txrx_desc_elem_t {
  * @closing:              admission gate; once set, no new pool
  *                        users (submission, completion claim,
  *                        accessors) are admitted
+ * @teardown_in_progress: set by close-and-drain/detach, cleared
+ *                        only by pool_close_complete() after
+ *                        synthetic retirement; reopen refuses
+ *                        while set
  * @active_users:         lifetime references held by in-flight
  *                        users; teardown waits for zero before
  *                        freeing pool, lock or containing context
@@ -154,6 +158,7 @@ struct mgmt_desc_pool_t {
 	qdf_spinlock_t desc_pool_lock;
 	uint32_t quarantined;
 	bool closing;
+	bool teardown_in_progress;
 	uint32_t active_users;
 	qdf_event_t users_drained;
 };
@@ -261,6 +266,9 @@ struct mgmt_txrx_priv_pdev_context {
  *
  * Return: QDF_STATUS_SUCCESS - in case of success
  */
+/* One-time module-static lock init; see main.c. */
+void wlan_mgmt_txrx_static_locks_init(void);
+
 QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
 
@@ -310,6 +318,9 @@ wlan_mgmt_txrx_ctx_detach(struct wlan_objmgr_pdev *pdev);
  * wlan_mgmt_txrx_pool_reopen().
  */
 void wlan_mgmt_txrx_pool_close_and_drain(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
+/* Teardown finished; reopen may re-admit. See main.c. */
+void wlan_mgmt_txrx_pool_close_complete(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
 void wlan_mgmt_txrx_pool_reopen(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx);
@@ -407,15 +418,17 @@ void wlan_mgmt_txrx_desc_quarantine(
  *
  * get_peer returns the peer with a new WLAN_MGMT_NB_ID reference
  * taken under the pool lock (lock order: pool -> peer object);
- * caller must release it. get_nbuf returns a borrowed pointer
- * with no ownership: the descriptor still owns the buffer and a
- * completion may retire/free it at any time, so the caller must
- * not free it or retain it beyond immediate inspection.
- * get_vdev_id returns a value copy.
+ * caller must release it. get_vdev_id returns a value copy.
+ *
+ * There is deliberately no get_nbuf accessor: a borrowed nbuf
+ * pointer cannot be made lifetime-safe, because a concurrent
+ * completion may claim the descriptor and free the buffer the
+ * instant the accessor drops the pool lock, and the buffer has
+ * no refcount the accessor could take without racing that
+ * free. Callers needing the buffer must claim the descriptor
+ * (single-winner snapshot) instead. The former accessor had no
+ * dereferencing in-tree caller and was removed.
  */
-qdf_nbuf_t wlan_mgmt_txrx_desc_get_nbuf(
-			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
-			uint32_t desc_id);
 struct wlan_objmgr_peer *wlan_mgmt_txrx_desc_get_peer(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
 			uint32_t desc_id);

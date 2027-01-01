@@ -75,23 +75,11 @@ QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
 			uint32_t status, void *tx_compl_params,
 			struct mgmt_txrx_completion_snapshot *snapshot);
 
-/**
- * tgt_mgmt_txrx_get_nbuf_from_desc_id() - extracts nbuf from mgmt desc
- * @pdev: pdev context
- * @desc_id: desc_id
- *
- * This function extracts nbuf from mgmt desc extracted from desc id.
- * Only ACTIVE descriptors are readable. The returned nbuf is
- * borrowed: the descriptor retains ownership, a completion may
- * retire and free it at any time, and the caller must neither
- * free it nor retain it beyond immediate inspection.
- *
- * Return: nbuf - in case of success
- *         NULL - in case of failure
+/*
+ * No get_nbuf-from-desc-id accessor exists: a borrowed nbuf
+ * cannot be lifetime-safe against a concurrent completion
+ * freeing it. Claim the descriptor for buffer ownership.
  */
-qdf_nbuf_t tgt_mgmt_txrx_get_nbuf_from_desc_id(
-			struct wlan_objmgr_pdev *pdev,
-			uint32_t desc_id);
 
 /**
  * tgt_mgmt_txrx_get_peer_from_desc_id() - extracts peer from mgmt desc

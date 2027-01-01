@@ -264,9 +264,20 @@ static QDF_STATUS wlan_mgmt_txrx_pdev_obj_destroy_notification(
 }
 
 
+static void mgmt_txrx_orphan_lock_init(void);
+
 QDF_STATUS wlan_mgmt_txrx_init(void)
 {
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
+
+	/*
+	 * One-time module-static lock initialization, before any
+	 * objmgr handler registration below can create a pdev or
+	 * pool. Dispatcher init calls this once, serialized;
+	 * see wlan_mgmt_txrx_static_locks_init().
+	 */
+	wlan_mgmt_txrx_static_locks_init();
+	mgmt_txrx_orphan_lock_init();
 
 	status = wlan_objmgr_register_psoc_create_handler(
 				WLAN_UMAC_COMP_MGMT_TXRX,
@@ -489,6 +500,15 @@ static uint32_t mgmt_txrx_orphan_count;
 static qdf_spinlock_t mgmt_txrx_orphan_lock;
 static bool mgmt_txrx_orphan_lock_ready;
 
+/* Called once from wlan_mgmt_txrx_init(); see there. */
+static void mgmt_txrx_orphan_lock_init(void)
+{
+	if (!mgmt_txrx_orphan_lock_ready) {
+		qdf_spinlock_create(&mgmt_txrx_orphan_lock);
+		mgmt_txrx_orphan_lock_ready = true;
+	}
+}
+
 static void mgmt_txrx_orphan_nbuf(qdf_nbuf_t buf)
 {
 	uint32_t count;
@@ -499,12 +519,10 @@ static void mgmt_txrx_orphan_nbuf(qdf_nbuf_t buf)
 	 * Synthetic retirement paths are serialized by pool
 	 * close-and-drain / claim arbitration per pool, but the
 	 * orphan list is module-global; guard it explicitly.
-	 * First use is from those serialized paths.
+	 * The lock was created at module init, before any pool
+	 * existed; no lazy first-use initialization here.
 	 */
-	if (!mgmt_txrx_orphan_lock_ready) {
-		qdf_spinlock_create(&mgmt_txrx_orphan_lock);
-		mgmt_txrx_orphan_lock_ready = true;
-	}
+	qdf_assert_always(mgmt_txrx_orphan_lock_ready);
 	qdf_spin_lock_bh(&mgmt_txrx_orphan_lock);
 	qdf_nbuf_set_next(buf, mgmt_txrx_orphan_nbufs);
 	mgmt_txrx_orphan_nbufs = buf;
@@ -973,6 +991,12 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 		}
 	}
 
+	/*
+	 * Drain + synthetic retirement finished: a later pdev
+	 * open may now reopen admission. Until this point reopen
+	 * is refused, so no new user can race the loop above.
+	 */
+	wlan_mgmt_txrx_pool_close_complete(mgmt_txrx_pdev_ctx);
 	return QDF_STATUS_SUCCESS;
 }
 
