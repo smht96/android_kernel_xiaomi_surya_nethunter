@@ -1212,13 +1212,46 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 	struct config_ratemask_params rparams = {0};
 
 	wma = cds_get_context(QDF_MODULE_ID_WMA);
-	if (!wma) {
+	if (vdev_mlme && wlan_vdev_is_mgmt_tx_helper(vdev_mlme->vdev) &&
+	    (!wma || rsp->vdev_id >= wma->max_bssid ||
+	     !wma->interfaces[rsp->vdev_id].vdev)) {
 		/*
-		 * No WMA context means shutdown/SSR already tore the
-		 * interface table down; there is no vdev to deliver an
-		 * SM event to. Generic and helper alike rely on that
-		 * teardown, not on this response.
+		 * Helper-scoped pre-identification exit, mirroring the
+		 * STOP handler: the dispatcher identified the vdev by
+		 * ID and holds a reference, so an SM event can and
+		 * must be delivered even though the WMA table cannot
+		 * be used. The target_if timer bit is already
+		 * cleared; a bare return would strand
+		 * start_and_wait()/stop_and_wait(). FW-started means
+		 * drive DOWN + CONNECTION_FAIL so FW STOP precedes
+		 * INIT/delete; failure is START_REQ_FAIL (or the
+		 * RESTART equivalents).
 		 */
+		struct wlan_objmgr_psoc *helper_psoc =
+			wlan_vdev_get_psoc(vdev_mlme->vdev);
+		bool restart =
+			rsp->resp_type == WMI_VDEV_RESTART_RESP_EVENT;
+
+		if (helper_psoc)
+			target_if_wake_lock_timeout_release(helper_psoc,
+							    START_WAKELOCK);
+		wma_err("helper START rsp, WMA table unusable vdev %d",
+			rsp->vdev_id);
+		if (QDF_IS_STATUS_ERROR(rsp->status))
+			return wlan_vdev_mlme_sm_deliver_evt(
+				vdev_mlme->vdev,
+				restart ? WLAN_VDEV_SM_EV_RESTART_REQ_FAIL :
+					  WLAN_VDEV_SM_EV_START_REQ_FAIL,
+				sizeof(*rsp), rsp);
+		wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+					      WLAN_VDEV_SM_EV_DOWN,
+					      sizeof(*rsp), rsp);
+		return wlan_vdev_mlme_sm_deliver_evt(
+				vdev_mlme->vdev,
+				WLAN_VDEV_SM_EV_CONNECTION_FAIL,
+				sizeof(*rsp), rsp);
+	}
+	if (!wma) {
 		wma_err("wma wma is NULL for VDEV_%d", rsp->vdev_id);
 		return QDF_STATUS_E_FAILURE;
 	}
@@ -1347,9 +1380,20 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 			}
 		}
 
-		event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
-			WLAN_VDEV_SM_EV_START_RESP :
-			WLAN_VDEV_SM_EV_START_REQ_FAIL;
+		/*
+		 * Map RESTART responses to RESTART events: delivering
+		 * START_REQ_FAIL in RESTART_PROGRESS is unhandled and
+		 * strands the SM, and START_RESP would run the start
+		 * continue path for a restart.
+		 */
+		if (rsp->resp_type == WMI_VDEV_RESTART_RESP_EVENT)
+			event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
+				WLAN_VDEV_SM_EV_RESTART_RESP :
+				WLAN_VDEV_SM_EV_RESTART_REQ_FAIL;
+		else
+			event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
+				WLAN_VDEV_SM_EV_START_RESP :
+				WLAN_VDEV_SM_EV_START_REQ_FAIL;
 
 		return wlan_vdev_mlme_sm_deliver_evt(iface->vdev, event,
 						     sizeof(*rsp), rsp);
