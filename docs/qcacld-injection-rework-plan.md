@@ -1165,3 +1165,19 @@ This confirms that the WMA self-peer constructor and MLME wrapper examined above
 **Assessment unchanged:** monitor self-peer creation is still not demonstrated in the visible monitor lifecycle, while teardown expects it. The next source boundary to check is the common vdev-manager state-machine and any target-interface callback that could indirectly invoke the wrapper. Do not add a creation call until that route and firmware peer-map readiness are established.
 
 No kernel source or device settings changed.
+
+
+## Stage 1 follow-up — common vdev-manager state machine and target callbacks audited (2027-01-01)
+
+The common host vdev-manager sources were checked at their actual repository paths under `drivers/staging/qca-wifi-host-cmn/umac/mlme/vdev_mgr/`:
+
+- `core/src/vdev_mgr_ops.c`: `vdev_mgr_create_send()` builds generic vdev parameters and delegates to `tgt_vdev_mgr_create_send()`. No self-peer or peer-create operation is present in this create path.
+- `dispatcher/src/wlan_vdev_mgr_tgt_if_tx_api.c`: `tgt_vdev_mgr_create_send()` invokes the registered target `vdev_create_send` operation and then attaches the CDP vdev. It does not create a peer. `tgt_vdev_mgr_create_complete()` sends vdev parameters; it is not a peer-creation hook.
+- `dispatcher/src/wlan_vdev_mgr_tgt_if_rx_api.c`: registered target response handlers cover vdev start, stop, delete and peer-delete-all. There is no vdev-create response callback in this dispatcher that creates a self-peer. The create send is treated as a synchronous command submission followed by CDP vdev attach.
+- `core/src/vdev_mlme_sm.c`: searched for self-peer and peer-create calls; none found.
+
+This closes the common vdev-manager state-machine/target-response route examined for an indirect self-peer creation call. Combined with the previously audited monitor MLME operations, WMA post-create setup and target vdev-create send, no creation call has been identified in the inspected normal lifecycle.
+
+**Important scope limit:** this is still a source-path audit, not proof that the running firmware never creates an implicit peer or that no out-of-tree/vendor integration exists. The next decisive evidence would be a safe runtime observation of monitor-vdev peer state, or a complete call-site index from a local source checkout. Do not activate monitor mode on the user's daily device solely for this test without explicit approval. Do not add a speculative call to `wma_vdev_self_peer_create()`.
+
+No kernel source or device settings changed.
