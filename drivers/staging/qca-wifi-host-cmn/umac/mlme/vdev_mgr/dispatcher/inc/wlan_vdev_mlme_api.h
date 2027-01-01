@@ -255,6 +255,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
 /**
  * wlan_vdev_mgmt_tx_helper_start_and_wait() - start helper and await START
  * @vdev: hidden management TX VDEV
+ * @channel: operating channel to use for VDEV_START
  * @timeout_ms: maximum START response wait in milliseconds
  *
  * Return: success only when the helper is parked in START_CONN_PROGRESS
