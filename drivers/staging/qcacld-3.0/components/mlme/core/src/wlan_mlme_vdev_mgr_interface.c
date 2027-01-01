@@ -1384,6 +1384,7 @@ static QDF_STATUS mgmt_tx_helper_start_continue(
 				uint16_t data_len, void *data)
 {
 	/* Keep the helper in START_CONN_PROGRESS; never issue VDEV_UP. */
+	wlan_vdev_mgmt_tx_helper_mark_ready(vdev_mlme->vdev);
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -1391,6 +1392,7 @@ static QDF_STATUS mgmt_tx_helper_start_req_failed(
 				struct vdev_mlme_obj *vdev_mlme,
 				uint16_t data_len, void *data)
 {
+	wlan_vdev_mgmt_tx_helper_mark_stopped(vdev_mlme->vdev);
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -1446,6 +1448,7 @@ static QDF_STATUS mgmt_tx_helper_notify_down_complete(
 				struct vdev_mlme_obj *vdev_mlme,
 				uint16_t data_len, void *data)
 {
+	wlan_vdev_mgmt_tx_helper_mark_stopped(vdev_mlme->vdev);
 	return QDF_STATUS_SUCCESS;
 }
 
