@@ -1469,22 +1469,20 @@ static QDF_STATUS mgmt_tx_helper_ext_stop_rsp(
 				struct vdev_mlme_obj *vdev_mlme,
 				struct vdev_stop_response *rsp)
 {
-	enum wlan_vdev_sm_evt event;
-
 	if (!rsp)
 		return QDF_STATUS_E_INVAL;
 
 	/*
 	 * This callback bypasses the legacy WMA STOP response handler, which
-	 * normally releases the STOP wakelock.
+	 * normally releases the STOP wakelock.  struct vdev_stop_response
+	 * carries no status: arrival of the response event is the success
+	 * indication, matching vdevmgr_vdev_stop_rsp_handle().
 	 */
 	target_if_wake_lock_timeout_release(wlan_vdev_get_psoc(vdev_mlme->vdev),
 					     STOP_WAKELOCK);
 
-	event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
-		WLAN_VDEV_SM_EV_STOP_RESP : WLAN_VDEV_SM_EV_STOP_FAIL;
-
-	return wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev, event,
+	return wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+					     WLAN_VDEV_SM_EV_STOP_RESP,
 					     sizeof(*rsp), rsp);
 }
 
