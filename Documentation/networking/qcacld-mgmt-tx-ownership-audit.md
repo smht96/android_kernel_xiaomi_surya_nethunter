@@ -129,3 +129,95 @@ only occur when firmware is wedged or reset.
 - Firmware completion emission for helper submissions, monitor
   RX non-interference, channel-change and SSR behaviour remain
   runtime gates requiring device authorisation.
+
+## State machine, pool lifetime, drain and accessor hardening
+
+A later review found the first quarantine implementation
+defective: quarantined descriptors were restored `in_use=true,
+completing=false` (still claimable), `desc_put()` returned them
+to the free list, the bitmap was unsynchronised, accounting was
+inconsistent, and deinit removed quarantined descriptors from a
+free list they were never on. It also identified a pool/context
+lifetime race (completion claimed, pdev close skipped it,
+teardown freed context/pool, completion resumed into freed
+memory), a vdev-drain peer race, and unlocked accessors. The
+corrections below replace that implementation.
+
+### Descriptor state machine
+
+Explicit states, all transitions under `desc_pool_lock`:
+`FREE -> ACTIVE -> COMPLETING -> FREE`, plus terminal
+`QUARANTINED`. Submission populates every field under the lock
+before publishing ACTIVE. Claim succeeds only from ACTIVE and
+moves to COMPLETING with a snapshot; callbacks run outside the
+lock by the single winner. Synthetic retirement moves
+COMPLETING -> QUARANTINED (persistent ID set under its own
+lock, pool accounting under the pool lock); `desc_put()` then
+only clears fields, never reinserting into the free list.
+Pool init restores quarantined IDs as QUARANTINED, off the free
+list and unclaimable by stale completions. Deinit handles each
+state separately; ACTIVE/COMPLETING at deinit leak their
+nbuf/peer reference deliberately and loudly rather than
+unmap/free without a DMA fence. Descriptor-ID bounds are
+checked at every public accessor and completion entry.
+
+Race interleavings: firmware-first — WMA claim wins
+(ACTIVE->COMPLETING), unmaps, retires to FREE; synthetic claim
+fails and touches nothing. Pdev-close-first — admission closes,
+in-flight users drain, synthetic claim wins, ID quarantines,
+buffer orphans; a late firmware completion is rejected at
+admission before unmap, and after reopen its claim fails
+against QUARANTINED.
+
+### Pool/context lifetime
+
+Admission gate plus in-flight user count: every submission,
+completion claim and accessor first takes a lifetime reference
+atomically with context fetch (ctx lock -> pool lock ordering);
+claim transfers the reference to the snapshot and retire
+releases it after `desc_put()`. Pdev close and pool deinit
+close admission and sleep on an event (no locks held, no
+timeout-based correctness) until admitted users finish, before
+synthetic retirement or freeing pool/lock/context. Context
+detach closes admission under the same lock that admits users,
+so entrants either hold a reference teardown waits for or are
+rejected. Pdev open reopens admission; quarantined IDs stay
+quarantined.
+
+### Vdev drain
+
+`wlan_mgmt_txrx_vdev_drain()` has no in-tree callers. It is
+synthetic retirement for target-down without completions, not
+an ordinary-shutdown path: drained buffers orphan and IDs
+quarantine permanently, because vdev stop is not a proven DMA
+fence. Vdev identity is matched atomically inside the claim
+against the descriptor's stored vdev pointer/id under the pool
+lock; the stored peer is never dereferenced before the claim,
+eliminating the lookup-vs-completion peer race. Generic
+callbacks do not receive orphaned buffers; only the helper
+callback retires through the canonical `(NULL, true)`
+accounting notification.
+
+### Accessors
+
+`get_nbuf`/`get_peer`/`get_vdev_id` (and lmac_if wrappers) are
+locked, bounds-checked and ACTIVE-only, rejecting FREE,
+COMPLETING and QUARANTINED. `get_peer` returns a new
+`WLAN_MGMT_NB_ID` reference taken under the pool lock (lock
+order pool -> peer object); caller releases it. `get_nbuf`
+returns a borrowed pointer with no ownership — caller must not
+free or retain it; the lmac_if fallback no longer frees through
+it. `get_vdev_id` returns a value copy.
+
+### DMA quiescence verdict (unchanged, restated)
+
+SNOC bus ops register `hif_reset_soc = hif_dummy_reset_soc`, a
+no-op; `hif_ahb_device_reset()` is not the surya path and must
+not be cited as a fence. Also not proven fences: HTC/CE queue
+cleanup, graceful suspend alone, ICNSS crash/shutdown alone,
+firmware-down alone, vdev stop. Buffers therefore stay
+orphaned/quarantined until a real guarantee is established in
+source. No timeout reaper or custom cache transplant is used.
+This remains unprovable from host source alone and is a
+blocker, with firmware-completion emission for helper
+submissions, before any device TX testing.
