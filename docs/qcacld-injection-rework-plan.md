@@ -1330,3 +1330,37 @@ For the legacy OL datapath build, a narrowly scoped injection path could potenti
 For a Lithium DP 3.0 build, do not assume that the HTT fallback exists. Confirm the WMI management-TX service bit at runtime; if absent and no DP 3.0 management-send operation exists, stop rather than treat the no-op fallback as transport.
 
 Next checks: trace how the active kernel build selects Lithium versus legacy OL, then audit monitor-vdev stop/deinit against outstanding OL HTT management descriptors and queue cancellation. No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — repository's surya build configuration and vdev teardown (2027-01-01)
+
+The actual checked-in NetHunter surya defconfig narrows the datapath question:
+
+- `arch/arm64/configs/nethunter_surya_defconfig` selects `CONFIG_QCA_CLD_WLAN=y`, profile `default`, `CONFIG_ICNSS=y`, and `CONFIG_ICNSS_QMI=y`.
+- It explicitly leaves `CONFIG_CNSS_QCA6290` and `CONFIG_CNSS_QCA6390` unset and has no enabled QCA6490/QCA6750 selection. The profile's `default_defconfig` sets `CONFIG_LITHIUM=y` only under those newer target selections; its `CONFIG_ICNSS` path enables `CONFIG_HELIUMPLUS`, not Lithium.
+- Kbuild compiles the legacy `core/dp/txrx/ol_txrx.c`, `ol_tx.c`, `ol_tx_desc.c`, and `ol_tx_send.c` when `CONFIG_LITHIUM
+e y`; it instead excludes those OL objects and builds DP 3.0 when Lithium is enabled.
+- Therefore, **the repository's checked-in NetHunter surya build configuration selects the legacy OL/HTT management-send implementation**, making the peerless `ol_txrx_mgmt_send_ext()` route a real source-level candidate for this target build. This is not absolute proof of the currently installed crDroid kernel's build flags; a different build profile or external config override could change it.
+
+### Outstanding TX during monitor-vdev teardown
+
+The legacy OL vdev teardown is relatively clear:
+
+- `ol_txrx_vdev_detach()` stops and frees the vdev's pause/bundle timers and queued data frames, removes the vdev from the pdev list, and calls `htt_vdev_detach()`.
+- Before freeing the vdev object, it scans the pdev TX descriptor pool and sets `tx_desc->vdev = NULL` for descriptors that still point to the detaching vdev. This explicitly prevents asynchronous TX completion/free paths from dereferencing a freed vdev.
+- The code explicitly permits outstanding TX frames to remain in flight; they are freed when the target sends their TX-completion message. It does not force-free them on ordinary vdev detach.
+- The pdev-wide `ol_tx_free_descs_inuse()` emergency cleanup is only called during pdev pre-detach, with an explicit precondition that interrupts are off and lower-layer RX has stopped. It is not a per-vdev timeout/reaper.
+- Consequently, an injection design using this existing OL descriptor pool must stop new submissions before monitor-vdev teardown and let outstanding descriptors complete naturally. It must not add a timer that frees a frame while firmware might still reference it. A missing firmware completion can retain a descriptor until pdev teardown; that is a leak/stall to detect and report, not permission to free DMA memory early.
+
+This is a substantial improvement over the candidate patch's custom 256-slot cache and 2-second reaper: the legacy datapath already has a descriptor allocator, a two-reference download/target ownership model, HTT completion dispatch, and a vdev-detach guard for in-flight descriptors.
+
+### Current assessment
+
+The strongest next candidate is now a narrow monitor-vdev `cdp_mgmt_send_ext()`/OL-HTT submission path on the repository's legacy surya build, with its own OL descriptor lifecycle and no peer lookup. Remaining gates before implementation:
+
+1. Confirm the installed kernel was built from this same non-Lithium configuration.
+2. Confirm the target firmware accepts HTT management TX with the monitor vdev ID on this firmware release.
+3. Define the injection queue's stop/drain boundary so no new submissions race vdev detach; rely on OL completion for in-flight buffer lifetime.
+4. Verify immediate HTT send failure reporting, since `ol_txrx_mgmt_send_ext()` currently returns zero after its send helper even when the helper handles an immediate failure internally.
+
+No kernel source files or device settings were changed.
