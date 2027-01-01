@@ -1368,7 +1368,15 @@ QDF_STATUS vdevmgr_mlme_ext_post_hdl_create(struct vdev_mlme_obj *vdev_mlme)
 static QDF_STATUS mgmt_tx_helper_start_send(struct vdev_mlme_obj *vdev_mlme,
 					    uint16_t data_len, void *data)
 {
-	return vdev_mgr_start_send(vdev_mlme, false);
+	QDF_STATUS status;
+
+	status = vdev_mgr_start_send(vdev_mlme, false);
+	if (QDF_IS_STATUS_ERROR(status))
+		mlme_vdev_sm_deliver_event(vdev_mlme,
+					    WLAN_VDEV_SM_EV_START_REQ_FAIL,
+					    data_len, data);
+
+	return status;
 }
 
 static QDF_STATUS mgmt_tx_helper_start_continue(
@@ -1389,7 +1397,15 @@ static QDF_STATUS mgmt_tx_helper_start_req_failed(
 static QDF_STATUS mgmt_tx_helper_stop_send(struct vdev_mlme_obj *vdev_mlme,
 					   uint16_t data_len, void *data)
 {
-	return vdev_mgr_stop_send(vdev_mlme);
+	QDF_STATUS status;
+
+	status = vdev_mgr_stop_send(vdev_mlme);
+	if (QDF_IS_STATUS_ERROR(status))
+		mlme_vdev_sm_deliver_event(vdev_mlme,
+					    WLAN_VDEV_SM_EV_STOP_FAIL,
+					    data_len, data);
+
+	return status;
 }
 
 static QDF_STATUS mgmt_tx_helper_stop_continue(
