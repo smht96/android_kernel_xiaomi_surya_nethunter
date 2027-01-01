@@ -28,6 +28,7 @@
 #include "wlan_objmgr_global_obj.h"
 #include "wlan_objmgr_pdev_obj.h"
 #include "wlan_objmgr_vdev_obj.h"
+#include "wlan_vdev_mlme_api.h"
 #include "wlan_objmgr_peer_obj.h"
 #include "qdf_nbuf.h"
 #include "wlan_lmac_if_api.h"
@@ -448,6 +449,100 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 		return QDF_STATUS_E_FAILURE;
 	}
 	return QDF_STATUS_SUCCESS;
+}
+
+struct mgmt_tx_helper_completion_ctx {
+	struct wlan_objmgr_vdev *vdev;
+	void *caller_context;
+	mgmt_tx_download_comp_cb caller_cb;
+};
+
+static QDF_STATUS mgmt_tx_helper_download_complete(void *context,
+						   qdf_nbuf_t buf,
+						   bool free_buf)
+{
+	struct mgmt_tx_helper_completion_ctx *tx_ctx = context;
+	QDF_STATUS status = QDF_STATUS_SUCCESS;
+
+	if (tx_ctx->caller_cb)
+		status = tx_ctx->caller_cb(tx_ctx->caller_context, buf, free_buf);
+	else
+		qdf_nbuf_free(buf);
+
+	wlan_vdev_mgmt_tx_helper_tx_complete(tx_ctx->vdev);
+	wlan_objmgr_vdev_release_ref(tx_ctx->vdev, WLAN_MGMT_NB_ID);
+	qdf_mem_free(tx_ctx);
+
+	return status;
+}
+
+QDF_STATUS wlan_mgmt_txrx_helper_mgmt_frame_tx(
+		struct wlan_objmgr_vdev *vdev, void *context, qdf_nbuf_t buf,
+		mgmt_tx_download_comp_cb tx_comp_cb,
+		enum wlan_umac_comp_id comp_id, void *mgmt_tx_params)
+{
+	struct mgmt_tx_helper_completion_ctx *tx_ctx;
+	struct wlan_objmgr_psoc *psoc;
+	struct wlan_objmgr_peer *peer;
+	struct wlan_objmgr_pdev *pdev;
+	QDF_STATUS status;
+
+	if (!vdev || !buf || !wlan_vdev_is_mgmt_tx_helper(vdev))
+		return QDF_STATUS_E_INVAL;
+
+	status = wlan_objmgr_vdev_try_get_ref(vdev, WLAN_MGMT_NB_ID);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+
+	status = wlan_vdev_mgmt_tx_helper_tx_begin(vdev);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
+		return status;
+	}
+
+	psoc = wlan_vdev_get_psoc(vdev);
+	pdev = wlan_vdev_get_pdev(vdev);
+	if (!psoc || !pdev) {
+		status = QDF_STATUS_E_INVAL;
+		goto fail_tx_reservation;
+	}
+
+	peer = wlan_objmgr_get_peer_by_mac(psoc,
+					   wlan_vdev_mlme_get_macaddr(vdev),
+					   WLAN_MGMT_NB_ID);
+	if (!peer || wlan_peer_get_vdev(peer) != vdev) {
+		if (peer)
+			wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
+		status = QDF_STATUS_E_FAILURE;
+		goto fail_tx_reservation;
+	}
+
+	tx_ctx = qdf_mem_malloc(sizeof(*tx_ctx));
+	if (!tx_ctx) {
+		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
+		status = QDF_STATUS_E_NOMEM;
+		goto fail_tx_reservation;
+	}
+
+	tx_ctx->vdev = vdev;
+	tx_ctx->caller_context = context;
+	tx_ctx->caller_cb = tx_comp_cb;
+
+	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, tx_ctx, buf,
+					      mgmt_tx_helper_download_complete,
+					      NULL, comp_id, mgmt_tx_params);
+	wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		qdf_mem_free(tx_ctx);
+		goto fail_tx_reservation;
+	}
+
+	return QDF_STATUS_SUCCESS;
+
+fail_tx_reservation:
+	wlan_vdev_mgmt_tx_helper_tx_complete(vdev);
+	wlan_objmgr_vdev_release_ref(vdev, WLAN_MGMT_NB_ID);
+	return status;
 }
 
 QDF_STATUS wlan_mgmt_txrx_beacon_frame_tx(struct wlan_objmgr_peer *peer,
