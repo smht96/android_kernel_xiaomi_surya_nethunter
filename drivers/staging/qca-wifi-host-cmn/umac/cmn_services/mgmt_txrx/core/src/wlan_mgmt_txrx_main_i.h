@@ -88,6 +88,7 @@ struct mgmt_txrx_desc_elem_t {
 	void *context;
 	uint8_t vdev_id;
 	bool in_use;
+	bool completing;
 };
 
 /**
@@ -100,6 +101,7 @@ struct mgmt_desc_pool_t {
 	qdf_list_t free_list;
 	struct mgmt_txrx_desc_elem_t *pool;
 	qdf_spinlock_t desc_pool_lock;
+	uint32_t quarantined;
 };
 
 /**
@@ -243,5 +245,18 @@ struct mgmt_txrx_desc_elem_t *wlan_mgmt_txrx_desc_get(
 void wlan_mgmt_txrx_desc_put(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
 			uint32_t desc_id);
+
+/*
+ * Single-winner completion claim: under desc_pool_lock, succeeds
+ * only for an in-use descriptor not already claimed; snapshots
+ * contents for lock-free callback execution by the winner.
+ */
+QDF_STATUS wlan_mgmt_txrx_desc_claim(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id,
+			struct mgmt_txrx_completion_snapshot *snapshot);
+
+/* Permanently quarantine a descriptor ID across pool reinit. */
+void wlan_mgmt_txrx_desc_quarantine(uint32_t desc_id);
 
 #endif

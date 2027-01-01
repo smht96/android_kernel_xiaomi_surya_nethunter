@@ -66,6 +66,15 @@ QDF_STATUS tgt_mgmt_txrx_tx_completion_handler(
 			uint32_t desc_id, uint32_t status,
 			void *tx_compl_params);
 
+/* Single-winner claim + retire; see snapshot struct documentation. */
+QDF_STATUS tgt_mgmt_txrx_claim_completion(
+			struct wlan_objmgr_pdev *pdev, uint32_t desc_id,
+			struct mgmt_txrx_completion_snapshot *snapshot);
+QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
+			struct wlan_objmgr_pdev *pdev, uint32_t desc_id,
+			uint32_t status, void *tx_compl_params,
+			struct mgmt_txrx_completion_snapshot *snapshot);
+
 /**
  * tgt_mgmt_txrx_get_nbuf_from_desc_id() - extracts nbuf from mgmt desc
  * @pdev: pdev context

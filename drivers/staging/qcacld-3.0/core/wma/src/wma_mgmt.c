@@ -2537,6 +2537,7 @@ static int wma_process_mgmt_tx_completion(tp_wma_handle wma_handle,
 	enum tx_status pktdump_status;
 #endif
 	struct wmi_mgmt_params mgmt_params = {};
+	struct mgmt_txrx_completion_snapshot snapshot;
 
 	if (!wma_handle) {
 		WMA_LOGE("%s: wma handle is NULL", __func__);
@@ -2552,14 +2553,21 @@ static int wma_process_mgmt_tx_completion(tp_wma_handle wma_handle,
 		return -EINVAL;
 	}
 
-	buf = mgmt_txrx_get_nbuf(pdev, desc_id);
-
-
+	/*
+	 * Claim first: if synthetic pdev-close retirement won, this
+	 * completion is stale and must not unmap or touch the buffer.
+	 */
+	if (QDF_IS_STATUS_ERROR(mgmt_txrx_claim_completion(pdev, desc_id,
+								   &snapshot))) {
+		WMA_LOGE("%s: desc %d already retired", __func__, desc_id);
+		return -EINVAL;
+	}
+	buf = snapshot.nbuf;
 	if (buf)
 		wma_mgmt_unmap_buf(wma_handle, buf);
 
 #if !defined(REMOVE_PKT_LOG)
-	vdev_id = mgmt_txrx_get_vdev_id(pdev, desc_id);
+	vdev_id = snapshot.vdev_id;
 	mgmt_params.vdev_id = vdev_id;
 	packetdump_cb = wma_handle->wma_mgmt_tx_packetdump_cb;
 	pktdump_status = wma_mgmt_pktdump_status_map(status);
@@ -2568,8 +2576,8 @@ static int wma_process_mgmt_tx_completion(tp_wma_handle wma_handle,
 			      buf, pktdump_status, TX_MGMT_PKT);
 #endif
 
-	ret = mgmt_txrx_tx_completion_handler(pdev, desc_id, status,
-					      &mgmt_params);
+	ret = mgmt_txrx_retire_claimed_completion(pdev, desc_id, status,
+							  &mgmt_params, &snapshot);
 
 	if (ret != QDF_STATUS_SUCCESS) {
 		WMA_LOGE("%s: Failed to process mgmt tx completion", __func__);

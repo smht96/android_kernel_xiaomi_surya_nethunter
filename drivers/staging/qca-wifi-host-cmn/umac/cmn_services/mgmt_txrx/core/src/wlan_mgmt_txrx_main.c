@@ -25,6 +25,21 @@
 #include "wlan_mgmt_txrx_main_i.h"
 #include "qdf_nbuf.h"
 
+/*
+ * Descriptor IDs retired synthetically at pdev close are never
+ * reused, including after pool reinitialisation: a stale firmware
+ * completion carries only the numeric ID, so reuse could retire an
+ * unrelated frame. Bounded by pool size; only wedged cycles
+ * consume IDs. MGMT_DESC_POOL_MAX is 64 in this build.
+ */
+static uint64_t mgmt_txrx_desc_quarantine_bitmap;
+
+void wlan_mgmt_txrx_desc_quarantine(uint32_t desc_id)
+{
+	if (desc_id < 64)
+		mgmt_txrx_desc_quarantine_bitmap |= (1ULL << desc_id);
+}
+
 QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
@@ -43,17 +58,24 @@ QDF_STATUS wlan_mgmt_txrx_desc_pool_init(
 
 	qdf_list_create(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list,
 					MGMT_DESC_POOL_MAX);
+	qdf_spinlock_create(
+		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined = 0;
 
 	for (i = 0; i < MGMT_DESC_POOL_MAX; i++) {
 		mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[i].desc_id = i;
+		mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[i].completing = false;
+		if (i < 64 &&
+		    (mgmt_txrx_desc_quarantine_bitmap & (1ULL << i))) {
+			mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[i].in_use = true;
+			mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined++;
+			continue;
+		}
 		mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[i].in_use = false;
 		qdf_list_insert_front(
 				&mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list,
 				&mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[i].entry);
 	}
-
-	qdf_spinlock_create(
-		&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -152,6 +174,7 @@ void wlan_mgmt_txrx_desc_put(
 		return;
 	}
 	desc->in_use = false;
+	desc->completing = false;
 	desc->context = NULL;
 	desc->peer = NULL;
 	desc->nbuf = NULL;
@@ -163,7 +186,8 @@ void wlan_mgmt_txrx_desc_put(
 			      &desc->entry);
 
 	/* release the wakelock if there are no pending mgmt tx frames */
-	if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.count ==
+	if (mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.count +
+	    mgmt_txrx_pdev_ctx->mgmt_desc_pool.quarantined >=
 	    mgmt_txrx_pdev_ctx->mgmt_desc_pool.free_list.max_size)
 		release_wakelock = true;
 
@@ -175,4 +199,34 @@ void wlan_mgmt_txrx_desc_put(
 		qdf_wake_lock_release(&mgmt_txrx_pdev_ctx->wakelock_tx_cmp,
 				      MGMT_TXRX_WAKELOCK_REASON_TX_CMP);
 	}
+}
+
+QDF_STATUS wlan_mgmt_txrx_desc_claim(
+			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx,
+			uint32_t desc_id,
+			struct mgmt_txrx_completion_snapshot *snapshot)
+{
+	struct mgmt_txrx_desc_elem_t *desc;
+
+	if (!mgmt_txrx_pdev_ctx || !snapshot ||
+	    desc_id >= MGMT_DESC_POOL_MAX)
+		return QDF_STATUS_E_INVAL;
+
+	desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
+	qdf_spin_lock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	if (!desc->in_use || desc->completing) {
+		qdf_spin_unlock_bh(
+			&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+		return QDF_STATUS_E_FAILURE;
+	}
+	desc->completing = true;
+	snapshot->tx_dwnld_cmpl_cb = desc->tx_dwnld_cmpl_cb;
+	snapshot->tx_ota_cmpl_cb = desc->tx_ota_cmpl_cb;
+	snapshot->nbuf = desc->nbuf;
+	snapshot->peer = desc->peer;
+	snapshot->context = desc->context;
+	snapshot->vdev_id = desc->vdev_id;
+	snapshot->orphan_buf = false;
+	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
+	return QDF_STATUS_SUCCESS;
 }

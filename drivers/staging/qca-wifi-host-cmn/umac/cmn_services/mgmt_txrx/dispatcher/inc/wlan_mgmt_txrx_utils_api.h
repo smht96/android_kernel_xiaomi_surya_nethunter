@@ -762,6 +762,25 @@ typedef QDF_STATUS (*mgmt_ota_comp_cb)(void *context, qdf_nbuf_t buf,
 				 uint32_t status, void *tx_compl_params);
 
 /**
+ * struct mgmt_txrx_completion_snapshot - claimed descriptor contents
+ *
+ * Filled under the descriptor pool lock by the single winner of
+ * completion arbitration (firmware completion or synthetic
+ * pdev-close retirement). After a successful claim the snapshot
+ * owner exclusively owns callbacks, context, peer reference and
+ * nbuf; the losing path must not touch any of them.
+ */
+struct mgmt_txrx_completion_snapshot {
+	mgmt_tx_download_comp_cb tx_dwnld_cmpl_cb;
+	mgmt_ota_comp_cb tx_ota_cmpl_cb;
+	qdf_nbuf_t nbuf;
+	struct wlan_objmgr_peer *peer;
+	void *context;
+	uint8_t vdev_id;
+	bool orphan_buf;
+};
+
+/**
  * mgmt_frame_rx_callback - function pointer for receiving mgmt rx frames
  * @psoc: psoc context
  * @peer: peer

@@ -644,6 +644,10 @@ wlan_lmac_if_umac_rx_ops_register(struct wlan_lmac_if_rx_ops *rx_ops)
 			tgt_mgmt_txrx_get_vdev_id_from_desc_id;
 	mgmt_txrx_rx_ops->mgmt_txrx_get_free_desc_pool_count =
 			tgt_mgmt_txrx_get_free_desc_pool_count;
+	mgmt_txrx_rx_ops->mgmt_tx_claim_completion =
+			tgt_mgmt_txrx_claim_completion;
+	mgmt_txrx_rx_ops->mgmt_tx_retire_claimed_completion =
+			tgt_mgmt_txrx_retire_claimed_completion;
 
 	/* scan rx ops */
 	rx_ops->scan.scan_ev_handler = tgt_scan_event_handler;

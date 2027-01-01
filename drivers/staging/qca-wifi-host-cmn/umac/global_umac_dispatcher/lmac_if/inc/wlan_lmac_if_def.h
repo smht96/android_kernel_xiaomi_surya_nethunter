@@ -1074,6 +1074,13 @@ struct wlan_lmac_if_mgmt_txrx_rx_ops {
 			uint32_t desc_id);
 	uint32_t (*mgmt_txrx_get_free_desc_pool_count)(
 			struct wlan_objmgr_pdev *pdev);
+	QDF_STATUS (*mgmt_tx_claim_completion)(
+			struct wlan_objmgr_pdev *pdev, uint32_t desc_id,
+			struct mgmt_txrx_completion_snapshot *snapshot);
+	QDF_STATUS (*mgmt_tx_retire_claimed_completion)(
+			struct wlan_objmgr_pdev *pdev, uint32_t desc_id,
+			uint32_t status, void *tx_compl_params,
+			struct mgmt_txrx_completion_snapshot *snapshot);
 };
 
 struct wlan_lmac_if_reg_rx_ops {

@@ -179,6 +179,37 @@ mgmt_txrx_tx_completion_handler(struct wlan_objmgr_pdev *pdev,
 	return QDF_STATUS_E_NULL_VALUE;
 }
 
+static inline QDF_STATUS
+mgmt_txrx_claim_completion(struct wlan_objmgr_pdev *pdev,
+			   uint32_t desc_id,
+			   struct mgmt_txrx_completion_snapshot *snapshot)
+{
+	struct wlan_lmac_if_mgmt_txrx_rx_ops *mgmt_rx_ops;
+	struct wlan_objmgr_psoc *psoc = wlan_pdev_get_psoc(pdev);
+
+	mgmt_rx_ops = wlan_lmac_if_get_mgmt_txrx_rx_ops(psoc);
+	if (mgmt_rx_ops && mgmt_rx_ops->mgmt_tx_claim_completion)
+		return mgmt_rx_ops->mgmt_tx_claim_completion(pdev, desc_id,
+								    snapshot);
+	return QDF_STATUS_E_NULL_VALUE;
+}
+
+static inline QDF_STATUS
+mgmt_txrx_retire_claimed_completion(struct wlan_objmgr_pdev *pdev,
+				    uint32_t desc_id, uint32_t status,
+				    void *params,
+				    struct mgmt_txrx_completion_snapshot *snapshot)
+{
+	struct wlan_lmac_if_mgmt_txrx_rx_ops *mgmt_rx_ops;
+	struct wlan_objmgr_psoc *psoc = wlan_pdev_get_psoc(pdev);
+
+	mgmt_rx_ops = wlan_lmac_if_get_mgmt_txrx_rx_ops(psoc);
+	if (mgmt_rx_ops && mgmt_rx_ops->mgmt_tx_retire_claimed_completion)
+		return mgmt_rx_ops->mgmt_tx_retire_claimed_completion(
+					pdev, desc_id, status, params, snapshot);
+	return QDF_STATUS_E_NULL_VALUE;
+}
+
 /**
  * mgmt_txrx_rx_handler() - mgmt rx frame handler
  * @psoc: psoc context

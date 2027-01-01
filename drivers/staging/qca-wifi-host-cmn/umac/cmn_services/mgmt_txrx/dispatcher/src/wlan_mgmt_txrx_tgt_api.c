@@ -1128,79 +1128,71 @@ rx_handler_mem_free:
 	return status;
 }
 
+QDF_STATUS tgt_mgmt_txrx_claim_completion(
+			struct wlan_objmgr_pdev *pdev, uint32_t desc_id,
+			struct mgmt_txrx_completion_snapshot *snapshot)
+{
+	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
+
+	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
+			wlan_objmgr_pdev_get_comp_private_obj(pdev,
+				WLAN_UMAC_COMP_MGMT_TXRX);
+	if (!mgmt_txrx_pdev_ctx)
+		return QDF_STATUS_E_NULL_VALUE;
+	return wlan_mgmt_txrx_desc_claim(mgmt_txrx_pdev_ctx, desc_id,
+						 snapshot);
+}
+
+QDF_STATUS tgt_mgmt_txrx_retire_claimed_completion(
+			struct wlan_objmgr_pdev *pdev, uint32_t desc_id,
+			uint32_t status, void *tx_compl_params,
+			struct mgmt_txrx_completion_snapshot *snapshot)
+{
+	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
+	void *cb_context;
+
+	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
+			wlan_objmgr_pdev_get_comp_private_obj(pdev,
+				WLAN_UMAC_COMP_MGMT_TXRX);
+	if (!mgmt_txrx_pdev_ctx || !snapshot)
+		return QDF_STATUS_E_NULL_VALUE;
+
+	/* Winner-only from here: callbacks run outside the pool lock. */
+	cb_context = snapshot->context ? snapshot->context :
+					(void *)snapshot->peer;
+	if (!snapshot->tx_dwnld_cmpl_cb && !snapshot->tx_ota_cmpl_cb) {
+		if (!snapshot->orphan_buf)
+			qdf_nbuf_free(snapshot->nbuf);
+		goto no_registered_cb;
+	}
+	if (snapshot->tx_dwnld_cmpl_cb)
+		snapshot->tx_dwnld_cmpl_cb(cb_context, snapshot->nbuf,
+					   status);
+	if (snapshot->tx_ota_cmpl_cb)
+		snapshot->tx_ota_cmpl_cb(cb_context, snapshot->nbuf, status,
+					 tx_compl_params);
+no_registered_cb:
+	wlan_objmgr_peer_release_ref(snapshot->peer, WLAN_MGMT_NB_ID);
+	wlan_mgmt_txrx_desc_put(mgmt_txrx_pdev_ctx, desc_id);
+	return QDF_STATUS_SUCCESS;
+}
+
 QDF_STATUS tgt_mgmt_txrx_tx_completion_handler(
 			struct wlan_objmgr_pdev *pdev,
 			uint32_t desc_id, uint32_t status,
 			void *tx_compl_params)
 {
-	struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx;
-	struct mgmt_txrx_desc_elem_t *mgmt_desc;
-	void *cb_context;
-	mgmt_tx_download_comp_cb tx_compl_cb;
-	mgmt_ota_comp_cb  ota_comp_cb;
-	qdf_nbuf_t nbuf;
+	struct mgmt_txrx_completion_snapshot snapshot;
+	QDF_STATUS ret;
 
-	mgmt_txrx_pdev_ctx = (struct mgmt_txrx_priv_pdev_context *)
-			wlan_objmgr_pdev_get_comp_private_obj(pdev,
-				WLAN_UMAC_COMP_MGMT_TXRX);
-	if (!mgmt_txrx_pdev_ctx) {
-		mgmt_txrx_err("Mgmt txrx context empty for pdev %pK", pdev);
-		return QDF_STATUS_E_NULL_VALUE;
+	ret = tgt_mgmt_txrx_claim_completion(pdev, desc_id, &snapshot);
+	if (QDF_IS_STATUS_ERROR(ret)) {
+		mgmt_txrx_err("desc %d already claimed or empty", desc_id);
+		return ret;
 	}
-	if (desc_id >= MGMT_DESC_POOL_MAX) {
-		mgmt_txrx_err("desc_id:%u is out of bounds", desc_id);
-		return QDF_STATUS_E_INVAL;
-	}
-	mgmt_desc = &mgmt_txrx_pdev_ctx->mgmt_desc_pool.pool[desc_id];
-	if (!mgmt_desc || !mgmt_desc->in_use) {
-		mgmt_txrx_err("Mgmt desc empty for id %d pdev %pK ",
-				desc_id, pdev);
-		return QDF_STATUS_E_NULL_VALUE;
-	}
-	tx_compl_cb = mgmt_desc->tx_dwnld_cmpl_cb;
-	ota_comp_cb = mgmt_desc->tx_ota_cmpl_cb;
-	nbuf = mgmt_desc->nbuf;
-
-	/*
-	 *      TO DO
-	 * Make the API more generic to handle tx download completion as well
-	 * as OTA completion separately.
-	 */
-
-	/*
-	 * 1. If the tx frame is sent by any UMAC converged component then it
-	 *    passes the context as NULL while calling mgmt txrx API for
-	 *    sending mgmt frame. If context is NULL, peer will be passed as
-	 *    cb_context in completion callbacks.
-	 * 2. If the tx frame is sent by legacy MLME then it passes the context
-	 *    as its specific context (for ex- mac context in case of MCL) while
-	 *    calling mgmt txrx API for sending mgmt frame. This caller specific
-	 *    context is passed as cb_context in completion callbacks.
-	 */
-	if (mgmt_desc->context)
-		cb_context = mgmt_desc->context;
-	else
-		cb_context = (void *)mgmt_desc->peer;
-
-	if (!tx_compl_cb && !ota_comp_cb) {
-		qdf_nbuf_free(nbuf);
-		goto no_registered_cb;
-	}
-
-	if (tx_compl_cb)
-		tx_compl_cb(cb_context, nbuf, status);
-
-	if (ota_comp_cb)
-		ota_comp_cb(cb_context, nbuf, status, tx_compl_params);
-
-no_registered_cb:
-	/*
-	 * decrementing the peer ref count that was incremented while
-	 * accessing peer in wlan_mgmt_txrx_mgmt_frame_tx
-	 */
-	wlan_objmgr_peer_release_ref(mgmt_desc->peer, WLAN_MGMT_NB_ID);
-	wlan_mgmt_txrx_desc_put(mgmt_txrx_pdev_ctx, desc_id);
-	return QDF_STATUS_SUCCESS;
+	return tgt_mgmt_txrx_retire_claimed_completion(pdev, desc_id,
+							status, tx_compl_params,
+							&snapshot);
 }
 
 qdf_nbuf_t tgt_mgmt_txrx_get_nbuf_from_desc_id(
