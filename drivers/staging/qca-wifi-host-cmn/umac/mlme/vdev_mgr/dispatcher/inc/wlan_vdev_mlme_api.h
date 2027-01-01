@@ -252,4 +252,39 @@ void wlan_vdev_mgmt_tx_helper_tx_complete(struct wlan_objmgr_vdev *vdev);
 QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
 		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms);
 
+/**
+ * wlan_vdev_mgmt_tx_helper_start_and_wait() - start helper and await START
+ * @vdev: hidden management TX VDEV
+ * @timeout_ms: maximum START response wait in milliseconds
+ *
+ * Return: success only when the helper is parked in START_CONN_PROGRESS
+ */
+QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
+		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms);
+
+/**
+ * wlan_vdev_mgmt_tx_helper_stop_and_wait() - stop helper after TX quiescence
+ * @vdev: hidden management TX VDEV
+ * @tx_timeout_ms: maximum wait for real TX completions
+ * @stop_timeout_ms: maximum wait for STOP/DOWN state completion
+ *
+ * Return: success only when the helper is back in INIT; caller may then delete
+ *         the VDEV through the ordinary SME delete path.
+ */
+QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
+		struct wlan_objmgr_vdev *vdev, uint32_t tx_timeout_ms,
+		uint32_t stop_timeout_ms);
+
+/**
+ * wlan_vdev_mgmt_tx_helper_mark_ready() - notify helper START completion
+ * @vdev: hidden management TX VDEV
+ */
+void wlan_vdev_mgmt_tx_helper_mark_ready(struct wlan_objmgr_vdev *vdev);
+
+/**
+ * wlan_vdev_mgmt_tx_helper_mark_stopped() - notify helper INIT completion
+ * @vdev: hidden management TX VDEV
+ */
+void wlan_vdev_mgmt_tx_helper_mark_stopped(struct wlan_objmgr_vdev *vdev);
+
 #endif
