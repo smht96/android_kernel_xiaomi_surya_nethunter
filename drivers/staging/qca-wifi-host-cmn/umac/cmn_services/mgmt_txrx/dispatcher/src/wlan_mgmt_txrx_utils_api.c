@@ -877,9 +877,10 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 				tx_drain_nbuf_op(pdev, mgmt_desc->nbuf);
 
 		/*
-		 * PDEV close is the firmware-quiesced cleanup boundary. Retire
-		 * helper descriptors through the registered completion callback
-		 * so helper inflight refs and caller contexts are also released.
+		 * The existing PDEV-close path drains the target nbuf before
+		 * releasing descriptors. Retire helper descriptors through the
+		 * canonical completion callback so helper inflight refs and caller
+		 * contexts are also released.
 		 */
 		if (is_helper) {
 			/*
