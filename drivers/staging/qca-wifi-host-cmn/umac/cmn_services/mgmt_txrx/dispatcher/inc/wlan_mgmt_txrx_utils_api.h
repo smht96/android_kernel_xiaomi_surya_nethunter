@@ -848,6 +848,26 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 					void *mgmt_tx_params);
 
 /**
+ * wlan_mgmt_txrx_helper_mgmt_frame_tx() - send through the hidden STA helper
+ * @vdev: hidden management TX VDEV
+ * @context: caller context passed to @tx_comp_cb
+ * @buf: management frame buffer
+ * @tx_comp_cb: download completion callback (may be NULL)
+ * @comp_id: UMAC component ID
+ * @mgmt_tx_params: target-specific management TX parameters
+ *
+ * Uses the normal MGMT_TXRX descriptor and completion path while retaining
+ * the helper VDEV until the real completion callback has returned.
+ *
+ * Return: QDF_STATUS_SUCCESS on accepted TX; on failure the caller retains
+ *         ownership of @buf.
+ */
+QDF_STATUS wlan_mgmt_txrx_helper_mgmt_frame_tx(
+		struct wlan_objmgr_vdev *vdev, void *context, qdf_nbuf_t buf,
+		mgmt_tx_download_comp_cb tx_comp_cb,
+		enum wlan_umac_comp_id comp_id, void *mgmt_tx_params);
+
+/**
  * wlan_mgmt_txrx_beacon_frame_tx() - transmits mgmt. beacon
  * @psoc: psoc context
  * @buf: buffer to be transmitted
