@@ -1061,3 +1061,23 @@ Further tracing establishes where the expected monitor datapath peer could be cr
 - The explicit `wma_vdev_self_peer_create()` helper would call `wma_create_peer()` for vdev types selected by `wma_vdev_uses_self_peer()`, including monitor. But the prior scoped WMA/MLME callsite audit found only its definition and no caller in the inspected current source.
 
 **Conclusion:** the normal datapath vdev-attach path does not create the monitor self-peer. A monitor self-peer can be established through the coordinated WMA `wma_create_peer() -> cdp_peer_create() -> dp_peer_create_wifi3()` path, but no current monitor lifecycle callsite for that path has been identified. The outstanding issue is now specifically the missing invocation/lifecycle wiring, not an inability of the datapath peer constructor to allocate a peer for a monitor vdev. Do not insert the helper call speculatively: the correct point must ensure vdev registration, firmware state, peer-map ordering, and teardown symmetry.
+
+
+## Stage 1 follow-up — monitor MLME lifecycle table and post-create hook audited (2027-01-01)
+
+The monitor-specific vdev operation table and generic MLME extension registration were inspected directly:
+
+- `mlme_register_vdev_mgr_ops()` assigns `mon_mlme_ops` to monitor vdevs.
+- `mon_mlme_ops` registers monitor start/restart, start-continue, up, disconnect, stop, down, and start-response callbacks. It has no self-peer-create operation.
+- The generic MLME extension table registers `vdevmgr_mlme_ext_post_hdl_create()` as `.mlme_vdev_ext_hdl_post_create`. That function is an unconditional no-op returning success; it does not call `mlme_vdev_self_peer_create()`.
+- `mlme_vdev_self_peer_create()` is a standalone wrapper that obtains the vdev MLME object and calls `wma_vdev_self_peer_create()`. The wrapper is not wired into the monitor operation table or the registered post-create hook.
+- The monitor start-continue callback delegates to `wma_mon_mlme_vdev_start_continue()`; the monitor start request delegates to `lim_mon_mlme_vdev_start_send()`. Neither callback table entry performs self-peer creation.
+- `wma_pre_vdev_start_setup()` does call `wma_create_peer()`, but it is a separate BSS-start setup routine. The monitor MLME start path uses the dedicated LIM monitor callback, so this routine cannot be assumed to run for monitor vdevs.
+
+**Milestone conclusion:** in the inspected current-source MLME lifecycle, there is no registered monitor post-create or start callback that creates the self-peer. The public wrapper and WMA implementation exist, but the generic post-create hook is empty and the monitor operation table does not use them. Together with the earlier WMA/MLME call-site audit and the monitor-specific DP attach early return, this leaves the expected self-peer creation path unwired in the source paths examined.
+
+This is a source-level lifecycle gap, not proof that the running phone's monitor RX is broken: a different component or build-specific integration could still create the peer, and runtime monitor-open behavior has not been instrumented to establish peer existence. It is, however, enough to reject the assumption that ordinary monitor startup guarantees an object-manager self-peer for MGMT_TXRX.
+
+**Implementation decision:** do not add a call to the no-op post-create hook or guess at a start callback. A correct change would need to establish the exact point after vdev registration and before any peer-dependent monitor operation, then coordinate object-manager, CDP/DP, firmware peer-create/map readiness, failure rollback, and peer deletion before vdev teardown. Until those lifecycle semantics are proven, the host-managed injection route remains blocked and the candidate helper-vdev/reaper design remains rejected.
+
+No kernel source files or device settings were changed.
