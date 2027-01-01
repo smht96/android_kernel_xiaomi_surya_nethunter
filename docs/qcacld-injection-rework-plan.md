@@ -1408,3 +1408,26 @@ The prior assessment that the existing HTT fallback could simply be reused throu
 - The candidate patch's custom descriptor cache/reaper remains rejected.
 
 This closes an important host-side gap, but firmware support for monitor-vdev management TX and the exact HTT completion behavior on the installed firmware are still unverified. No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — direct legacy datapath entry point (2027-01-01)
+
+The direct-call option is now better defined, and the legacy host code contains a suitable existing primitive:
+
+- The legacy OL datapath registers `ol_txrx_mgmt_send_ext` as the CDP `txrx_mgmt_send_ext` operation.
+- Its signature takes the CDP SOC handle, **vdev ID**, nbuf, management type, rate selection, and channel frequency. It looks up the existing OL vdev by ID, allocates one OL management descriptor with `peer = NULL`, sets `HTT_TX_EXT_TID_MGMT`, and submits through `ol_txrx_mgmt_send_frame()`.
+- That path does not allocate a MGMT_TXRX descriptor and does not require a peer object. This is a materially cleaner host-side candidate for raw monitor-frame transmission than the normal WMA/MGMT_TXRX route.
+- The HTT management completion indication is dispatched to `ol_tx_single_completion_handler()` when management-over-WMI is disabled; the handler releases the OL descriptor through its normal two-reference lifetime. This completion path is independent of the optional pdev-level `tx_mgmt_cb` callbacks.
+- `tx_mgmt_cb` is indeed a shared pdev-level callback/context pair. `ol_txrx_mgmt_send_ext()` sets `do_tx_complete` based on whether the OTA callback is registered, but the low-latency HTT descriptor initializer only writes the TX-completion-request bit for high-latency mode. The low-latency HTT completion handler nevertheless processes the management completion indication unconditionally when management-over-WMI is disabled. This makes the shared callback unsuitable as an assumed per-frame injection completion mechanism; do not register an injection-specific callback there without a separate concurrency/lifetime design.
+
+### Direct-path caveats still open
+
+1. `ol_txrx_mgmt_send_ext()` assigns the result of `ol_txrx_mgmt_send_frame()` but discards it and returns zero after descriptor allocation. The lower send helper is void and can clean up a failed HTT submission internally. The caller therefore cannot distinguish an accepted frame from a synchronous lower-layer failure using this return value. A wrapper must not treat zero as proof that firmware accepted or transmitted the frame.
+2. The HTT event handler and OL completion code prove what the host expects and how it frees descriptors; they do **not** prove that this exact SM7150 firmware build emits the event for monitor-vdev management frames.
+3. The monitor vdev must be present in the legacy OL vdev lookup table and have a valid channel/frequency at send time. The source's monitor-vdev attach registration and teardown ordering must be checked together with the target build's actual config.
+4. Per-frame TX status/accounting would need a dedicated safe mechanism. The existing optional callback is pdev-global, not per descriptor; avoid callback replacement or shared-context races.
+5. No runtime management-TX test has been performed or authorized.
+
+### Current direction
+
+Keep the direct `cdp_mgmt_send_ext()` / OL management-send route as the leading host-side design candidate, with no custom descriptor cache and no MGMT_TXRX descriptor allocation. Before any implementation, prove the monitor vdev is represented in the exact legacy datapath instance used by the running build, settle synchronous-send error semantics without double-free, and obtain firmware completion evidence. If firmware completion cannot be established safely, stop rather than add a timeout-based free.
