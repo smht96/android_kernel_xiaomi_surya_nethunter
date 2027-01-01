@@ -23,6 +23,7 @@
 #include "wlan_pmo_wow.h"
 #include "wlan_pmo_tgt_api.h"
 #include "wlan_pmo_main.h"
+#include <wlan_objmgr_vdev_obj.h>
 #include "wlan_pmo_obj_mgmt_public_struct.h"
 #include "wlan_pmo_lphb.h"
 #include "wlan_pmo_hw_filter.h"
@@ -335,6 +336,11 @@ static void pmo_core_set_suspend_dtim(struct wlan_objmgr_psoc *psoc)
 		if (QDF_IS_STATUS_ERROR(status))
 			continue;
 
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			pmo_vdev_put_ref(vdev);
+			continue;
+		}
+
 		vdev_ctx = pmo_vdev_get_priv(vdev);
 		if (!pmo_is_listen_interval_user_set(vdev_ctx)
 		    && !li_offload_support)
@@ -387,7 +393,7 @@ void pmo_core_configure_dynamic_wake_events(struct wlan_objmgr_psoc *psoc)
 		qdf_mem_zero(disable_mask, sizeof(uint32_t) * BM_LEN);
 
 		vdev = pmo_psoc_get_vdev(psoc, vdev_id);
-		if (!vdev)
+		if (!vdev || wlan_vdev_is_mgmt_tx_helper(vdev))
 			continue;
 
 		if (ucfg_scan_get_pno_in_progress(vdev)) {
@@ -444,6 +450,11 @@ static void pmo_core_enable_runtime_pm_offloads(struct wlan_objmgr_psoc *psoc)
 		if (QDF_IS_STATUS_ERROR(status))
 			continue;
 
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			pmo_vdev_put_ref(vdev);
+			continue;
+		}
+
 		pmo_register_action_frame_patterns(vdev, QDF_RUNTIME_SUSPEND);
 		pmo_vdev_put_ref(vdev);
 	}
@@ -463,6 +474,11 @@ static void pmo_core_disable_runtime_pm_offloads(struct wlan_objmgr_psoc *psoc)
 		status = pmo_vdev_get_ref(vdev);
 		if (QDF_IS_STATUS_ERROR(status))
 			continue;
+
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			pmo_vdev_put_ref(vdev);
+			continue;
+		}
 
 		pmo_clear_action_frame_patterns(vdev);
 		pmo_vdev_put_ref(vdev);
