@@ -174,6 +174,9 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
 	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
 		return QDF_STATUS_E_FAILURE;
 
+	if (vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_INIT)
+		return QDF_STATUS_E_BUSY;
+
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	if (vdev_mlme->mgmt_tx_helper_closing) {
 		qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
