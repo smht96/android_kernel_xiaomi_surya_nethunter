@@ -1033,3 +1033,19 @@ The HDD comment may be inherited from an older WMA architecture where monitor pe
 **Next check:** inspect the exact `cdp_peer_register()` implementation and its interaction with the pre-existing CDP peer created by WMA, then verify whether any object-manager peer is created as a side effect. Do not alter this code based on the comment alone.
 
 No kernel source or device settings changed.
+
+
+## CDP monitor-peer registration audit (2027-01-01)
+
+The monitor setup call in `core/hdd/src/wlan_hdd_tx_rx.c:hdd_set_mon_rx_cb()` is not a peer-creation operation. It calls `cdp_peer_register()` after a comment claiming the peer was created by the historical `wma_vdev_attach() -> wma_create_peer()` path.
+
+Verified implementation chain:
+
+- `drivers/staging/qca-wifi-host-cmn/dp/inc/cdp_txrx_peer_ops.h:cdp_peer_register()` is a thin dispatcher to `soc->ops->peer_ops->register_peer`; it does not create a peer.
+- `dp/wifi3.0/dp_main.c` registers that callback as `dp_register_peer` in `dp_ops_peer`.
+- `dp/wifi3.0/dp_peer.c:dp_register_peer()` obtains the pdev, calls `dp_find_peer_by_addr()` for the supplied MAC, and returns `QDF_STATUS_E_FAULT` if no existing datapath peer is found. If found, it only changes that peer's state to `OL_TXRX_PEER_STATE_CONN` and flushes cached RX packets.
+- No object-manager peer is created by this call; no firmware peer-create command is sent by this call. It is strictly an operation on an already-existing datapath peer.
+
+This resolves the stale-comment question: `cdp_peer_register()` cannot fill the missing creation step. It assumes the datapath peer already exists. The comment is consistent with the older WMA attach architecture but is not evidence that the current monitor lifecycle invokes an equivalent creation helper. The current-source monitor self-peer creation callsite remains unidentified.
+
+**Impact:** monitor RX setup can only register the peer if a prior WMA/CDP path has already created the matching datapath peer. This strengthens the lifecycle asymmetry finding but does not by itself prove monitor RX fails at runtime. For injection, MGMT_TXRX still requires a valid object-manager peer and the corresponding datapath/firmware peer lifecycle; do not add a speculative self-peer creation call until the correct lifecycle point and rollback ordering are established.
