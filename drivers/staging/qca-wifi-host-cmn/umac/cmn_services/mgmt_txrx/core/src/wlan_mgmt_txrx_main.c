@@ -151,8 +151,6 @@ wlan_mgmt_txrx_ctx_get(struct wlan_objmgr_pdev *pdev)
 void wlan_mgmt_txrx_ctx_put(
 			struct mgmt_txrx_priv_pdev_context *mgmt_txrx_pdev_ctx)
 {
-	bool drained = false;
-
 	if (!mgmt_txrx_pdev_ctx)
 		return;
 
@@ -162,13 +160,17 @@ void wlan_mgmt_txrx_ctx_put(
 			      mgmt_txrx_pdev_ctx);
 	} else if (--mgmt_txrx_pdev_ctx->mgmt_desc_pool.active_users == 0 &&
 		   mgmt_txrx_pdev_ctx->mgmt_desc_pool.closing) {
-		drained = true;
+		/*
+		 * Keep the final-user transition and event signal inside
+		 * the pool lock. qdf_event_set() is atomic-context safe
+		 * on this Linux QDF implementation (complete()), and
+		 * teardown must not observe zero users until this signal
+		 * operation has finished. This also prevents a delayed
+		 * signal from an earlier close cycle reaching a later one.
+		 */
+		qdf_event_set(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 	}
 	qdf_spin_unlock_bh(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.desc_pool_lock);
-
-	/* Wake teardown outside the pool lock. */
-	if (drained)
-		qdf_event_set(&mgmt_txrx_pdev_ctx->mgmt_desc_pool.users_drained);
 }
 
 struct mgmt_txrx_priv_pdev_context *
