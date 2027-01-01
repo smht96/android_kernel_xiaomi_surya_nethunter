@@ -484,3 +484,23 @@ Needs build/runtime validation (not authorised in this pass):
 compilation, firmware completion emission for helper submissions
 with normal-pool descriptor IDs, monitor RX non-interference,
 channel-change recreation, SSR recovery on device.
+
+Build validation (2027-01-01, authorised): nethunter_surya_defconfig,
+Clang/LLD 23.1.8, LLVM=1 LLVM_IAS=1. Config invariants verified:
+KSU/SUSFS/RTL8188EU/CAN_SLCAN/CAN_EMS_USB/ANDROID_SIMPLE_LMK/
+QCA_CLD_WLAN =y, zero =m, LOCALVERSION=-Nethunter. Two compile
+errors in helper code found and fixed at root cause:
+qdf_spinlock_create() returns void (wlan_vdev_mlme_main.c), and
+struct vdev_stop_response has no status field
+(wlan_mlme_vdev_mgr_interface.c). Full build then succeeded:
+Image.gz 21M, dtb.img 338K, dtbo.img 252K, kernel string
+4.14.357-Nethunter, helper/inject symbols present in System.map
+(hdd_mon_mgmt_inject_xmit, sme_vdev_create_mgmt_tx_helper,
+wlan_vdev_mgmt_tx_helper_*). Warnings: 4, all pre-existing and
+unrelated (peak_usb varargs, ath6kl parentheses, rtl8188eus
+constant-conversion x2); none in changed files. AnyKernel3 zip
+surya_nethunter_20270101-hidden-sta.zip sha256
+0dd086fd3828e3ab8ac95334e9dc1829c129ad5ea6a9b9474251cc8cac6fe13f.
+No flash or device TX test performed. Remaining runtime gates:
+firmware completion emission for helper submissions, monitor RX
+non-interference, channel-change recreation, SSR on device.
