@@ -401,3 +401,42 @@ Remaining unverified (requires authorized build/device test):
 compilation, firmware completion emission for helper-vdev
 submissions with normal-pool descriptor IDs, RX non-interference,
 channel-change recreation, SSR/unload ordering.
+
+### Audit pass 2027-01-01 (compile-risk + lifecycle integration)
+
+Fixed:
+- HDD inject module compiled unconditionally but SME helper symbols
+  are `FEATURE_MONITOR_MODE_SUPPORT`-guarded: module body now guarded.
+- `ndo_start_xmit` slept (mutex + helper create/start waits, GFP_KERNEL
+  ctx): now trylock + ready-fast-path only, helper creation scheduled
+  to workqueue (early frames dropped), ctx allocated `GFP_ATOMIC`,
+  counters atomic64, frame length capped, monitor self-peer verified
+  to belong to the adapter vdev, destroy path uses stored mac_handle
+  instead of dereferencing a possibly-freed adapter.
+- Firmware self-peer was missing: STA helper only got an objmgr peer
+  (`wma_vdev_self_peer_create` STA branch) and never associates, so no
+  firmware PEER_CREATE ever ran. Helper now creates/removes the
+  firmware self-peer exactly like monitor/OCB, including sync-delete
+  detach deferral in `wma_vdev_detach`.
+- Deferred teardown (completions outstanding) left a closing helper
+  that TX treated as ready and never retried delete: admission now
+  closed via `teardown_pending`, delete retried from delayed work.
+
+Verified already correct / not applicable, with evidence:
+- Marker `WLAN_VDEV_C_MGMT_TX_HELPER` in create params, checked before
+  MLME ops registration; dedicated helper ops; PMO suspend/resume and
+  CSR roam/session iteration already exclude the helper.
+- Policy-manager tracks registered connections only; helper never
+  registers one. Scan/serialization commands are per-adapter/per-vdev
+  requests; helper has no adapter and receives only its own MLME
+  start/stop. No exclusion needed there.
+- Channel change: helper freq mismatch triggers destroy+recreate on
+  next TX (frames dropped while recreating); deferred destroy returns
+  busy rather than submitting on the wrong channel.
+
+Remaining blockers: authorized build (compilation unverified),
+firmware completion emission for helper submissions with normal-pool
+descriptor IDs, SSR firmware-restart invalidation of helper state
+(host helper survives, firmware vdev does not; teardown defers safely
+but TX will not recover until monitor stop/reopen), RX
+non-interference. No build/flash/TX test performed.
