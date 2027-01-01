@@ -139,6 +139,7 @@
 #include "wlan_reg_ucfg_api.h"
 #include "wlan_dfs_ucfg_api.h"
 #include "wlan_hdd_rx_monitor.h"
+#include "wlan_hdd_mgmt_inject.h"
 #include "sme_power_save_api.h"
 #include "enet.h"
 #include <cdp_txrx_cmn_struct.h>
@@ -4157,6 +4158,9 @@ static int __hdd_stop(struct net_device *dev)
 	if (wlan_hdd_is_session_type_monitor(adapter->device_mode))
 		hdd_reset_pktcapture_cb(OL_TXRX_PDEV_ID);
 
+	if (adapter->device_mode == QDF_MONITOR_MODE)
+		hdd_mon_mgmt_inject_teardown(adapter);
+
 	/*
 	 * NAN data interface is different in some sense. The traffic on NDI is
 	 * bursty in nature and depends on the need to transfer. The service
@@ -4862,6 +4866,7 @@ static const struct net_device_ops wlan_drv_ops = {
 static const struct net_device_ops wlan_mon_drv_ops = {
 	.ndo_open = hdd_mon_open,
 	.ndo_stop = hdd_stop,
+	.ndo_start_xmit = hdd_mon_mgmt_inject_xmit,
 	.ndo_get_stats = hdd_get_stats,
 };
 

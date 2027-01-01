@@ -369,3 +369,35 @@ Start by reading this document, then inspect the live target branch and the Pixe
 - `drivers/staging/qcacld-3.0/configs/default_defconfig`
 
 Then compare those exact paths with this branch and implement the next missing piece. Do not end the session after writing the comparison.
+
+## 11. Progress note (2027-01-01, implementation session)
+
+Reference inspection: `dr1408/kernel_xiaomi_surya_16` (default branch
+head `8a12576` at inspection) contains the candidate lineage
+(`wlan_hdd_frame_inject*.c`, `wma_frame_inject.c`, test/integration
+files) — raw-WMI hidden STA helper with custom descriptor IDs and a
+timeout reaper. That ownership model remains rejected (Section 6);
+the reference proves firmware acceptance of the hidden-STA concept
+on surya, not safety of its lifecycle.
+
+Decision: keep this branch's object-manager helper (54 commits over
+baseline: create-params marker, dedicated MLME ops, START parking,
+CONNECTION_FAIL shutdown, TX admission accounting) and add the
+missing HDD monitor TX path on top of the normal MGMT_TXRX pool:
+
+- `core/hdd/src/wlan_hdd_mgmt_inject.c` / `inc/wlan_hdd_mgmt_inject.h`:
+  radiotap+management validation, lazy helper create/start on first
+  TX (recreated on monitor channel change), monitor self-peer owns
+  the MGMT_TXRX descriptor, `wmi_mgmt_params.vdev_id` = helper,
+  OTA completion frees nbuf and retires helper TX accounting,
+  in-flight cap 16, no timer-based freeing.
+- `wlan_mon_drv_ops.ndo_start_xmit` wired; helper teardown hooked
+  into `__hdd_stop()` for monitor adapters.
+- Kbuild: `wlan_hdd_mgmt_inject.o` in HDD_OBJS (monitor support is
+  already `CONFIG_FEATURE_MONITOR_MODE_SUPPORT := y` in
+  default_defconfig).
+
+Remaining unverified (requires authorized build/device test):
+compilation, firmware completion emission for helper-vdev
+submissions with normal-pool descriptor IDs, RX non-interference,
+channel-change recreation, SSR/unload ordering.
