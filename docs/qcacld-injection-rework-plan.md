@@ -1496,3 +1496,17 @@ The legacy management-send path consults the shared `ota_ack_cb` to decide wheth
 The callback setter is exposed in the OL ops table and wrapped by `cdp_mgmt_tx_cb_set()`. Repository code search did not return any call sites for `cdp_mgmt_tx_cb_set`, `ol_txrx_mgmt_tx_cb_set`, `txrx_mgmt_tx_cb_set`, `ota_ack_cb`, or `tx_mgmt_cb`. This is not sufficient proof that no call site exists: the available code-search index may be incomplete. Registration and teardown ownership therefore remain unresolved. Do not conclude that the callback is unused or safe to claim until a repository-wide source search or direct call-site trace confirms it.
 
 **Audit consequence:** the legacy callback route is not currently an approved injection design. Continue tracing registration and teardown, and separately verify whether ordinary management TX requests target completion and who owns the nbuf on each completion/error path. No kernel source changes are authorized by this finding.
+
+
+## Stage 1 follow-up — WMI management-TX DMA ownership contract (2027-01-01)
+
+The baseline WMI implementation confirms the ownership boundary for the candidate's direct WMI submission:
+
+- `wmi_mgmt_unified_cmd_send()` is a thin dispatch to the registered `send_mgmt_cmd` operation. In the non-`CONFIG_HL_SUPPORT` TLV implementation, `send_mgmt_cmd_tlv()` maps `param->tx_frame` with `qdf_nbuf_map_single(..., QDF_DMA_TO_DEVICE)`, writes that DMA address into the WMI command, and calls `wmi_unified_cmd_send()`.
+- On a synchronous failure after mapping, the TLV function unmaps `param->tx_frame` and frees the separate WMI command buffer. On success, it returns without unmapping the frame. The frame therefore remains mapped for asynchronous target access; success is command-transport acceptance, not firmware TX completion.
+- `wmi_unified_cmd_send_fl()` submits the separate WMI command buffer through `htc_send_pkt()`. It returns success after HTC accepts the command packet, not after the firmware has completed the management-frame transmission.
+- The normal WMA completion path, `wma_process_mgmt_tx_completion()`, retrieves the original nbuf from the MGMT_TXRX descriptor, unmaps it in the non-HL build, and then calls `mgmt_txrx_tx_completion_handler()` to invoke callbacks and retire the descriptor. That is the established lifetime chain the candidate bypasses.
+- The candidate's direct WMI injection path does not allocate a MGMT_TXRX descriptor and instead retains the mapped nbuf in its custom debug cache. Its cache/reaper/slot-reuse code therefore assumes responsibility for the exact asynchronous DMA lifetime normally owned by MGMT_TXRX. The already-identified fast-completion race, unsynchronized cache access, and timeout-based free are consequently critical ownership defects, not merely logging/cache bugs.
+- The `CONFIG_HL_SUPPORT` branch differs: it copies frame bytes into the WMI command and does not map `tx_frame` in this function. The exact target build's HL selection must be checked before applying the non-HL DMA details to a compiled image; the source-level candidate must nevertheless provide a correct ownership model for the active configuration.
+
+**Decision:** do not use the return from `wmi_mgmt_unified_cmd_send()` as a completion signal and do not free/unmap the candidate nbuf on send return. The custom injection route remains rejected until it has a real completion/cancellation/quiescence contract and a synchronized single-owner state machine. No kernel source files or device settings were changed.
