@@ -130,8 +130,14 @@ void wlan_vdev_mgmt_tx_helper_tx_complete(struct wlan_objmgr_vdev *vdev)
 	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
 		return;
 
+	/*
+	 * Serialize the zero transition with TX admission. Otherwise a new TX
+	 * could reset the idle event between dec-to-zero and event_set().
+	 */
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	if (qdf_atomic_dec_and_test(&vdev_mlme->mgmt_tx_helper_inflight))
 		qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 }
 
 void wlan_vdev_mgmt_tx_helper_mark_ready(struct wlan_objmgr_vdev *vdev)
@@ -279,6 +285,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
 		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms)
 {
 	struct vdev_mlme_obj *vdev_mlme;
+	QDF_STATUS status;
 
 	if (!wlan_vdev_is_mgmt_tx_helper(vdev))
 		return QDF_STATUS_E_INVAL;
