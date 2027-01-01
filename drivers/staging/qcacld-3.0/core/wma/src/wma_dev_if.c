@@ -1289,6 +1289,34 @@ QDF_STATUS wma_vdev_start_resp_handler(struct vdev_mlme_obj *vdev_mlme,
 			return QDF_STATUS_E_INVAL;
 		helper_mlme->mgmt.generic.tx_pwrlimit =
 			rsp->max_allowed_tx_power;
+
+		/* Keep the helper's firmware rate policy aligned with its STA VDEV. */
+		if (QDF_IS_STATUS_SUCCESS(rsp->status) &&
+		    (ratemask_cfg->type > WLAN_MLME_RATEMASK_TYPE_NO_MASK) &&
+		    (ratemask_cfg->type < WLAN_MLME_RATEMASK_TYPE_MAX)) {
+			struct wmi_unified *wmi_handle = wma->wmi_handle;
+
+			if (wmi_handle) {
+				rparams.vdev_id = rsp->vdev_id;
+				status = wma_get_ratemask_type(ratemask_cfg->type,
+							       &rparams.type);
+				if (QDF_IS_STATUS_SUCCESS(status)) {
+					rparams.lower32 = ratemask_cfg->lower32;
+					rparams.higher32 = ratemask_cfg->higher32;
+					rparams.lower32_2 = ratemask_cfg->lower32_2;
+					rparams.higher32_2 = ratemask_cfg->higher32_2;
+					status = wmi_unified_vdev_config_ratemask_cmd_send(
+						wmi_handle, &rparams);
+					if (QDF_IS_STATUS_ERROR(status))
+						wma_err(FL("failed to send helper ratemask"));
+				} else {
+					wma_err(FL("unable to map helper ratemask"));
+				}
+			} else {
+				wma_err(FL("wmi_handle is null for helper ratemask"));
+			}
+		}
+
 		event = QDF_IS_STATUS_SUCCESS(rsp->status) ?
 			WLAN_VDEV_SM_EV_START_RESP :
 			WLAN_VDEV_SM_EV_START_REQ_FAIL;
