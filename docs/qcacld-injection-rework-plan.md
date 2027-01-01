@@ -1162,7 +1162,7 @@ The branch's actual `drivers/staging/qcacld-3.0/Kbuild` manifest was checked to 
 
 This confirms that the WMA self-peer constructor and MLME wrapper examined above are part of the normal qcacld module build, rather than dead files excluded by Kbuild. It does **not** establish that a caller exists, nor does it prove which optional feature branches are enabled in the exact installed device build. The earlier GitHub code-search response remains incomplete, so a repository-wide negative call-site claim is still not justified.
 
-**Assessment unchanged:** monitor self-peer creation is still not demonstrated in the visible monitor lifecycle, while teardown expects it. The next source boundary to check is the common vdev-manager state-machine and any target-interface callback that could indirectly invoke the wrapper. Do not add a creation call until that route and firmware peer-map readiness are established.
+**Superseded by the later SME call-site discovery:** this assessment was incomplete because `core/sme/src/common/sme_api.c:sme_vdev_create()` was not included in the earlier call-site search. That function explicitly invokes `mlme_vdev_self_peer_create(vdev)` after WMA post-create setup and CSR session setup. See the correction section at the end of this document.
 
 No kernel source or device settings changed.
 
@@ -1176,7 +1176,7 @@ The common host vdev-manager sources were checked at their actual repository pat
 - `dispatcher/src/wlan_vdev_mgr_tgt_if_rx_api.c`: registered target response handlers cover vdev start, stop, delete and peer-delete-all. There is no vdev-create response callback in this dispatcher that creates a self-peer. The create send is treated as a synchronous command submission followed by CDP vdev attach.
 - `core/src/vdev_mlme_sm.c`: searched for self-peer and peer-create calls; none found.
 
-This closes the common vdev-manager state-machine/target-response route examined for an indirect self-peer creation call. Combined with the previously audited monitor MLME operations, WMA post-create setup and target vdev-create send, no creation call has been identified in the inspected normal lifecycle.
+This closes only the common vdev-manager state-machine/target-response route. It does not close the SME orchestration layer: `sme_vdev_create()` explicitly calls `mlme_vdev_self_peer_create()` after the generic vdev object/WMA/CSR setup. The later audit found that call and supersedes the negative lifecycle conclusion below.
 
 **Important scope limit:** this is still a source-path audit, not proof that the running firmware never creates an implicit peer or that no out-of-tree/vendor integration exists. The next decisive evidence would be a safe runtime observation of monitor-vdev peer state, or a complete call-site index from a local source checkout. Do not activate monitor mode on the user's daily device solely for this test without explicit approval. Do not add a speculative call to `wma_vdev_self_peer_create()`.
 
@@ -1192,7 +1192,7 @@ The target-interface implementation was traced beyond the common vdev-manager wr
 - The TLV implementation `send_vdev_create_cmd_tlv()` encodes vdev ID, type, subtype, flags, stream parameters and MAC address, then sends `WMI_VDEV_CREATE_CMDID`. It contains no peer-create operation.
 - Peer creation is a separate WMI operation (`send_peer_create_cmd`), not part of this vdev-create encoder.
 
-This rules out implicit peer creation by the inspected normal host target-interface/WMI vdev-create path. It does not prove that no firmware-internal behavior or other source callsite exists anywhere in the repository. The lifecycle asymmetry remains: monitor teardown explicitly expects a self-peer, but the audited normal create chain has no corresponding peer-create step.
+This rules out implicit peer creation by the inspected normal host target-interface/WMI vdev-create path. It does not prove that no firmware-internal behavior or other source callsite exists anywhere in the repository. The target vdev-create WMI command itself does not create a peer. However, the higher-level SME create orchestration separately creates the required self-peer after the vdev and CSR setup. The complete lifecycle therefore has a distinct host-side peer-create step.
 
 Next: complete a scoped repository-wide callsite inventory for the self-peer and peer-create entry points, including target-interface and legacy WMA/MLME paths. Do not add a speculative call to `wma_vdev_self_peer_create()`; any lifecycle repair still requires a verified creation boundary, peer-map readiness/error handling, and symmetric rollback/teardown. No kernel source files or device settings were changed.
 
@@ -1202,7 +1202,7 @@ Next: complete a scoped repository-wide callsite inventory for the self-peer and
 A source inventory was performed over the WMA implementation files and MLME core/API files identified from the repository tree:
 
 - In the inspected WMA files, the only additional direct `wma_create_peer()` call found outside its implementation was in `wma_nan_datapath.c:wma_add_sta_ndi_mode()`. It creates a `WMI_PEER_TYPE_NAN_DATA` peer for a NAN data interface, verifies the datapath peer exists, and rolls it back on failure. This is not a monitor-vdev lifecycle path.
-- `wlan_mlme_vdev_mgr_interface.c` contains the `mlme_vdev_self_peer_create()` wrapper and its delegation to `wma_vdev_self_peer_create()`; no callsite was found in the inspected MLME core/API files.
+- `wlan_mlme_vdev_mgr_interface.c` contains the `mlme_vdev_self_peer_create()` wrapper and its delegation to `wma_vdev_self_peer_create()`. The callsite is in `core/sme/src/common/sme_api.c:sme_vdev_create()`, which was not part of that earlier inventory.
 - Other inspected WMA source files (legacy, features, utils, data, scan/roam) contained no direct references to the self-peer helper or peer-create entry points.
 - The target vdev-manager TX/RX implementation was separately inspected; its create operation sends only the vdev-create WMI command and has no peer-create call.
 
@@ -1214,12 +1214,12 @@ Scope limitation: this is a scoped callsite inventory, not a proof that no calls
 A broader source sweep was completed over the enumerated C sources in these relevant areas: MAC/PE (46 files), HDD (77 files), datapath Wi-Fi 3.0 (17 files), and target-interface DP/MLME (5 files). The sweep searched for the self-peer wrappers, `wma_create_peer()`, CDP peer creation, and WMI peer-create entry points.
 
 Findings:
-- No direct call to `mlme_vdev_self_peer_create()`, `wma_vdev_self_peer_create()`, or `wma_create_peer()` was found in the enumerated MAC/PE, HDD, datapath or target-interface source files.
+- No direct call to the self-peer wrappers was found in the enumerated MAC/PE, HDD, datapath or target-interface source files. That scoped result omitted the SME orchestration file, where the actual call resides.
 - The only HDD hit was a comment in `wlan_hdd_tx_rx.c:hdd_set_mon_rx_cb()` saying the monitor peer “is created wma_vdev_attach->wma_create_peer”. The function then calls `cdp_peer_register()`; earlier DP tracing established that this registers an already-existing datapath peer and does not create one. The comment therefore documents the expected legacy lifecycle, not a creation operation in this function.
 - No peer-create call was found in the enumerated target-interface DP/MLME files.
 - Datapath's explicit peer-construction functions remain available, but the previously audited monitor vdev attach path skips the ordinary STA-only automatic peer creation. Explicit WMA peer creation remains the coordinated route that creates object-manager, datapath and firmware peer state.
 
-Scope limitation: this sweep covered the enumerated relevant C-source groups, not every C/C++/generated file in the full kernel repository; the recursive Git tree response was marked truncated. This is strong scoped evidence of a missing monitor self-peer creation call in the active host lifecycle paths examined, not an absolute repository-wide proof. The HDD comment may be stale after the architecture transition. Do not insert a speculative peer-create call yet: exact ordering relative to vdev registration, firmware peer-map readiness, duplicate MAC handling, monitor RX registration, rollback and detach still needs to be established.
+Scope limitation: this sweep covered the enumerated relevant C-source groups, not every C/C++/generated file in the full kernel repository; the recursive Git tree response was marked truncated. This was not evidence of a missing creation call in the complete host lifecycle: the SME orchestration path was omitted from the sweep and contains the explicit call. The scoped negative result remains valid only for the listed source groups. The HDD comment may be stale after the architecture transition. Do not insert a speculative peer-create call yet: exact ordering relative to vdev registration, firmware peer-map readiness, duplicate MAC handling, monitor RX registration, rollback and detach still needs to be established.
 
 No kernel source files or device settings were changed.
 
@@ -1228,7 +1228,7 @@ No kernel source files or device settings were changed.
 
 The complete `wma_dev_if.c` direct-call inventory was rechecked to avoid overlooking indirect-looking creation paths. The direct `wma_create_peer()` sites are:
 
-- `wma_vdev_self_peer_create()`: creates the vdev's own MAC only when `wma_vdev_uses_self_peer()` selects that vdev type/subtype. It is the intended monitor self-peer helper, but the scoped source sweep found no caller of the wrapper.
+- `wma_vdev_self_peer_create()`: creates the vdev's own MAC only when `wma_vdev_uses_self_peer()` selects that vdev type/subtype. It is called through `mlme_vdev_self_peer_create()` from `sme_vdev_create()`; this callsite was missed in the earlier sweep.
 - `wma_pre_vdev_start_setup()`: creates the BSS/self peer for ordinary BSS startup (uses the vdev MAC, except NDI/IBSS where it uses the configured BSSID). The already-traced monitor MLME start path uses `lim_mon_mlme_vdev_start_send()` and does not call this setup helper; it sends the monitor channel-switch request instead.
 - `wma_add_sta()`: creates a peer for an incoming UMAC add-STA request whose type is `STA_ENTRY_PEER`; the `STA_ENTRY_SELF` request is explicitly ignored.
 - `wma_add_tdls_sta()`: creates a TDLS peer.
@@ -1238,3 +1238,37 @@ The complete `wma_dev_if.c` direct-call inventory was rechecked to avoid overloo
 The current `wma_dev_if.c` has no `wma_vdev_attach()` function, despite the stale HDD comment referring to the legacy `wma_vdev_attach()->wma_create_peer()` route. This is consistent with the architecture-transition finding: the helper survived, but the old attach-time call site did not survive in the current implementation. No identified direct WMA peer-create caller is a replacement monitor self-peer creation route.
 
 This still does not justify adding the helper at an arbitrary point. The correct lifecycle hook and firmware-map readiness/error semantics must be established before any source repair. No kernel source files or device settings were changed.
+
+
+## Stage 1 correction — SME orchestration does create the monitor self-peer (2027-01-01)
+
+**This section supersedes the earlier conclusion that the current source lacks a monitor self-peer creation call.** The previous searches covered WMA, MLME wrapper definitions, HDD, MAC/PE, datapath and target-interface code, but missed the higher-level SME orchestration file.
+
+The actual call is in `drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c:sme_vdev_create()`:
+
+1. `wlan_objmgr_vdev_obj_create()` creates the object-manager vdev.
+2. `wma_post_vdev_create_setup(vdev)` attaches/records the WMA vdev and configures its post-create state.
+3. `csr_setup_vdev_session(vdev_mlme)` initializes the CSR session.
+4. `mlme_vdev_self_peer_create(vdev)` obtains the vdev MLME component object and delegates to `wma_vdev_self_peer_create(vdev_mlme)`.
+5. `wma_vdev_self_peer_create()` checks `wma_vdev_uses_self_peer(type, subtype)`; that helper explicitly returns true for `WMI_VDEV_TYPE_MONITOR` and OCB. It then calls `wma_create_peer()` using the vdev's own MAC and vdev ID.
+
+This is the intended monitor self-peer creation path. The generic target vdev-create WMI command does not create the peer; SME performs a separate host-coordinated peer creation after WMA/CSR setup. The previous claim that the helper was orphaned or that the lifecycle creation call was lost is withdrawn.
+
+### Creation readiness and rollback findings
+
+- `wma_create_peer()` increments the WMA per-vdev peer count, creates the object-manager peer, creates the datapath peer with `cdp_peer_create()`, then sends `WMI_PEER_CREATE`. After successful command submission it calls `cdp_peer_setup()` and returns success.
+- The function does **not** wait for the asynchronous HTT peer-map event. Its success means host peer objects were created and the WMI peer-create command was accepted for submission; it is not proof that firmware peer-ID mapping has completed. The previously audited `fw_create_pending` flag is cleared by the peer-map path but no waiter/completion is exposed there.
+- If `wma_create_peer()` returns an error, `sme_vdev_create()` rolls back CSR setup via `csr_cleanup_vdev_session()`, then calls `wma_cleanup_vdev()`, deletes the vdev object and releases the SME reference.
+- Most early `wma_create_peer()` failures clean up the peer objects and decrement `peer_count` internally. One exceptional path deserves separate review: after WMI peer-create succeeds and `cdp_peer_setup()` runs, a NULL result from `cdp_get_vdev_mac_addr()` returns `QDF_STATUS_E_FAULT` directly without the common rollback label. The SME rollback then calls `wma_cleanup_vdev()`, which detaches the CDP vdev and releases its WMA reference but does not itself remove the just-created peer. This is a potential peer/peer_count leak if that supposedly unavailable vdev-MAC condition occurs.
+- On normal deletion, WMA detach calls `wma_vdev_self_peer_delete()` for monitor vdevs, which calls `wma_remove_peer()` on the same self MAC. Creation and deletion are therefore paired at the expected high level.
+
+### Revised investigation target
+
+Do not add a second self-peer creation call. The relevant remaining questions for injection are now:
+
+1. Does the monitor self-peer's asynchronous firmware peer-map complete before any path that attempts TX?
+2. Is the existing `MGMT_TXRX` management-frame submission path valid for this monitor peer and target firmware, or is monitor-mode TX explicitly unsupported by this datapath/firmware combination?
+3. Can a safe readiness signal be exposed without polling or changing unrelated monitor lifecycle behavior?
+4. Can the exceptional post-WMI error path in `wma_create_peer()` be fixed independently with a proper rollback, if its failure condition is genuinely reachable?
+
+The next source check should trace monitor self-peer creation through datapath peer-map and the first monitor RX/TX consumers, with no speculative lifecycle changes. No kernel source files or device settings were changed.
