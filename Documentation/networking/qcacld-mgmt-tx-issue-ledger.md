@@ -1,6 +1,8 @@
 # QCACLD management-TX issue ledger
 
-Branch `qcacld-hidden-sta-implementation`. Status meanings: **fixed-source** =
+Branches `qcacld-hidden-sta-implementation`, then
+`qcacld-hidden-sta-hardening-2` (Group A entries H7-H9, M14-M15).
+Status meanings: **fixed-source** =
 fix committed and source-reviewed, not build/runtime validated; **blocked** =
 needs platform guarantee or invasive contract change; **suspected** = mechanism
 shown, reachability not proven. No issue is "validated" until a build and
@@ -19,6 +21,9 @@ and retained, descriptor IDs quarantined; no timeout reaper anywhere.
 | H4 | High | Helper vdev never objmgr-deleted; leak per cycle (sme_api.c:sme_vdev_delete_mgmt_tx_helper) | Async CSR post only, no obj_delete, wrong callback | fixed-source | 44fba780b→6f0aa28f9 (own completion cb, wait, obj_delete, E_PENDING contract) |
 | H5 | High | SME delete retry double-releases create ref | Unconditional release + HDD retry | fixed-source | 44fba780b→6f0aa28f9 (delete_attempted, non-retryable status) |
 | H6 | High | Teardown only on ndo_stop; delete/unload bypass (wlan_hdd_main.c) | Dangling pending_adapter, live delayed work | fixed-source | 44fba780b→6f0aa28f9 (cleanup-path teardown, netdev holds, validation) |
+| H7 | High | Teardown flag cleared by first concurrent closer (wlan_mgmt_txrx_main.c:pool_close_complete) | Second closer still synthetically retiring while reopen re-admits users; detach pin also cleared by close_complete | fixed-source | 2f23268b9→7a0fbdf6d (teardown_refs count, separate never-cleared detached flag, reopen/admission refuse on either) |
+| H8 | High | Submit-failure retirement unguarded (wlan_mgmt_txrx_utils_api.c:mgmt_frame_tx, desc_put) | FW completion claims during send; submitter desc_put frees COMPLETING/reallocated slot, double peer-release, error return makes helper/P2P/WMA free nbuf/context the claim winner also frees | fixed-source | 2f23268b9→7a0fbdf6d (desc_put_submitting state+submit_seq arbitration; claimed case returns success-equivalent, ownership with claim winner) |
+| H9 | High | Duplicate/late FW completion exactly-once contract (desc-ID-only completion, no generation) | Second completion for a retired+reallocated ID claims an unrelated frame; send-failure with no claim during send likewise assumes no later completion for that ID | blocked (assumption: FW completes each accepted descriptor exactly once and never completes a synchronously failed send; no host-side generation exists to distinguish, quarantine-every-retire would exhaust the pool) | — |
 | M1 | Medium | Quarantine bitmap 64-bit vs overridable MGMT_DESC_POOL_MAX (Kbuild ?=64) | IDs ≥64 silently unquarantined if config raised | fixed-source | 7cbe50b8e→6062fa30f (DECLARE_BITMAP sized, fail-safe OOR) |
 | M2 | Medium | Pool deinit leaks ACTIVE/COMPLETING without quarantining IDs | Recreated pool reissues ID, stale completion claims new frame | fixed-source | 7cbe50b8e→6062fa30f |
 | M3 | Medium | Snapshot lacks desc_id; retire trusts caller ID | Mismatched retire frees another frame's descriptor | fixed-source | 7cbe50b8e→6062fa30f |
@@ -32,6 +37,8 @@ and retained, descriptor IDs quarantined; no timeout reaper anywhere.
 | M11 | Medium | HTC async flush/cancel: no FW completion, descriptor wedges (htc_send.c, wmi_htc_tx_complete ignores Status) | Inflight never retires until pdev close synthetic retire | blocked (needs HTC/WMI contract change; sync case unreachable, WMI EpSendFull=NULL) | — |
 | M12 | Medium | xmit holds mutex across submit; softirq context unproven | Sleep-in-atomic risk | suspected | — (needs context proof or spinlock snapshot refactor) |
 | M13 | Medium | SSR invalidate clears pointers, admission not closed on helper | TX/work races generic shutdown | suspected, partially mitigated (target-ready gate, cleanup teardown) | 44fba780b→6f0aa28f9 partial |
+| M14 | Medium | desc_get corruption quarantine skips wakelock release (wlan_mgmt_txrx_main.c:desc_get) | Last outstanding descriptor quarantined there leaks runtime-PM prevent-suspend/wakelock transition | fixed-source | 2f23268b9→7a0fbdf6d (shared transition-release helper used by desc_put, desc_put_submitting, desc_get corruption) |
+| M15 | Medium | Retire-callback contract undocumented (tgt/lmac retire APIs, snapshot) | Callback calling pdev_close/deinit waits on its own active_users/teardown reference (deadlock) or frees pool under retire | fixed-source | 2f23268b9→7a0fbdf6d (contract documented at snapshot struct, tgt_api.h, lmac_if_api.h; no callback audited doing this) |
 | L1 | Low | lmac get_peer doc omits ref ownership; rx handler null checks; register_rx_cb frm_type OOB | Future-caller leak/crash | fixed-source | 7cbe50b8e→6062fa30f |
 | L2 | Low | Ack handler null deref; mgmt_params.vdev_id pktlog-gated | Crash / vdev_id=0 retire | fixed-source | 626cc378a→32ed504aa |
 | L3 | Low | Counters incomplete, per-frame error log | Log spam under flood | fixed-source | 44fba780b→6f0aa28f9 |
@@ -54,3 +61,13 @@ and no DMA fence exists in the SNOC/ICNSS shutdown chain.
 WMA/HIF), fixes source-reviewed, `git diff --check` clean. Kernel build
 explicitly NOT run this pass (user instruction); previous build at
 15f918e03 does not cover these changes. Runtime/DMA properties unverified.
+
+Group A pass (hardening-2): H7/H8/M14/M15 fixed-source as above, H9
+recorded blocked/assumption. Caller error contracts audited for the
+H8 success-equivalent return: helper (tx_ctx/reservation/vdev ref),
+P2P (nbuf free on error; ack/no-ack success handling), WMA data path
+(nbuf free on error; no download-wait on WMI path) and HDD injection
+(nbuf/inflight on helper error) all treat success as
+completion-owns-buffer, which is the claimed case. `git diff --check`
+clean, checkpatch 0 errors/0 warnings (10 CHECKs matching existing
+file conventions). No build/flash/TX run; not validated.
