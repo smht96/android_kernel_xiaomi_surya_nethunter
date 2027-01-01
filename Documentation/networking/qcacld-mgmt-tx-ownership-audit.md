@@ -59,49 +59,73 @@ calls `hif_reset_soc()`, `wma_wmi_stop()`, `htc_stop()`.
 does pdev close synthetically retire outstanding descriptors.
 Proven ordering.
 
-## DMA quiescence verdict: intended, not proven
+## DMA quiescence verdict: no reset fence on surya at all
 
-`hif_reset_soc()` on SNOC is `hif_ahb_device_reset()`
-(`hif/src/snoc/if_ahb_reset.c:292`): requests WCSS halt, waits
-for halt-ack, asserts wifi-core/radio/CPU resets. That is the
-intended fence. It is not a proven guarantee:
+Correction of an earlier draft claim: surya selects SNOC, not
+AHB. `CONFIG_HIF_SNOC=y` in `configs/default_defconfig` compiles
+`multibus_snoc.o` (qcacld Kbuild), and
+`hif_initialize_snoc_ops()` (`hif/src/dispatcher/multibus_snoc.c:38`)
+registers `hif_reset_soc = hif_dummy_reset_soc`, an empty function
+(`hif/src/dispatcher/dummy.c:47`). The AHB reset implementation
+(`hif_ahb_device_reset()`) is registered only for
+`QDF_BUS_TYPE_AHB` and is not the surya path. Therefore
+`cds_post_disable()` on surya suspends the target (unless
+recovering), disables interrupts, and stops WMI/HTC, but asserts
+no radio reset. There is no source-proven DMA fence before
+pdev-close synthetic retirement. ICNSS power-off
+(`pld_power_off`) happens after `dispatcher_pdev_close()` in
+`wlan_hdd_close()` and only on idle stop, so it cannot fence
+this retirement either.
 
-- Halt-ack wait can time out silently; reset proceeds anyway.
-- Ioremap or reset-control failures return early with no reset
-  asserted; the function returns void, so callers cannot tell.
-- Wifi-core cold reset is de-asserted before return; radio/CPU
-  resets remain asserted. Whether copy-engine DMA is fully
-  fenced in that state is not documented in source.
-- In SSR, suspend is skipped and firmware state is by definition
-  abnormal; reset is still attempted.
+## Completion arbitration (single winner)
 
-Assumed, not proven: target cannot DMA after this sequence.
+Descriptor claim (`wlan_mgmt_txrx_desc_claim()`) runs under
+`desc_pool_lock`: only an in-use, unclaimed descriptor can be
+claimed; the winner snapshots callbacks/context/peer/nbuf and
+executes callbacks outside the lock. WMA claims before unmapping.
+
+- Firmware-first: WMA claim succeeds, unmaps, retires; pdev-close
+  claim then fails and touches nothing.
+- Pdev-close-first: synthetic claim succeeds, ID quarantined,
+  buffer orphan-retained; late firmware completion claim fails
+  in WMA before any unmap or context access.
+- Descriptor IDs retired synthetically are quarantined in a
+  persistent bitmap and excluded from every later pool
+  initialisation, because a stale completion carries only the
+  numeric ID. Wedged cycles consume IDs permanently (pool 64);
+  this is deliberate, logged, and preferable to misattributed
+  completion. No generation value exists in the firmware event
+  to check instead.
+
+Helper completion context fields are all explicitly initialised
+including `orphan_buf=false`; the flag is set only by the claim
+winner, so no unsynchronised access remains. Synthetic caller
+notification is `(NULL, true)`: the sole caller callback
+(`hdd_mgmt_inject_download_cb`) frees NULL safely, decrements
+in-flight accounting, and counts it as non-OK. Verified.
 
 ## Correction implemented
 
-Outstanding nbufs at pdev close are now orphan-retained: buffer
-and DMA mapping are kept, never unmapped, freed, or reused
-(`mgmt_txrx_orphan_nbuf()` in `wlan_mgmt_txrx_utils_api.c`).
-Descriptor, peer reference, helper vdev reference, in-flight
-reservation and caller accounting still retire exactly once via
-the canonical completion callback, which receives an orphan flag
-and notifies the caller with a NULL buffer for accounting only.
-No timeout, sleep, or unmap is used as a DMA fence. Cost: a
-bounded leak (pool size per close cycle) only when descriptors
-are still outstanding at pdev close, which is already abnormal
-because helper teardown waits for real completions first and
-defers deletion otherwise.
+Outstanding nbufs at pdev close are orphan-retained: buffer and
+DMA mapping kept, never unmapped, freed, or reused
+(`mgmt_txrx_orphan_nbuf()`). Descriptor, peer reference, helper
+vdev reference, in-flight reservation and caller accounting
+retire exactly once through the canonical callback. No timeout,
+sleep, or unmap is used as a DMA fence.
+
+Orphan policy: permanent retention. Orphans are never freed or
+unmapped until a real DMA-quiescence guarantee exists; none is
+currently proven, so in practice they accumulate for the life of
+the boot, bounded by pool size per wedged close cycle and logged
+at error level with a running count. Normal teardown waits for
+real completions and defers helper deletion, so orphans should
+only occur when firmware is wedged or reset.
 
 ## Remaining risks
 
-- Orphan count grows across repeated wedged close cycles; logged
-  at error level per buffer.
-- Late real completion after synthetic retirement is rejected by
-  the descriptor `in_use` guard, but descriptor IDs are reused
-  after reinit; a pre-reset completion delivered post-reinit
-  could retire an unrelated descriptor. No source evidence this
-  can happen (ISR off, HTC stopped/destroyed, target reset);
-  firmware behaviour unverified.
+- Quarantine/orphan accumulation across repeated wedged cycles;
+  eventually descriptor pool exhaustion is possible. Accepted
+  over use-after-free; visible in logs.
 - Firmware completion emission for helper submissions, monitor
   RX non-interference, channel-change and SSR behaviour remain
   runtime gates requiring device authorisation.
