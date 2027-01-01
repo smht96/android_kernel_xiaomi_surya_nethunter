@@ -1461,9 +1461,10 @@ Inspection of `core/dp/txrx/ol_tx.c` and `core/dp/txrx/ol_tx_send.c` narrows the
 No source code or device configuration was changed.
 
 
-## Runtime build provenance checkpoint (2027-01-01)
 
-The installed device kernel was checked against the available source branches and GitHub Actions build record.
+## Runtime kernel provenance checkpoint (2027-01-01)
+
+The installed device kernel was checked for the candidate injection functions and compared with the available recorded CI artifact. The candidate patch's presence on the `Test` branch is only a file-sharing/retrieval location; that branch was not intended to be the user's kernel build source, and no inference about the user's build process should be drawn from that branch's history.
 
 ### Device evidence
 
@@ -1471,30 +1472,16 @@ The installed device kernel was checked against the available source branches an
 - Build banner reported: `root@htch-runtime`, Ubuntu clang 23.1.8 build `20261201074025+07d1eed783f3`, and `#2 SMP PREEMPT Fri Jan 1 02:55:48 EST 2027`.
 - Running `/proc/config.gz` reports `CONFIG_QCA_CLD_WLAN=y`, `CONFIG_MODULES=y`, `CONFIG_KALLSYMS=y`, and `CONFIG_KALLSYMS_ALL=y`; `CONFIG_DEBUG_FS` is not set.
 - `/proc/kallsyms` contains ordinary HDD symbols `hdd_open_adapter` and `hdd_hard_start_xmit`, but no `hdd_init_frame_injection`, `hdd_deinit_frame_injection`, or `hdd_monitor_mode_tx_inject`.
-- Since all-symbol kallsyms is enabled and the ordinary HDD symbols are visible, the missing candidate-specific functions are strong evidence that the candidate injection implementation is not linked into the running image. This is not an absolute proof against unusual symbol elimination/renaming, but it agrees with the source/build provenance below.
+- Because all-symbol kallsyms is enabled and ordinary HDD symbols are visible, the missing candidate-specific functions are strong evidence that the candidate implementation is not linked into the running image. This is not absolute proof against unusual symbol elimination or renaming.
 
-### Repository and CI evidence
+### Available CI artifact (comparison only)
 
-- The `Test` branch head is `2a32bcd7a39cfe14db074ac9bbab8d942ded4503`. Compared with its parent `0332e6ec716c942665567c2caab4aab9642a3e98`, it adds exactly one file: `Candidate qcacld injection patch.patch` (12,584 added lines). It does not modify any kernel source file.
-- The build workflow `.github/workflows/build.yml` checks out the selected ref, configures `nethunter_surya_defconfig`, and builds `Image.gz`; it contains no step applying the candidate patch.
-- The only recorded kernel build run is successful run `52984531481`, on branch `rebase-2-electric-boogaloo`, head `0332e6ec716c942665567c2caab4aab9642a3e98`. It completed on 2026-12-31 and produced artifact `surya_nethunter_20261231-ksunext-builtin.zip`.
-- The artifact's embedded kernel banner identifies `runner@ip-10-0-129-208`, clang build `20261215074230+8bd1f7f0e771`, and `#1 SMP PREEMPT Thu Dec 31 15:05:10 UTC 2026`. This differs from the installed device kernel's host, clang build ID, build timestamp, and build number. Therefore the installed image is not byte-identical to this recorded CI artifact.
-- The repository records no kernel build run on branch `Test`. The later successful workflow on `experimental/qcacld-frame-injection` is an audit workflow, not a kernel build.
+- Recorded successful kernel build run `52984531481` used branch `rebase-2-electric-boogaloo`, head `0332e6ec716c942665567c2caab4aab9642a3e98`, and produced `surya_nethunter_20261231-ksunext-builtin.zip`.
+- The artifact's embedded kernel banner identifies `runner@ip-10-0-129-208`, clang build `20261215074230+8bd1f7f0e771`, and `#1 SMP PREEMPT Thu Dec 31 15:05:10 UTC 2026`. This differs from the installed device kernel's host, clang build ID, timestamp, and build number, so the installed image is not byte-identical to that artifact.
+- This artifact is only a comparison point. It does not establish which checkout or build process produced the installed device image.
 
-### Current conclusion
+### Current conclusion and next evidence needed
 
-The public repository evidence does not identify the exact source checkout used to compile the installed device image. It does establish that the recorded CI kernel artifact was built from the clean base revision without the candidate patch, and that the `Test` branch only stored the patch file without applying it. The installed image was built separately (or by an unrecorded process); its build banner alone cannot identify its Git commit.
+The exact source revision used for the installed kernel remains unidentified. The runtime symbol check suggests the candidate injection implementation is absent, but we must establish the actual build provenance before attributing that to a particular branch or checkout. The next useful evidence is the precise source commit and working-tree state used for the installed image, or the build log/artifact corresponding to its distinct build banner.
 
-Do not run more monitor TX tests on this image expecting the candidate patch. Before another build, record the exact checkout commit and working-tree diff, apply no patch until the audited rework is approved, and embed the source commit in the build output or release metadata. No kernel source or device settings were changed during this checkpoint.
-
-
-### Build-profile clarification — injection feature is a driver-profile setting
-
-A follow-up read of the candidate patch and qcacld Kbuild resolves an important configuration detail:
-
-- The candidate adds `CONFIG_FEATURE_FRAME_INJECTION_SUPPORT := y` to `drivers/staging/qcacld-3.0/configs/default_defconfig`. This is **not** a kernel Kconfig symbol, so its absence from `/proc/config.gz` would not by itself prove the feature was disabled.
-- In an in-tree kernel build, qcacld `Kbuild` sets `WLAN_PROFILE := default` and includes `configs/default_defconfig`. The candidate's Kbuild additions then compile the four HDD injection objects and `wma_frame_inject.o` when that profile variable is set.
-- Therefore, if the candidate patch had been applied to the source tree used for an ordinary in-tree surya build, the default profile should enable those objects. The device's all-symbol kallsyms output showing ordinary HDD functions but none of the candidate-specific injection functions is consistent with the patch not being applied to that build tree.
-- This makes the runtime symbol check materially stronger; it is not relying on the kernel .config to expose a driver-local Make variable.
-
-No source code or device configuration was changed.
+No kernel source or device settings were changed during this checkpoint.
