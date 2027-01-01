@@ -66,7 +66,18 @@ QDF_STATUS tgt_mgmt_txrx_tx_completion_handler(
 			uint32_t desc_id, uint32_t status,
 			void *tx_compl_params);
 
-/* Single-winner claim + retire; see snapshot struct documentation. */
+/*
+ * Single-winner claim + retire; see snapshot struct
+ * documentation for ownership. Retire invokes the snapshot
+ * callbacks while holding the snapshot's pool lifetime
+ * reference (an active_users reference for firmware claims;
+ * synthetic pdev-close retire runs inside pool teardown):
+ * callbacks must not call pdev close/open, pool deinit/detach,
+ * or anything that waits for pool users to drain, and must not
+ * synchronously wait for another management TX on the same
+ * pool. Descriptor, peer reference and lifetime reference are
+ * released by retire after the callbacks return, exactly once.
+ */
 QDF_STATUS tgt_mgmt_txrx_claim_completion(
 			struct wlan_objmgr_pdev *pdev, uint32_t desc_id,
 			struct mgmt_txrx_completion_snapshot *snapshot);

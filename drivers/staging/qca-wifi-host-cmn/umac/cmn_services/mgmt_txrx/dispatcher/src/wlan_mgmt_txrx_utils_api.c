@@ -458,32 +458,14 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 		mgmt_txrx_err(
 				"mgmt txrx txop to send mgmt frame is NULL for psoc: %pK",
 				psoc);
-		wlan_mgmt_txrx_desc_submitted(txrx_ctx, desc_id,
-					      submit_seq);
-		wlan_mgmt_txrx_desc_put(txrx_ctx, desc_id);
-		wlan_mgmt_txrx_ctx_put(txrx_ctx);
-		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
-		return QDF_STATUS_E_FAILURE;
+		goto submit_failed;
 	}
 
 	if (psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.mgmt_tx_send(
 			vdev, buf, desc_id, mgmt_tx_params)) {
 		mgmt_txrx_err("Mgmt send fail for peer %pK psoc %pK pdev: %pK",
 				peer, psoc, pdev);
-		/*
-		 * Synchronous failure: firmware never took DMA
-		 * ownership. Return the descriptor (clearing its
-		 * peer pointer under the pool lock) before
-		 * releasing the peer reference, so no claim can
-		 * snapshot a released peer. Caller retains the
-		 * nbuf.
-		 */
-		wlan_mgmt_txrx_desc_submitted(txrx_ctx, desc_id,
-					      submit_seq);
-		wlan_mgmt_txrx_desc_put(txrx_ctx, desc_id);
-		wlan_mgmt_txrx_ctx_put(txrx_ctx);
-		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
-		return QDF_STATUS_E_FAILURE;
+		goto submit_failed;
 	}
 	/*
 	 * Send returned: synthetic retirement may now claim the
@@ -494,6 +476,39 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
 	 * The helper path reaches this through this function.
 	 */
 	wlan_mgmt_txrx_desc_submitted(txrx_ctx, desc_id, submit_seq);
+	wlan_mgmt_txrx_ctx_put(txrx_ctx);
+	return QDF_STATUS_SUCCESS;
+
+submit_failed:
+	/*
+	 * Synchronous failure, but a firmware completion may
+	 * already have claimed this descriptor while the send was
+	 * in flight (completion can race the send return, and a
+	 * send error does not prove no completion was generated).
+	 * desc_put_submitting() arbitrates atomically by state +
+	 * submit_seq, with submitting still set so no synthetic
+	 * claim can intervene:
+	 *
+	 * - true: still our ACTIVE incarnation, now retired.
+	 *   Release the descriptor's peer reference and report
+	 *   the error; the caller retains nbuf/context and frees
+	 *   them (helper: tx_ctx + reservation; P2P/WMA: nbuf).
+	 * - false: the claim winner owns nbuf, context and the
+	 *   peer reference and releases them exactly once in
+	 *   retire. Report success-equivalent instead: an error
+	 *   would make every caller free state the winner's
+	 *   callback also frees (double-free), while success is
+	 *   exactly the contract those callers already handle
+	 *   for a completion that raced the send return.
+	 */
+	if (wlan_mgmt_txrx_desc_put_submitting(txrx_ctx, desc_id,
+					       submit_seq)) {
+		wlan_mgmt_txrx_ctx_put(txrx_ctx);
+		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
+		return QDF_STATUS_E_FAILURE;
+	}
+	mgmt_txrx_err("desc %u claimed during failed submit, completion owns it",
+		      desc_id);
 	wlan_mgmt_txrx_ctx_put(txrx_ctx);
 	return QDF_STATUS_SUCCESS;
 }

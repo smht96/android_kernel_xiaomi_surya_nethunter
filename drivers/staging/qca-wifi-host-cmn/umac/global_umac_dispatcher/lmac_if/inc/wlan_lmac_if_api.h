@@ -171,6 +171,14 @@ mgmt_txrx_claim_completion(struct wlan_objmgr_pdev *pdev,
 	return QDF_STATUS_E_NULL_VALUE;
 }
 
+/*
+ * Retire runs the claimed descriptor's callbacks while holding
+ * its pool lifetime reference (active_users for firmware
+ * claims; inside pool teardown for synthetic retirement).
+ * Callbacks must not call pdev close/open, pool deinit/detach,
+ * or anything waiting for pool users to drain, nor wait
+ * synchronously for another mgmt TX on the same pool.
+ */
 static inline QDF_STATUS
 mgmt_txrx_retire_claimed_completion(struct wlan_objmgr_pdev *pdev,
 				    uint32_t desc_id, uint32_t status,

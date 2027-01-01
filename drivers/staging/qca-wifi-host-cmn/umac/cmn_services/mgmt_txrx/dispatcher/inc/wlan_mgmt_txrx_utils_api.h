@@ -769,6 +769,21 @@ typedef QDF_STATUS (*mgmt_ota_comp_cb)(void *context, qdf_nbuf_t buf,
  * pdev-close retirement). After a successful claim the snapshot
  * owner exclusively owns callbacks, context, peer reference and
  * nbuf; the losing path must not touch any of them.
+ *
+ * Retire-callback contract: tgt_mgmt_txrx_retire_claimed_
+ * completion() invokes the snapshot callbacks while the
+ * snapshot's pool lifetime reference is held (firmware and
+ * vdev-drain claims: an active_users reference teardown drains
+ * on; synthetic pdev-close claims: no active_users reference,
+ * but the call runs inside pool teardown holding its teardown
+ * and fetch references). Callbacks therefore must not call
+ * pdev close/open, pool deinit/detach, or anything else that
+ * closes admission and waits for pool users to drain: it would
+ * wait for itself (deadlock) or free the pool under the retire
+ * path. They also must not wait synchronously for another
+ * management TX on the same pool to complete. Release of the
+ * descriptor, peer reference and lifetime reference happens in
+ * retire after the callbacks return, exactly once.
  */
 struct mgmt_txrx_completion_snapshot {
 	/*
@@ -874,6 +889,21 @@ QDF_STATUS wlan_mgmt_txrx_deinit(void);
  *
  * This function transmits the mgmt. frame to southbound interface.
  *
+ * Ownership: on QDF_STATUS_SUCCESS the descriptor lifecycle
+ * owns @buf and @context and exactly one completion/retire
+ * callback sequence releases them; the caller must not free or
+ * reuse either. That includes the case where the southbound
+ * send reports synchronous failure but a firmware completion
+ * already claimed the descriptor during the send: ownership
+ * has transferred to the claim winner, so success is reported
+ * rather than an error that would double-free. On error the
+ * descriptor was retired synchronously before any claim, no
+ * callback will run for this submission, and the caller
+ * retains @buf/@context and must free them. This relies on
+ * firmware completing each accepted descriptor exactly once
+ * and never completing a descriptor whose send failed without
+ * a claim having won during the send (see issue ledger).
+ *
  * Return: QDF_STATUS_SUCCESS - in case of success
  */
 QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
@@ -896,8 +926,12 @@ QDF_STATUS wlan_mgmt_txrx_mgmt_frame_tx(struct wlan_objmgr_peer *peer,
  * Uses the normal MGMT_TXRX descriptor and completion path while retaining
  * the helper VDEV until the real completion callback has returned.
  *
- * Return: QDF_STATUS_SUCCESS on accepted TX; on failure the caller retains
- *         ownership of @buf.
+ * Return: QDF_STATUS_SUCCESS on accepted TX, including a
+ *         synchronous send failure already claimed by a racing
+ *         firmware completion (the completion callback then
+ *         releases @buf/@context, the helper reservation and
+ *         the vdev reference); on failure no callback will run
+ *         and the caller retains ownership of @buf.
  */
 QDF_STATUS wlan_mgmt_txrx_helper_mgmt_frame_tx(
 		struct wlan_objmgr_vdev *vdev, void *context, qdf_nbuf_t buf,
