@@ -980,3 +980,18 @@ Traced the target service-ready handling in core/wma/src/wma_main.c:
 - If the bit is not enabled, wma_mgmt_unified_cmd_send() uses cdp_mgmt_send_ext() instead of the WMI command route.
 
 **Conclusion:** this is not a compile-time assumption: the active firmware service-ready bitmap chooses the management TX transport at runtime, and the completion event handler is registered only for the WMI-supported case. The source confirms exactly what runtime evidence is needed, but the phone's previously collected logs did not establish whether this service bit is set. The next safe device-side evidence, if needed, is a read-only capture of the WMA service-ready log around WLAN initialization; no firmware or kernel changes are warranted. Even a positive service bit would not resolve the missing monitor peer creation/lifecycle issue or prove monitor-vdev injection support.
+
+
+## Stage 1 follow-up — WMI management-TX route boundary and remaining blocker
+
+Rechecked the concrete send path and the monitor self-peer assignment/deletion sites:
+
+- wma_mgmt_unified_cmd_send() sets mgmt_params->desc_id from the MGMT_TXRX descriptor and selects either wmi_mgmt_unified_cmd_send() or cdp_mgmt_send_ext() based on the firmware service bit. The WMI path itself does not perform object-manager peer lookup; that peer requirement is imposed earlier by wlan_mgmt_txrx_mgmt_frame_tx().
+- The WMI TLV command carries vdev_id and desc_id, and the WMI completion event returns through WMA's registered management completion handler. The existing descriptor pool and completion ownership therefore remain mandatory.
+- ol_rx_peer_map_handler() assigns the first mapped peer as pdev->self_peer in global monitor mode and immediately documents that ordinary TX through this monitor self-peer can assert the target. Peer deletion clears that self_peer pointer.
+- wma_vdev_self_peer_create() is implemented and calls wma_create_peer() for vdev types that use a self-peer. But the source-level caller search in this repository has not identified a call site. The MLME wrapper exists, yet the inspected monitor MLME operation table and create/start paths do not invoke it. This leaves the monitor self-peer lifecycle unresolved; do not add a guessed call in vdev create/start.
+- A positive wmi_service_mgmt_tx_wmi runtime capability would establish only that firmware supports the WMI transport for management TX generally. It would not establish that monitor vdevs are accepted, nor solve peer creation, map readiness, and teardown ordering.
+
+**Decision gate:** stop short of implementing injection. The next evidence should be the actual firmware service-ready log from this device and an authoritative monitor self-peer creation path for this exact source/firmware combination. If either is absent, the safe outcome is to keep the monitor/injection feature disabled rather than introduce a speculative peer or DMA lifecycle.
+
+No kernel source or device settings changed.
