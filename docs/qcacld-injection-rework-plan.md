@@ -1014,3 +1014,22 @@ This strengthens the previous finding: the code contains a monitor self-peer cre
 **Scope qualification:** this is a source audit of the complete WMA C-file inventory and the MLME C files, together with the previously inspected HDD, monitor, and target-interface lifecycle paths. It is not a formal proof that no indirect caller exists anywhere in every component or through generated/out-of-tree code. Before considering a fix, inspect the complete repository-wide reference set and verify the exact runtime lifecycle on the target. Do not add a speculative call to the no-op post-create hook: peer creation must be ordered against vdev creation, firmware peer-map readiness, monitor open, and peer teardown.
 
 **Decision:** the host-managed MGMT_TXRX injection route remains blocked. The next work is to establish whether any repository-wide indirect caller exists and, if not, document the lifecycle gap as a baseline limitation. No kernel source or device settings changed.
+
+
+## Stage 1 follow-up — monitor peer comment conflicts with current WMA lifecycle
+
+A further comparison found a useful source inconsistency:
+
+- `core/hdd/src/wlan_hdd_tx_rx.c:hdd_set_mon_rx_cb()` registers the monitor vdev with CDP, then calls `cdp_peer_register()` for the monitor MAC.
+- Immediately above that call, a source comment says: `peer is created wma_vdev_attach->wma_create_peer`.
+- In the current WMA C-file inventory, no `wma_vdev_attach()` implementation or call was found. The only monitor-specific WMA helper is `wma_vdev_self_peer_create()`; the ordinary WMA source files do not show it being invoked by the monitor setup path.
+- The target-interface vdev create send operation only submits the WMI vdev-create command and attaches the CDP vdev. The target-interface RX handlers inspected dispatch vdev start/stop/delete responses; they do not create the object-manager self-peer.
+- The monitor MLME post-create hook remains a no-op, and `mon_mlme_ops` has no self-peer-create callback.
+
+The HDD comment may be inherited from an older WMA architecture where monitor peer creation was performed in `wma_vdev_attach()`. In this source revision, that historical path is not present in the inspected WMA source. It is therefore unsafe to rely on the comment as proof that the required object-manager peer is created.
+
+**Current interpretation:** HDD's `cdp_peer_register()` is a datapath registration call, and it does not by itself create the object-manager peer required by MGMT_TXRX. The mismatch is evidence of a possible stale comment or an implementation gap; it is not sufficient to conclude that monitor RX is broken, because monitor RX may rely on a datapath-specific peer registration path. It does mean the MGMT_TXRX injection prerequisite is still unmet.
+
+**Next check:** inspect the exact `cdp_peer_register()` implementation and its interaction with the pre-existing CDP peer created by WMA, then verify whether any object-manager peer is created as a side effect. Do not alter this code based on the comment alone.
+
+No kernel source or device settings changed.
