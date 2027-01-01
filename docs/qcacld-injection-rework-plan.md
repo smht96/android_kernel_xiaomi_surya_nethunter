@@ -1081,3 +1081,22 @@ This is a source-level lifecycle gap, not proof that the running phone's monitor
 **Implementation decision:** do not add a call to the no-op post-create hook or guess at a start callback. A correct change would need to establish the exact point after vdev registration and before any peer-dependent monitor operation, then coordinate object-manager, CDP/DP, firmware peer-create/map readiness, failure rollback, and peer deletion before vdev teardown. Until those lifecycle semantics are proven, the host-managed injection route remains blocked and the candidate helper-vdev/reaper design remains rejected.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — monitor self-peer teardown path traced (2027-01-01)
+
+The WMA monitor-vdev deletion path was inspected from the vdev-delete request through firmware peer deletion and the final vdev-delete response:
+
+- `wma_vdev_detach()` calls `wma_vdev_self_peer_delete()` for vdev types selected by `wma_vdev_uses_self_peer()`. That predicate explicitly includes `WMI_VDEV_TYPE_MONITOR`.
+- The monitor self-peer delete helper calls `wma_self_peer_remove()`, which calls `wma_remove_peer()` using the vdev's own MAC and vdev ID.
+- `wma_remove_peer()` requires a nonzero WMA peer count and a matching object-manager peer associated with that vdev. If the peer count is zero, it triggers driver recovery and returns an error. If the peer cannot be found or belongs to a different vdev, deletion fails. Thus monitor detach is written on the assumption that the self-peer exists; this is not optional cleanup.
+- On a valid peer, `wma_remove_peer()` tears down the CDP peer, sends WMI peer-delete (unless explicitly told not to), removes the object-manager peer, and decrements the WMA peer count. The peer-delete path deliberately excludes the management TID from the pre-delete flush bitmap.
+- If firmware advertises synchronous delete commands, `wma_self_peer_remove()` creates a held WMA delete request. The WMI peer-delete response handler then calls `wma_handle_vdev_detach()`; only after that response does WMA proceed with monitor vdev deletion. Without synchronous delete support, it proceeds directly after peer-delete submission.
+- `wma_handle_vdev_detach()` has a monitor-specific action that delivers a vdev DOWN event and marks the interface inactive, then detaches the CDP vdev and sends the vdev-delete command. The vdev-delete response handler deinitializes the WMA interface and reports completion upward.
+- The global monitor-mode stop-response path is special: `__wma_handle_vdev_stop_rsp()` returns early when the driver is in `QDF_GLOBAL_MONITOR_MODE`. The monitor detach path therefore explicitly drives DOWN rather than relying on the ordinary stop-response flow.
+
+**Important lifecycle implication:** the earlier source audit did not find the corresponding monitor self-peer creation call in the inspected MLME/WMA paths, but teardown unconditionally expects that peer and will trigger recovery if WMA peer_count is zero. This strengthens the inconsistency: either a creation path exists outside the inspected call graph/build configuration, or this source revision has a monitor lifecycle defect. It is not safe to patch injection around an assumed peer, and it is also not safe to add an independent peer creation call without first resolving this create/delete symmetry.
+
+**Next evidence required:** inspect the exact vdev-delete request producer and monitor adapter close path, then establish whether another component invokes peer creation indirectly before deletion. If repository-wide call-site evidence remains inconclusive, a narrowly scoped read-only runtime trace of monitor open/close and WMA peer-count/peer-create logs is needed before any source change. Do not trigger monitor teardown merely to test this on the user's daily device.
+
+No kernel source files or device settings were changed.
