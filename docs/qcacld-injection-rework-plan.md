@@ -1195,3 +1195,15 @@ The target-interface implementation was traced beyond the common vdev-manager wr
 This rules out implicit peer creation by the inspected normal host target-interface/WMI vdev-create path. It does not prove that no firmware-internal behavior or other source callsite exists anywhere in the repository. The lifecycle asymmetry remains: monitor teardown explicitly expects a self-peer, but the audited normal create chain has no corresponding peer-create step.
 
 Next: complete a scoped repository-wide callsite inventory for the self-peer and peer-create entry points, including target-interface and legacy WMA/MLME paths. Do not add a speculative call to `wma_vdev_self_peer_create()`; any lifecycle repair still requires a verified creation boundary, peer-map readiness/error handling, and symmetric rollback/teardown. No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — scoped peer-create callsite inventory (2027-01-01)
+
+A source inventory was performed over the WMA implementation files and MLME core/API files identified from the repository tree:
+
+- In the inspected WMA files, the only additional direct `wma_create_peer()` call found outside its implementation was in `wma_nan_datapath.c:wma_add_sta_ndi_mode()`. It creates a `WMI_PEER_TYPE_NAN_DATA` peer for a NAN data interface, verifies the datapath peer exists, and rolls it back on failure. This is not a monitor-vdev lifecycle path.
+- `wlan_mlme_vdev_mgr_interface.c` contains the `mlme_vdev_self_peer_create()` wrapper and its delegation to `wma_vdev_self_peer_create()`; no callsite was found in the inspected MLME core/API files.
+- Other inspected WMA source files (legacy, features, utils, data, scan/roam) contained no direct references to the self-peer helper or peer-create entry points.
+- The target vdev-manager TX/RX implementation was separately inspected; its create operation sends only the vdev-create WMI command and has no peer-create call.
+
+Scope limitation: this is a scoped callsite inventory, not a proof that no callsite exists anywhere in every C file in the full kernel tree. GitHub's connected code-search returned no indexed matches, so the next reliable step is to broaden the inventory to the remaining relevant MAC/PE, HDD, datapath and target-interface C sources using the repository tree and blob contents. Do not promote this scoped negative result into a repository-wide claim. No kernel source files or device settings were changed.
