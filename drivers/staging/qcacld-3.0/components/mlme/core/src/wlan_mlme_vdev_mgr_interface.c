@@ -1409,7 +1409,7 @@ static QDF_STATUS mgmt_tx_helper_down_send(struct vdev_mlme_obj *vdev_mlme,
 	status = vdev_mgr_down_send(vdev_mlme);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		mlme_err("mgmt TX helper VDEV_DOWN send failed: %d", status);
-		wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+		mlme_vdev_sm_deliver_event(vdev_mlme,
 					      WLAN_VDEV_SM_EV_DOWN_FAIL,
 					      data_len, data);
 	} else {
@@ -1418,7 +1418,7 @@ static QDF_STATUS mgmt_tx_helper_down_send(struct vdev_mlme_obj *vdev_mlme,
 		 * synchronous DELETE response remains the firmware teardown
 		 * confirmation; this event only advances the host MLME SM.
 		 */
-		wlan_vdev_mlme_sm_deliver_evt(vdev_mlme->vdev,
+		mlme_vdev_sm_deliver_event(vdev_mlme,
 					      WLAN_VDEV_SM_EV_DOWN_COMPLETE,
 					      data_len, data);
 	}
