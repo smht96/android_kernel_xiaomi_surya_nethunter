@@ -1222,3 +1222,19 @@ Findings:
 Scope limitation: this sweep covered the enumerated relevant C-source groups, not every C/C++/generated file in the full kernel repository; the recursive Git tree response was marked truncated. This is strong scoped evidence of a missing monitor self-peer creation call in the active host lifecycle paths examined, not an absolute repository-wide proof. The HDD comment may be stale after the architecture transition. Do not insert a speculative peer-create call yet: exact ordering relative to vdev registration, firmware peer-map readiness, duplicate MAC handling, monitor RX registration, rollback and detach still needs to be established.
 
 No kernel source files or device settings were changed.
+
+
+## Stage 1 follow-up — classify all direct WMA peer-create sites (2027-01-01)
+
+The complete `wma_dev_if.c` direct-call inventory was rechecked to avoid overlooking indirect-looking creation paths. The direct `wma_create_peer()` sites are:
+
+- `wma_vdev_self_peer_create()`: creates the vdev's own MAC only when `wma_vdev_uses_self_peer()` selects that vdev type/subtype. It is the intended monitor self-peer helper, but the scoped source sweep found no caller of the wrapper.
+- `wma_pre_vdev_start_setup()`: creates the BSS/self peer for ordinary BSS startup (uses the vdev MAC, except NDI/IBSS where it uses the configured BSSID). The already-traced monitor MLME start path uses `lim_mon_mlme_vdev_start_send()` and does not call this setup helper; it sends the monitor channel-switch request instead.
+- `wma_add_sta()`: creates a peer for an incoming UMAC add-STA request whose type is `STA_ENTRY_PEER`; the `STA_ENTRY_SELF` request is explicitly ignored.
+- `wma_add_tdls_sta()`: creates a TDLS peer.
+- `wma_add_bss_peer_sta()`: creates the BSSID peer for a station vdev.
+- The NAN data peer call in `wma_nan_datapath.c` was previously identified separately.
+
+The current `wma_dev_if.c` has no `wma_vdev_attach()` function, despite the stale HDD comment referring to the legacy `wma_vdev_attach()->wma_create_peer()` route. This is consistent with the architecture-transition finding: the helper survived, but the old attach-time call site did not survive in the current implementation. No identified direct WMA peer-create caller is a replacement monitor self-peer creation route.
+
+This still does not justify adding the helper at an arbitrary point. The correct lifecycle hook and firmware-map readiness/error semantics must be established before any source repair. No kernel source files or device settings were changed.
