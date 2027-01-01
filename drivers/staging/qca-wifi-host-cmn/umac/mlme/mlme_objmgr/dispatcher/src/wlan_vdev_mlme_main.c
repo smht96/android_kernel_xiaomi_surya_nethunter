@@ -162,7 +162,8 @@ void wlan_vdev_mgmt_tx_helper_mark_stopped(struct wlan_objmgr_vdev *vdev)
 }
 
 QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
-		struct wlan_objmgr_vdev *vdev, uint32_t timeout_ms)
+		struct wlan_objmgr_vdev *vdev, const struct wlan_channel *channel,
+		uint32_t timeout_ms)
 {
 	struct vdev_mlme_obj *vdev_mlme;
 	QDF_STATUS status;
@@ -176,6 +177,15 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
 
 	if (vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_INIT)
 		return QDF_STATUS_E_BUSY;
+
+	if (!channel || !channel->ch_freq || !vdev->vdev_mlme.des_chan ||
+	    !vdev->vdev_mlme.bss_chan)
+		return QDF_STATUS_E_INVAL;
+
+	wlan_vdev_obj_lock(vdev);
+	qdf_mem_copy(vdev->vdev_mlme.des_chan, channel,
+		     sizeof(struct wlan_channel));
+	wlan_vdev_obj_unlock(vdev);
 
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	if (vdev_mlme->mgmt_tx_helper_closing) {
