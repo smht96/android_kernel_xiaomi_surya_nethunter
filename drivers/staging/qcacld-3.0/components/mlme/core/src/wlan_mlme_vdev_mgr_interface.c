@@ -1392,7 +1392,7 @@ static QDF_STATUS mgmt_tx_helper_start_req_failed(
 				struct vdev_mlme_obj *vdev_mlme,
 				uint16_t data_len, void *data)
 {
-	wlan_vdev_mgmt_tx_helper_mark_stopped(vdev_mlme->vdev);
+	/* INIT notification signals the waiter after the state transition. */
 	return QDF_STATUS_SUCCESS;
 }
 
