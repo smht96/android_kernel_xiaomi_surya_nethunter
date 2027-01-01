@@ -1316,8 +1316,15 @@ typedef QDF_STATUS (*csr_roam_complete_cb)(struct wlan_objmgr_psoc *psoc,
 typedef QDF_STATUS (*csr_session_open_cb)(uint8_t session_id,
 					  QDF_STATUS qdf_status);
 typedef QDF_STATUS (*csr_session_close_cb)(uint8_t session_id);
+/*
+ * Session-close callback with caller context; @status is the
+ * del_vdev_params delete-response status (QDF_STATUS in a uint32_t:
+ * QDF_STATUS_SUCCESS only when FW/WMA confirmed the delete), so the
+ * caller can tell a confirmed delete from an error/timeout response
+ * instead of treating every response as success.
+ */
 typedef QDF_STATUS (*csr_session_close_cb_ctx)(uint8_t session_id,
-					       void *ctx);
+					       uint32_t status, void *ctx);
 
 #define CSR_IS_START_IBSS(pProfile) (eCSR_BSS_TYPE_START_IBSS == \
 				     (pProfile)->BSSType)

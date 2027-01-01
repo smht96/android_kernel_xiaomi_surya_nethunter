@@ -431,10 +431,12 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
  * waits for its response and deletes the objmgr VDEV object.
  *
  * Return: QDF_STATUS_SUCCESS - helper fully deleted, @vdev invalid.
- *         QDF_STATUS_E_PENDING - delete attempted but unconfirmed (or
- *         post failed after CSR state mutation); the create reference
- *         has been released, so the caller must drop @vdev and must
- *         never retry the delete.
+ *         QDF_STATUS_E_PENDING - delete attempted but unconfirmed
+ *         (error/timeout response, wait timeout, or post failed after
+ *         CSR state mutation); the create reference has been
+ *         released, so the caller must drop @vdev and must never
+ *         retry the delete. Recreation is quarantined where FW
+ *         vdev/peer state may still exist.
  *         Other errors - delete not attempted; @vdev remains valid
  *         and the call may be retried.
  */
@@ -448,13 +450,24 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
  *
  * True while a previous helper delete is still unconfirmed (its FW
  * peer may still exist and collide with a replacement helper MAC) or
- * a helper create failed after the FW vdev/peer may have been
- * created with no FW rollback posted (create quarantine). Callers
+ * a helper create/delete failed after the FW vdev/peer may have been
+ * created with no confirmed FW rollback (quarantine). Callers
  * must not create a helper while this is true.
  *
  * Return: true if helper recreation is blocked
  */
 bool sme_mgmt_tx_helper_recreate_blocked(void);
+
+/**
+ * sme_mgmt_tx_helper_quarantine() - block helper recreation
+ * @macaddr: MAC of a helper whose FW vdev/peer may still exist
+ *
+ * For a helper the caller drops without a confirmed delete (e.g.
+ * delete returned a retryable error but the caller holds no
+ * reference to retry with): quarantine recreation until SSR/module
+ * stop, exactly like a create failure.
+ */
+void sme_mgmt_tx_helper_quarantine(const uint8_t *macaddr);
 
 /**
  * sme_mgmt_tx_helper_quarantine_clear() - drop helper quarantine state

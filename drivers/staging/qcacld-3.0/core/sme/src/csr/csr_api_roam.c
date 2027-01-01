@@ -17704,6 +17704,7 @@ QDF_STATUS csr_process_vdev_del_rsp(struct mac_context *mac_ctx,
 		else {
 			if (rsp->sme_callback_ctx)
 				rsp->sme_callback_ctx(rsp->vdev_id,
+						      rsp->status,
 						      rsp->sme_ctx);
 			else
 				rsp->sme_callback(rsp->vdev_id);

@@ -137,6 +137,18 @@
 #define HDD_MGMT_INJECT_QUEUE_MAX_FRAMES 32
 #define HDD_MGMT_INJECT_QUEUE_MAX_BYTES (64 * 1024)
 #define HDD_MGMT_INJECT_TX_BATCH_MAX 16
+/*
+ * Consecutive submit failures after which the helper is treated as
+ * wedged (e.g. self-peer lost or its MAC collided with another
+ * peer, so every submission fails while the helper still reports
+ * ready) and destroyed/recreated via the ensure work. The recreate
+ * is delayed so a helper that wedges immediately after recreation
+ * cannot churn in a hot destroy/create loop: each cycle needs
+ * another 16 failed submissions plus this delay, on top of the
+ * destroy/create waits themselves.
+ */
+#define HDD_MGMT_INJECT_SUBMIT_FAIL_MAX 16
+#define HDD_MGMT_INJECT_SUBMIT_RECREATE_DELAY_MS 1000
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
 
@@ -253,6 +265,15 @@ struct hdd_mgmt_inject_state {
 	/* Ready key: helper is ready only for this adapter/freq/MACs. */
 	uint8_t helper_mac[QDF_MAC_ADDR_SIZE];
 	uint8_t monitor_mac[QDF_MAC_ADDR_SIZE];
+	/* Consecutive submit failures; reset on success/helper drop. */
+	unsigned int submit_fail_streak;
+	/*
+	 * Submit-failure wedge: ensure work must destroy the helper
+	 * before recreating from the pending request. Guarded by
+	 * @lock; cleared on helper drop/invalidate and by ensure work
+	 * when it consumes it.
+	 */
+	bool submit_wedge_pending;
 	atomic_t inflight;
 	atomic64_t submitted;
 	atomic64_t completed_ok;
@@ -298,6 +319,29 @@ static void hdd_mgmt_inject_inflight_dec(void)
 		atomic64_inc(&hdd_mgmt_inject.inflight_underflow);
 		hdd_err_rl("mgmt tx inflight underflow");
 	}
+}
+
+/*
+ * Is the target actually usable for helper creation/submission?
+ * cds_is_target_ready() alone is not: it is set at hif_enable(),
+ * before SSR reinit (or first probe) has finished recreating
+ * host/FW state, so xmit reopening admission on it alone would let
+ * the worker/ensure create or submit into a half-reinitialized
+ * driver. Recovery is cleared only after hdd_wlan_re_init()
+ * completes and only if FW is not down again; load is cleared only
+ * after probe creates the psoc vdevs, so gating on all of them
+ * keeps the normal first-open path (monitor opened after load)
+ * unaffected while closing the reinit window. cds_is_fw_down() is
+ * checked last (PLD query; the state-bit checks short-circuit it
+ * out of the common not-ready cases). Callable in xmit atomic
+ * context like the existing cds_is_target_ready() call there.
+ */
+static bool hdd_mgmt_inject_target_usable(void)
+{
+	return cds_is_target_ready() &&
+	       !cds_is_driver_recovering() &&
+	       !cds_is_load_or_unload_in_progress() &&
+	       !cds_is_fw_down();
 }
 
 /*
@@ -483,6 +527,8 @@ static void hdd_mgmt_inject_drop_helper_locked(bool close_admission)
 	hdd_mgmt_inject.mac_handle = NULL;
 	hdd_mgmt_inject.teardown_pending = false;
 	hdd_mgmt_inject.teardown_retries = 0;
+	hdd_mgmt_inject.submit_fail_streak = 0;
+	hdd_mgmt_inject.submit_wedge_pending = false;
 	hdd_mgmt_inject_clear_adapter_locked();
 	wlan_objmgr_vdev_release_ref(helper, WLAN_HDD_ID_OBJ_MGR);
 }
@@ -503,6 +549,8 @@ static void hdd_mgmt_inject_invalidate_locked(void)
 	else {
 		hdd_mgmt_inject.teardown_pending = false;
 		hdd_mgmt_inject.teardown_retries = 0;
+		hdd_mgmt_inject.submit_fail_streak = 0;
+		hdd_mgmt_inject.submit_wedge_pending = false;
 		hdd_mgmt_inject_clear_adapter_locked();
 	}
 	hdd_mgmt_inject_clear_pending_locked();
@@ -715,12 +763,30 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	 */
 	status = wlan_objmgr_vdev_try_get_ref(helper, WLAN_HDD_ID_OBJ_MGR);
 	if (QDF_IS_STATUS_ERROR(status)) {
+		QDF_STATUS del_status;
+
 		hdd_err("failed to reference helper vdev: %d", status);
-		sme_vdev_delete_mgmt_tx_helper(
+		del_status = sme_vdev_delete_mgmt_tx_helper(
 				adapter->hdd_ctx->mac_handle, helper,
 				HDD_MGMT_INJECT_TX_TIMEOUT_MS,
 				HDD_MGMT_INJECT_STOP_TIMEOUT_MS,
 				HDD_MGMT_INJECT_DELETE_TIMEOUT_MS);
+		if (QDF_IS_STATUS_ERROR(del_status) &&
+		    del_status != QDF_STATUS_E_PENDING) {
+			/*
+			 * Delete not confirmed and HDD holds no
+			 * reference/pointer to retry with, while FW
+			 * vdev/peer state may still exist. Success
+			 * means confirmed gone and E_PENDING means
+			 * SME pending/quarantine already blocks
+			 * recreation; anything else must quarantine
+			 * explicitly or recreation could collide.
+			 */
+			hdd_err("helper delete after ref failure "
+				"unconfirmed: %d; quarantining",
+				del_status);
+			sme_mgmt_tx_helper_quarantine(params.macaddr);
+		}
 		return status;
 	}
 	hdd_mgmt_inject_set_adapter_locked(adapter);
@@ -742,7 +808,7 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	if (hdd_mgmt_inject_shutdown_snapshot(NULL) ||
 	    hdd_mgmt_inject_epoch_changed(epoch)) {
 		hdd_err("helper creation superseded by teardown/shutdown");
-		if (cds_is_target_ready())
+		if (hdd_mgmt_inject_target_usable())
 			hdd_mgmt_inject_destroy_helper_locked();
 		else
 			hdd_mgmt_inject_invalidate_locked();
@@ -757,7 +823,7 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 					HDD_MGMT_INJECT_START_TIMEOUT_MS);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		hdd_err("helper start failed status %d freq %u", status, freq);
-		if (cds_is_target_ready())
+		if (hdd_mgmt_inject_target_usable())
 			hdd_mgmt_inject_destroy_helper_locked();
 		else
 			hdd_mgmt_inject_invalidate_locked();
@@ -766,7 +832,7 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	if (hdd_mgmt_inject_shutdown_snapshot(NULL) ||
 	    hdd_mgmt_inject_epoch_changed(epoch)) {
 		hdd_err("helper start superseded by teardown/shutdown");
-		if (cds_is_target_ready())
+		if (hdd_mgmt_inject_target_usable())
 			hdd_mgmt_inject_destroy_helper_locked();
 		else
 			hdd_mgmt_inject_invalidate_locked();
@@ -844,7 +910,36 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 		mutex_unlock(&hdd_mgmt_inject.lock);
 		return;
 	}
-	if (!cds_is_target_ready() ||
+	if (hdd_mgmt_inject.submit_wedge_pending) {
+		/*
+		 * Submit-failure wedge: the helper reports ready but
+		 * submissions keep failing (peer lost/collided).
+		 * Destroy it here (the lifecycle sleeper, not the TX
+		 * worker) and fall through to recreate from the
+		 * pending request recorded when the wedge tripped.
+		 * Destroy even if that pending request went stale;
+		 * the pending check below then just drops it. If
+		 * destroy defers (teardown retry scheduled), do not
+		 * recreate in this run.
+		 */
+		hdd_mgmt_inject.submit_wedge_pending = false;
+		if (!hdd_mgmt_inject_target_usable()) {
+			hdd_mgmt_inject_clear_pending_locked();
+			mutex_unlock(&hdd_mgmt_inject.lock);
+			return;
+		}
+		if (hdd_mgmt_inject.helper_vdev) {
+			hdd_err("destroying submit-wedged helper for "
+				"recreation");
+			hdd_mgmt_inject_destroy_helper_locked();
+		}
+		if (hdd_mgmt_inject.helper_vdev) {
+			hdd_mgmt_inject_clear_pending_locked();
+			mutex_unlock(&hdd_mgmt_inject.lock);
+			return;
+		}
+	}
+	if (!hdd_mgmt_inject_target_usable() ||
 	    !hdd_mgmt_inject_pending_valid_locked()) {
 		hdd_mgmt_inject_clear_pending_locked();
 		mutex_unlock(&hdd_mgmt_inject.lock);
@@ -1057,9 +1152,10 @@ static void hdd_mgmt_inject_tx_work(struct work_struct *work)
 			atomic64_inc(&hdd_mgmt_inject.dropped_stale);
 			goto drop;
 		}
-		if (!cds_is_target_ready()) {
+		if (!hdd_mgmt_inject_target_usable()) {
 			/*
-			 * SSR: the firmware helper is gone and recovery
+			 * SSR/reinit/load window: the firmware helper
+			 * is gone (or not yet creatable) and recovery
 			 * shutdown deletes host vdevs / drains
 			 * descriptors through pdev close. Drop stale
 			 * pointers without dereferencing them, close
@@ -1142,9 +1238,35 @@ static void hdd_mgmt_inject_tx_work(struct work_struct *work)
 			qdf_nbuf_free(nbuf);
 			atomic64_inc(&hdd_mgmt_inject.rejected_submit);
 			hdd_err_rl("mgmt tx submit failed status %d", status);
+			if (++hdd_mgmt_inject.submit_fail_streak >=
+			    HDD_MGMT_INJECT_SUBMIT_FAIL_MAX &&
+			    !hdd_mgmt_inject.submit_wedge_pending &&
+			    !hdd_mgmt_inject.teardown_pending &&
+			    !hdd_mgmt_inject_shutdown_snapshot(NULL)) {
+				/*
+				 * Helper reports ready but every
+				 * submission fails: trip the wedge
+				 * and let ensure work destroy/recreate
+				 * it after a delay (see the define).
+				 * Record pending directly so the
+				 * delayed schedule is not replaced by
+				 * schedule_ensure's zero delay.
+				 */
+				hdd_mgmt_inject.submit_fail_streak = 0;
+				hdd_mgmt_inject.submit_wedge_pending = true;
+				hdd_mgmt_inject_set_pending_locked(adapter,
+								  cb->freq);
+				schedule_delayed_work(
+					&hdd_mgmt_inject.ensure_work,
+					msecs_to_jiffies(
+					HDD_MGMT_INJECT_SUBMIT_RECREATE_DELAY_MS));
+				hdd_err("mgmt tx submit wedge: scheduling "
+					"helper destroy/recreate");
+			}
 			goto drop;
 		}
 		/* nbuf ownership transferred to completion lifecycle */
+		hdd_mgmt_inject.submit_fail_streak = 0;
 		atomic64_inc(&hdd_mgmt_inject.submitted);
 		adapter->stats.tx_packets++;
 		adapter->stats.tx_bytes += cb->frame_len;
@@ -1230,7 +1352,7 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	}
 	if (hdd_mgmt_inject.admission ==
 	    HDD_MGMT_INJECT_ADMISSION_CLOSED_SSR &&
-	    !hdd_mgmt_inject.shutdown && cds_is_target_ready())
+	    !hdd_mgmt_inject.shutdown && hdd_mgmt_inject_target_usable())
 		hdd_mgmt_inject.admission = HDD_MGMT_INJECT_ADMISSION_OPEN;
 	if (hdd_mgmt_inject.admission != HDD_MGMT_INJECT_ADMISSION_OPEN) {
 		spin_unlock_irqrestore(&hdd_mgmt_inject.queue_lock, flags);

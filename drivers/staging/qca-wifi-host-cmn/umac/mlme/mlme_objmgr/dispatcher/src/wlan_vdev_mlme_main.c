@@ -160,10 +160,21 @@ void wlan_vdev_mgmt_tx_helper_tx_complete(struct wlan_objmgr_vdev *vdev)
 	/*
 	 * Serialize the zero transition with TX admission. Otherwise a new TX
 	 * could reset the idle event between dec-to-zero and event_set().
+	 * Decrement only if positive (tx_begin() increments under the same
+	 * lock, so the read/dec pair is serialized): a duplicate
+	 * completion must not drive the count negative, or a later
+	 * close_and_wait() would see a non-positive count and signal
+	 * idle while a real submission is still outstanding.
 	 */
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
-	if (qdf_atomic_dec_and_test(&vdev_mlme->mgmt_tx_helper_inflight))
-		qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+	if (qdf_atomic_read(&vdev_mlme->mgmt_tx_helper_inflight) > 0) {
+		if (qdf_atomic_dec_and_test(
+				&vdev_mlme->mgmt_tx_helper_inflight))
+			qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
+	} else {
+		mlme_err("mgmt tx helper duplicate completion vdev %u",
+			 wlan_vdev_get_id(vdev));
+	}
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 }
 
@@ -454,7 +465,20 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_close_and_wait(
 	if (QDF_IS_STATUS_ERROR(status))
 		return status;
 
+	/*
+	 * Reset before (re)setting: an FW-down qdf_complete_wait_events()
+	 * force-sets every waited-on event and leaves force_set latched,
+	 * so a bare event_set() here would make every later wait return
+	 * E_FAULT immediately even at idle, poisoning teardown retries.
+	 * Reset-then-set under the helper lock cannot lose a wakeup:
+	 * closing is already set, so tx_begin() cannot add a submission,
+	 * and tx_complete() sets idle under the same lock on the
+	 * dec-to-zero transition -- if it already ran, inflight is 0
+	 * and the set below re-signals; if it runs later, its set lands
+	 * after this reset.
+	 */
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_idle);
 	if (!qdf_atomic_read(&vdev_mlme->mgmt_tx_helper_inflight))
 		qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
