@@ -456,7 +456,32 @@ struct mgmt_tx_helper_completion_ctx {
 	struct wlan_objmgr_vdev *vdev;
 	void *caller_context;
 	mgmt_tx_download_comp_cb caller_cb;
+	bool orphan_buf;
 };
+
+/*
+ * Buffers still outstanding at pdev close are retained here, mapped
+ * and never freed or reused. Pdev close is ordered after target
+ * reset/HTC stop at every current call site, but that ordering is
+ * not a proven DMA fence: hif_ahb_device_reset() can fail silently
+ * (ioremap/reset-control errors, halt-ack timeout) and returns void.
+ * Retaining the nbuf and its DMA mapping is the leak-safe option;
+ * the count is bounded by the descriptor pool size per close cycle
+ * and outstanding descriptors at this point are already abnormal.
+ */
+static qdf_nbuf_t mgmt_txrx_orphan_nbufs;
+static uint32_t mgmt_txrx_orphan_count;
+
+static void mgmt_txrx_orphan_nbuf(qdf_nbuf_t buf)
+{
+	if (!buf)
+		return;
+	qdf_nbuf_set_next(buf, mgmt_txrx_orphan_nbufs);
+	mgmt_txrx_orphan_nbufs = buf;
+	mgmt_txrx_orphan_count++;
+	mgmt_txrx_err("retaining outstanding mgmt nbuf %pK at pdev close, orphans %u",
+		      buf, mgmt_txrx_orphan_count);
+}
 
 static QDF_STATUS mgmt_tx_helper_download_complete(void *context,
 						   qdf_nbuf_t buf,
@@ -465,10 +490,21 @@ static QDF_STATUS mgmt_tx_helper_download_complete(void *context,
 	struct mgmt_tx_helper_completion_ctx *tx_ctx = context;
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
 
-	if (tx_ctx->caller_cb)
+	if (tx_ctx->orphan_buf) {
+		/*
+		 * Synthetic pdev-close retirement without a proven DMA
+		 * fence: retain the buffer and mapping, notify the caller
+		 * with a NULL buffer purely for accounting.
+		 */
+		mgmt_txrx_orphan_nbuf(buf);
+		if (tx_ctx->caller_cb)
+			status = tx_ctx->caller_cb(tx_ctx->caller_context,
+						   NULL, true);
+	} else if (tx_ctx->caller_cb) {
 		status = tx_ctx->caller_cb(tx_ctx->caller_context, buf, free_buf);
-	else
+	} else {
 		qdf_nbuf_free(buf);
+	}
 
 	wlan_vdev_mgmt_tx_helper_tx_complete(tx_ctx->vdev);
 	wlan_objmgr_vdev_release_ref(tx_ctx->vdev, WLAN_MGMT_NB_ID);
@@ -872,26 +908,27 @@ QDF_STATUS wlan_mgmt_txrx_pdev_close(struct wlan_objmgr_pdev *pdev)
 		peer_vdev = wlan_peer_get_vdev(mgmt_desc->peer);
 		is_helper = wlan_vdev_is_mgmt_tx_helper(peer_vdev);
 
-		if (psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.tx_drain_nbuf_op)
-			psoc->soc_cb.tx_ops.mgmt_txrx_tx_ops.
-				tx_drain_nbuf_op(pdev, mgmt_desc->nbuf);
-
 		/*
-		 * The existing PDEV-close path drains the target nbuf before
-		 * releasing descriptors. Retire helper descriptors through the
-		 * canonical completion callback so helper inflight refs and caller
-		 * contexts are also released.
+		 * No proven DMA fence exists at this point (see
+		 * mgmt_txrx_orphan_nbuf): do not unmap via tx_drain_nbuf_op
+		 * and do not free the nbuf. Retire descriptor, peer and
+		 * accounting state, but retain buffer and DMA mapping.
+		 * Helper descriptors retire through the canonical
+		 * completion callback so the inflight reservation, vdev
+		 * reference and caller accounting are released exactly
+		 * once; the callback orphans the buffer instead of
+		 * freeing it.
 		 */
 		if (is_helper) {
-			/*
-			 * tx_drain_nbuf_op above has performed the target-side drain.
-			 * Reuse the canonical descriptor retirement callback so the
-			 * helper inflight reservation and caller context are released.
-			 */
+			struct mgmt_tx_helper_completion_ctx *tx_ctx =
+				mgmt_desc->context;
+
+			if (tx_ctx)
+				tx_ctx->orphan_buf = true;
 			tgt_mgmt_txrx_tx_completion_handler(pdev, index,
 							   QDF_STATUS_E_FAILURE, NULL);
 		} else {
-			qdf_nbuf_free(mgmt_desc->nbuf);
+			mgmt_txrx_orphan_nbuf(mgmt_desc->nbuf);
 			wlan_objmgr_peer_release_ref(mgmt_desc->peer,
 				WLAN_MGMT_NB_ID);
 			wlan_mgmt_txrx_desc_put(mgmt_txrx_pdev_ctx, index);
