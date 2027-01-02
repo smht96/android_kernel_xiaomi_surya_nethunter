@@ -25,6 +25,7 @@
 
 /* Include Files */
 #include <linux/completion.h>
+#include <linux/workqueue.h>
 #include <linux/spinlock.h>
 #include <sir_common.h>
 #include <ani_global.h>
@@ -2169,12 +2170,43 @@ QDF_STATUS sme_process_msg(struct mac_context *mac, struct scheduler_msg *pMsg)
 	}
 	status = sme_acquire_global_lock(&mac->sme);
 	if (!QDF_IS_STATUS_SUCCESS(status)) {
+		/*
+		 * Helper-scoped synthesis (see wma_send_vdev_del_resp):
+		 * dropping a helper delete response here would strand
+		 * its waiter/pending state. No lock is held, so the
+		 * error callback can run directly; the waiter or the
+		 * deferred reaper performs CSR cleanup/obj_delete.
+		 */
+		if (pMsg->type == eWNI_SME_VDEV_DELETE_RSP &&
+		    pMsg->bodyptr) {
+			struct del_vdev_params *rsp = pMsg->bodyptr;
+
+			if (rsp->sme_callback_ctx)
+				rsp->sme_callback_ctx(rsp->vdev_id,
+						      QDF_STATUS_E_FAILURE,
+						      rsp->sme_ctx);
+		}
 		if (pMsg->bodyptr)
 			qdf_mem_free(pMsg->bodyptr);
 		return status;
 	}
 	if (!SME_IS_START(mac)) {
 		sme_debug("message type %d in stop state ignored", pMsg->type);
+		if (pMsg->type == eWNI_SME_VDEV_DELETE_RSP &&
+		    pMsg->bodyptr) {
+			struct del_vdev_params *rsp = pMsg->bodyptr;
+
+			if (rsp->sme_callback_ctx) {
+				/* Release first: callback must not run
+				 * under the SME global lock. */
+				sme_release_global_lock(&mac->sme);
+				rsp->sme_callback_ctx(rsp->vdev_id,
+						      QDF_STATUS_E_FAILURE,
+						      rsp->sme_ctx);
+				qdf_mem_free(pMsg->bodyptr);
+				return QDF_STATUS_E_FAILURE;
+			}
+		}
 		if (pMsg->bodyptr)
 			qdf_mem_free(pMsg->bodyptr);
 		goto release_lock;
@@ -4589,6 +4621,27 @@ static uint32_t sme_helper_del_generation;
 /* Delete-response status/MAC for the pending (or last) helper delete. */
 static uint32_t sme_helper_del_status;
 static uint8_t sme_helper_del_mac[QDF_MAC_ADDR_SIZE];
+/*
+ * Deferred objmgr deletion for a helper delete whose waiter timed
+ * out. On timeout the waiter transfers its extra vdev reference
+ * and the obj_delete duty here instead of releasing the reference
+ * and leaking the object: @sme_helper_del_deferred_vdev non-NULL
+ * means exactly one owner (the late response callback's work, or
+ * quarantine clear on SSR/module stop) will claim it under
+ * sme_helper_del_lock and settle it exactly once. The work claims
+ * the pointer, cleans the CSR session (idempotent; a synthesized
+ * error callback bypassed csr_process_vdev_del_rsp()), obj-deletes
+ * and releases the reference, in process context with no locks
+ * held. Quarantine clear claims the pointer itself, cancels the
+ * work (waiting out a running claim) and releases only the
+ * reference, because generic SSR/module shutdown then owns
+ * logical deletion; a late callback after clear is stale by
+ * generation and schedules nothing.
+ */
+static struct wlan_objmgr_vdev *sme_helper_del_deferred_vdev;
+static void sme_helper_del_deferred_work_fn(struct work_struct *work);
+static DECLARE_WORK(sme_helper_del_deferred_work,
+		    sme_helper_del_deferred_work_fn);
 
 /*
  * Helper create-failure quarantine. The firmware VDEV_CREATE is sent
@@ -4786,11 +4839,57 @@ QDF_STATUS sme_vdev_delete(mac_handle_t mac_handle,
  * it (generation bumped); the leaked objmgr object meanwhile keeps
  * that vdev id allocated.
  */
+/*
+ * Clean the helper CSR session under the SME global lock, as
+ * csr_process_vdev_del_rsp() does on the normal response path.
+ * Idempotent: csr_cleanup_vdev_session() no-ops on an invalid
+ * (already cleaned) session. Needed on every path that settles a
+ * helper delete without that response handler having run
+ * (delete-post failure, synthesized error callback), or the
+ * session stays active and wedges later creates for the
+ * vdev id/MAC.
+ */
+static void sme_helper_cleanup_csr_session(struct mac_context *mac,
+					   uint8_t vdev_id)
+{
+	QDF_STATUS status;
+
+	status = sme_acquire_global_lock(&mac->sme);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		sme_err("helper vdev %d CSR cleanup lock failed %d",
+			vdev_id, status);
+		return;
+	}
+	csr_cleanup_vdev_session(mac, vdev_id);
+	sme_release_global_lock(&mac->sme);
+}
+
+static void sme_helper_del_deferred_work_fn(struct work_struct *work)
+{
+	struct wlan_objmgr_vdev *vdev;
+	struct mac_context *mac;
+
+	spin_lock_bh(&sme_helper_del_lock);
+	vdev = sme_helper_del_deferred_vdev;
+	sme_helper_del_deferred_vdev = NULL;
+	spin_unlock_bh(&sme_helper_del_lock);
+	if (!vdev)
+		return;
+	sme_err("late helper delete response: reaping vdev %d",
+		wlan_vdev_get_id(vdev));
+	mac = sme_get_mac_context();
+	if (mac)
+		sme_helper_cleanup_csr_session(mac, wlan_vdev_get_id(vdev));
+	wlan_objmgr_vdev_obj_delete(vdev);
+	wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+}
+
 static QDF_STATUS sme_helper_del_cb(uint8_t vdev_id, uint32_t status,
 				    void *ctx)
 {
 	uint32_t generation = (uint32_t)(uintptr_t)ctx;
 	bool quarantined = false;
+	bool reap_deferred = false;
 
 	spin_lock_bh(&sme_helper_del_lock);
 	if (sme_helper_del_pending && vdev_id == sme_helper_del_vdev_id &&
@@ -4811,6 +4910,16 @@ static QDF_STATUS sme_helper_del_cb(uint8_t vdev_id, uint32_t status,
 			quarantined = true;
 		}
 		complete(&sme_helper_del_done);
+		/*
+		 * Waiter already timed out and transferred objmgr
+		 * deletion to the deferred owner: reap it now that
+		 * the response proves WMA/CSR no longer reference
+		 * the object through the delete chain.
+		 */
+		if (sme_helper_del_deferred_vdev &&
+		    wlan_vdev_get_id(sme_helper_del_deferred_vdev) ==
+							    vdev_id)
+			reap_deferred = true;
 	} else {
 		/*
 		 * Stale response (e.g. delivered after SSR quarantine
@@ -4823,6 +4932,8 @@ static QDF_STATUS sme_helper_del_cb(uint8_t vdev_id, uint32_t status,
 			sme_helper_del_generation);
 	}
 	spin_unlock_bh(&sme_helper_del_lock);
+	if (reap_deferred)
+		schedule_work(&sme_helper_del_deferred_work);
 	if (quarantined)
 		sme_err("helper vdev %d delete rsp status %d; quarantined "
 			"until SSR/module stop", vdev_id, (int32_t)status);
@@ -4841,6 +4952,8 @@ bool sme_mgmt_tx_helper_recreate_blocked(void)
 
 void sme_mgmt_tx_helper_quarantine_clear(void)
 {
+	struct wlan_objmgr_vdev *deferred;
+
 	spin_lock_bh(&sme_helper_del_lock);
 	if (sme_helper_create_quarantine)
 		sme_err("clearing helper create quarantine MAC "
@@ -4861,7 +4974,22 @@ void sme_mgmt_tx_helper_quarantine_clear(void)
 		sme_helper_del_generation++;
 		complete(&sme_helper_del_done);
 	}
+	deferred = sme_helper_del_deferred_vdev;
+	sme_helper_del_deferred_vdev = NULL;
 	spin_unlock_bh(&sme_helper_del_lock);
+	/*
+	 * Settle deferred deletion exactly once against the reaper
+	 * work: claiming the pointer above wins over a pending
+	 * work (it then finds NULL); cancel_work_sync() waits out
+	 * a running work that already claimed it, so generic
+	 * shutdown cannot obj-delete concurrently with the reaper.
+	 * Release only the reference here: generic SSR/module
+	 * shutdown owns logical deletion of the object.
+	 */
+	cancel_work_sync(&sme_helper_del_deferred_work);
+	if (deferred)
+		wlan_objmgr_vdev_release_ref(deferred,
+					     WLAN_LEGACY_SME_ID);
 }
 
 static bool sme_helper_del_is_pending(void)
@@ -4978,6 +5106,15 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		 */
 		sme_helper_quarantine_create(
 				wlan_vdev_mlme_get_macaddr(vdev));
+		/*
+		 * The delete was never posted, so no response handler
+		 * will clean the CSR session: it is still active
+		 * (fCancelRoaming set, scan commands purged) and
+		 * would wedge later creates. Clean it here, as the
+		 * response path would. On E_INVAL (session already
+		 * invalid) this is a no-op.
+		 */
+		sme_helper_cleanup_csr_session(mac, vdev_id);
 		wlan_objmgr_vdev_obj_delete(vdev);
 		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
 		return QDF_STATUS_E_PENDING;
@@ -5013,6 +5150,12 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 			 */
 			sme_err("helper vdev %d delete rsp status %d",
 				vdev_id, (int32_t)del_status);
+			/*
+			 * A synthesized error callback bypassed
+			 * csr_process_vdev_del_rsp(); clean the CSR
+			 * session here (no-op if it already ran).
+			 */
+			sme_helper_cleanup_csr_session(mac, vdev_id);
 			wlan_objmgr_vdev_obj_delete(vdev);
 			wlan_objmgr_vdev_release_ref(vdev,
 						     WLAN_LEGACY_SME_ID);
@@ -5031,16 +5174,53 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		}
 	}
 	if (!rc) {
+		bool still_pending;
+		bool superseded;
+		uint32_t del_status;
+
+		spin_lock_bh(&sme_helper_del_lock);
+		still_pending = sme_helper_del_pending &&
+				generation == sme_helper_del_generation;
+		superseded = generation != sme_helper_del_generation;
+		del_status = sme_helper_del_status;
+		if (still_pending) {
+			/*
+			 * Transfer the extra reference and obj_delete
+			 * duty to the deferred owner (see state
+			 * comment): the late callback reaps the
+			 * object, or quarantine clear settles it on
+			 * SSR/module stop. Pending stays set, so
+			 * recreation remains blocked until then.
+			 */
+			sme_helper_del_deferred_vdev = vdev;
+		}
+		spin_unlock_bh(&sme_helper_del_lock);
+		if (still_pending) {
+			sme_err("helper vdev %d delete response timeout; "
+				"deferred objmgr reap armed", vdev_id);
+			return QDF_STATUS_E_PENDING;
+		}
+		if (superseded) {
+			sme_err("helper vdev %d delete superseded", vdev_id);
+			wlan_objmgr_vdev_release_ref(vdev,
+						     WLAN_LEGACY_SME_ID);
+			return QDF_STATUS_E_PENDING;
+		}
 		/*
-		 * Delete posted but unconfirmed. Do not obj-delete while
-		 * WMA/CSR may still reference the object, and do not let
-		 * the caller retry (create reference already released).
-		 * The objmgr object leaks until the late response clears
-		 * the pending state; that is preferable to a UAF.
+		 * Response raced the timeout and completed just
+		 * after the wait expired: settle exactly as the
+		 * completed path above instead of deferring.
 		 */
-		sme_err("helper vdev %d delete response timeout", vdev_id);
+		if (QDF_IS_STATUS_ERROR((QDF_STATUS)del_status)) {
+			sme_helper_cleanup_csr_session(mac, vdev_id);
+			wlan_objmgr_vdev_obj_delete(vdev);
+			wlan_objmgr_vdev_release_ref(vdev,
+						     WLAN_LEGACY_SME_ID);
+			return QDF_STATUS_E_PENDING;
+		}
+		wlan_objmgr_vdev_obj_delete(vdev);
 		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
-		return QDF_STATUS_E_PENDING;
+		return QDF_STATUS_SUCCESS;
 	}
 
 	wlan_objmgr_vdev_obj_delete(vdev);

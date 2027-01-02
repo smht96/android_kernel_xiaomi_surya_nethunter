@@ -17699,9 +17699,24 @@ QDF_STATUS csr_process_vdev_del_rsp(struct mac_context *mac_ctx,
 
 	if (rsp->sme_callback || rsp->sme_callback_ctx) {
 		status = sme_release_global_lock(&mac_ctx->sme);
-		if (!QDF_IS_STATUS_SUCCESS(status))
+		if (!QDF_IS_STATUS_SUCCESS(status)) {
 			sme_debug("Failed to Release Lock");
-		else {
+			/*
+			 * Helper-scoped synthesis: the CSR session
+			 * was already cleaned above, and the helper
+			 * callback only records status/quarantine,
+			 * completes its waiter and may schedule the
+			 * deferred reaper work -- none of which takes
+			 * the SME global lock -- so delivering it
+			 * here cannot deadlock, while dropping it
+			 * would strand the delete waiter/pending
+			 * state. Generic callbacks keep the old drop.
+			 */
+			if (rsp->sme_callback_ctx)
+				rsp->sme_callback_ctx(rsp->vdev_id,
+						      QDF_STATUS_E_FAILURE,
+						      rsp->sme_ctx);
+		} else {
 			if (rsp->sme_callback_ctx)
 				rsp->sme_callback_ctx(rsp->vdev_id,
 						      rsp->status,

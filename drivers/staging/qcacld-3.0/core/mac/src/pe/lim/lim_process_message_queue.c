@@ -1588,6 +1588,21 @@ lim_process_vdev_delete(struct mac_context *mac_ctx,
 	wma_handle = cds_get_context(QDF_MODULE_ID_WMA);
 	if (!wma_handle) {
 		WMA_LOGE("%s: WMA context is invalid", __func__);
+		/*
+		 * Helper-scoped synthesis: sme_callback_ctx is set
+		 * only by the hidden mgmt-TX helper delete, whose
+		 * waiter/pending state would otherwise strand until
+		 * SSR and whose param would leak. The callback only
+		 * records status/quarantine and completes the waiter
+		 * (or arms the deferred reaper); CSR cleanup and
+		 * objmgr deletion happen there.
+		 */
+		if (vdev_param && vdev_param->sme_callback_ctx) {
+			vdev_param->sme_callback_ctx(vdev_param->vdev_id,
+						     QDF_STATUS_E_FAILURE,
+						     vdev_param->sme_ctx);
+			qdf_mem_free(vdev_param);
+		}
 		return;
 	}
 	wma_vdev_detach(wma_handle, vdev_param);
