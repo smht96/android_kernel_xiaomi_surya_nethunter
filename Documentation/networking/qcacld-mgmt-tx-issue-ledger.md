@@ -1503,3 +1503,83 @@ injection NOT READY, quarantine preserved.
   change; lock-order trace (mutex -> queue_lock only, no
   cancel under mutex, no new sleep under mutex). Nothing
   build- or runtime-validated.
+
+## Build record (2027-01-02, hardening-2, authorised build)
+
+Build-validated for this exact HEAD only; not runtime-validated.
+No flash/install/device/TX/injection testing was done. Injection
+remains NOT READY; C2/H9/H13/M11 remain unresolved; quarantine
+preserved; primary `qcacld-hidden-sta-implementation` untouched
+(remote `2258af07183209859eba43d7a43fb33e06bfab0f`).
+
+- Starting point: local `f86d7052099c44472ad8e264f49278a2ae208264`
+  (includes local-only `.github/workflows/build.yml` commits,
+  connector 403), remote
+  `5d8b0f6b57252ee7a46e8d9fe423ec04a886727b`. Clean tree, stale
+  `out/` removed, submodules at recorded SHAs (rtl8812au
+  `d78269e503192288c3e9d00a943d0c4c30fb24e5`, rtl88x2bu
+  `4c76b835c2317e01a693516e58b334f312b234ae`, mt76
+  `6d4d562a411b59c625874e23edcff8c598b4ce2f`).
+- Method: `bash build.sh 2>&1 | tee ../build.log` per the
+  cycle-4/round-7 checklist (resolved clang-23/ld.lld-23 and LLVM
+  binutils, all exactly 23.1.8; `nethunter_surya_defconfig`;
+  LLVM=1 LLVM_IAS=1; CROSS_COMPILE=aarch64-linux-gnu-,
+  CROSS_COMPILE_COMPAT=arm-linux-gnueabi-; Image.gz dtb.img
+  dtbo.img). A first attempt was interrupted by a VM restart
+  mid-compile and discarded; cross tools that vanished in the
+  restart were restored before rebuilding from a clean `out/`.
+- Compile errors found and fixed in focused commits (snapshot-
+  pushed; remote SHAs in parentheses):
+  1. `953e1beead2410492749c72152e2f807d61f6784`
+     (`96614314b4f146d12874327019c81809229ff06a`): scheduler_core.c
+     included `<linux/barrier.h>`, which does not exist on 4.14;
+     `smp_store_release`/`smp_load_acquire` come from
+     `<asm/barrier.h>`.
+  2. `c1e39caa4920c6352092be27dd91c83dd60def63`
+     (`5783374bd36c849f28938d58998ee32872a4c344`): declaration-
+     after-statement errors in ce_batch_send()/ce_send_single()
+     after the SRNG/NULL guard; declarations hoisted, assignments
+     unchanged.
+- Final clean build of local HEAD
+  `c1e39caa4920c6352092be27dd91c83dd60def63` (remote content
+  equivalent at `5783374bd36c849f28938d58998ee32872a4c344` except
+  the local-only workflow file): exit 0, 0 errors, 9 warnings, all
+  pre-existing and outside the hardening changes (sortextable
+  w8/w2, dtc-lexer dts_version, smack unused function, hid-qvr
+  snprintf sizeof, pcan_usb va_start, ath6kl parentheses, 2x
+  rtl8188eus rtw_cfgvendor gfp_t->u16 conversion). No new warnings
+  from qcacld/qca-wifi-host-cmn hardening code.
+- Config invariants verified: zero `=m`; CONFIG_KSU=y,
+  CONFIG_KSU_SUSFS=y, CONFIG_KSU_MANUAL_HOOK=y,
+  CONFIG_THREAD_INFO_IN_TASK=y, CONFIG_RTL8188EU=y,
+  CONFIG_CAN_SLCAN=y, CONFIG_CAN_EMS_USB=y,
+  CONFIG_CAN_KVASER_USB=y, CONFIG_ANDROID_SIMPLE_LMK=y,
+  CONFIG_QCA_CLD_WLAN=y, CONFIG_LTO_NONE=y; MEMCG/DEBUG_FS/
+  LOCALVERSION_AUTO unset; LOCALVERSION="-Nethunter";
+  QCA_CLD_WLAN_PROFILE="default";
+  CONFIG_FEATURE_MONITOR_MODE_SUPPORT := y. Kernel string:
+  `Linux version 4.14.357-Nethunter ... clang 23.1.8, LLD 23.1.8`.
+- System.map symbols present: hdd_mon_mgmt_inject_xmit,
+  hdd_mon_mgmt_inject_teardown, sme_vdev_create_mgmt_tx_helper,
+  sme_vdev_delete_mgmt_tx_helper,
+  wlan_mgmt_txrx_helper_mgmt_frame_tx, wlan_vdev_mgmt_tx_helper_*
+  (tx_begin/is_ready/tx_complete/mark_ready/mark_stopped/
+  start_and_wait/stop_and_wait/close_and_wait/close_admission),
+  scheduler_slot_active_dec, rtw_usb_probe, rtl8188eu_hal_init,
+  rtw8188eu_sec_write_cam, rtw8188eu_regd_init.
+- Images: Image.gz sha256
+  eff2097364b2aea6c9b5390b01880fe121f70c080d1fa00a3cbfb6cff22d67f1,
+  dtb.img f08547a06eb76a930c1d2bd4453e738329ebfd5418cd74c673a6a2a5139fcb31,
+  dtbo.img 4e744bef277cfe34b4633e2987885a1386084071ce240aee4ce070065bee124a
+  (zip entries hash-identical, verified by build.sh).
+- Zip: `surya_nethunter_20270102-c1e39caa-ksunext-builtin.zip`,
+  24675753 bytes, sha256
+  eb5989bdf227431e812885c5257f31666a5323c9a96ad5c2d8355ca9951147b4,
+  `unzip -t` clean, entries exactly the 15-file AnyKernel3
+  allowlist (no build.log/out). Build log kept outside the tree
+  (`../build.log`).
+- This record validates compilation/packaging of the HEAD above
+  only. It does not carry forward to later commits, and it is not
+  evidence of runtime, injection, heartbeat, or device behaviour.
+  Flash and device/TX tests still need separate authorisation;
+  C2/H9/H13/M11 dispositions must be re-read before any TX test.
