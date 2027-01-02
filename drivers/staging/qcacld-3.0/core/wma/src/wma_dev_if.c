@@ -461,7 +461,7 @@ static inline void wma_send_vdev_del_resp(struct del_vdev_params *param)
 		if (param->sme_callback_ctx)
 			param->sme_callback_ctx(param->vdev_id,
 						QDF_STATUS_E_FAILURE,
-						param->sme_ctx);
+						param->sme_ctx, true);
 		qdf_mem_free(param);
 	}
 }

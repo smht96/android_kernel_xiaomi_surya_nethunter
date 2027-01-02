@@ -1321,10 +1321,17 @@ typedef QDF_STATUS (*csr_session_close_cb)(uint8_t session_id);
  * del_vdev_params delete-response status (QDF_STATUS in a uint32_t:
  * QDF_STATUS_SUCCESS only when FW/WMA confirmed the delete), so the
  * caller can tell a confirmed delete from an error/timeout response
- * instead of treating every response as success.
+ * instead of treating every response as success. @csr_cleanup_owed
+ * is true only for a synthesized callback that bypassed
+ * csr_process_vdev_del_rsp() (which cleans the CSR session before
+ * invoking the callback): the callback owner then owes that
+ * cleanup, and must not repeat it when the normal handler ran --
+ * by the time a deferred owner runs, the vdev id/session slot may
+ * have been reused by an unrelated session.
  */
 typedef QDF_STATUS (*csr_session_close_cb_ctx)(uint8_t session_id,
-					       uint32_t status, void *ctx);
+					       uint32_t status, void *ctx,
+					       bool csr_cleanup_owed);
 
 #define CSR_IS_START_IBSS(pProfile) (eCSR_BSS_TYPE_START_IBSS == \
 				     (pProfile)->BSSType)

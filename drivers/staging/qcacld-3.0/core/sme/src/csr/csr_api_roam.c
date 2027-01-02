@@ -17712,15 +17712,16 @@ QDF_STATUS csr_process_vdev_del_rsp(struct mac_context *mac_ctx,
 			 * would strand the delete waiter/pending
 			 * state. Generic callbacks keep the old drop.
 			 */
+			/* Session already cleaned above: not owed. */
 			if (rsp->sme_callback_ctx)
 				rsp->sme_callback_ctx(rsp->vdev_id,
 						      QDF_STATUS_E_FAILURE,
-						      rsp->sme_ctx);
+						      rsp->sme_ctx, false);
 		} else {
 			if (rsp->sme_callback_ctx)
 				rsp->sme_callback_ctx(rsp->vdev_id,
 						      rsp->status,
-						      rsp->sme_ctx);
+						      rsp->sme_ctx, false);
 			else
 				rsp->sme_callback(rsp->vdev_id);
 			status = sme_acquire_global_lock(&mac_ctx->sme);

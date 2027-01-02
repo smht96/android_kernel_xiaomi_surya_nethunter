@@ -476,6 +476,8 @@ void sme_mgmt_tx_helper_quarantine(const uint8_t *macaddr);
  * destroyed wholesale: clears the create quarantine and any pending
  * delete correlation (bumping the delete generation so a late
  * response cannot complete a future delete reusing the vdev id).
+ * Sleeps (cancel_work_sync on the deferred reaper): do not call
+ * holding a lock the reaper or its waiters need.
  */
 void sme_mgmt_tx_helper_quarantine_clear(void);
 

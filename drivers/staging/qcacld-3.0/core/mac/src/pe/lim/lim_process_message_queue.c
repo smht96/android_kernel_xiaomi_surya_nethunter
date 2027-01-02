@@ -1600,7 +1600,8 @@ lim_process_vdev_delete(struct mac_context *mac_ctx,
 		if (vdev_param && vdev_param->sme_callback_ctx) {
 			vdev_param->sme_callback_ctx(vdev_param->vdev_id,
 						     QDF_STATUS_E_FAILURE,
-						     vdev_param->sme_ctx);
+						     vdev_param->sme_ctx,
+						     true);
 			qdf_mem_free(vdev_param);
 		}
 		return;
