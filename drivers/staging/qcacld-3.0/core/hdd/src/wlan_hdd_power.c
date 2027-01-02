@@ -1416,6 +1416,14 @@ QDF_STATUS hdd_wlan_shutdown(void)
 	wlan_deregister_txrx_packetdump(OL_TXRX_PDEV_ID);
 
 	/* resume wlan threads before adapter reset which does vdev destroy */
+	if (hdd_ctx->cfg80211_suspend_pm_held) {
+		void *hif_ctx = cds_get_context(QDF_MODULE_ID_HIF);
+
+		hdd_ctx->cfg80211_suspend_pm_held = false;
+		if (hif_ctx)
+			hif_pm_runtime_put(hif_ctx,
+					   RTPM_ID_SUSPEND_RESUME);
+	}
 	if (hdd_ctx->is_scheduler_suspended) {
 		scheduler_resume();
 		hdd_ctx->is_scheduler_suspended = false;
@@ -1870,6 +1878,17 @@ static int _wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
 	/* If Wifi is off, return success for system resume */
 	if (hdd_ctx->driver_status != DRIVER_MODULES_ENABLED) {
 		hdd_debug("Driver Modules not Enabled ");
+		/* Still settle a held suspend PM reference once. */
+		if (hdd_ctx->cfg80211_suspend_pm_held) {
+			void *hif_ctx =
+				cds_get_context(QDF_MODULE_ID_HIF);
+
+			hdd_ctx->cfg80211_suspend_pm_held = false;
+			hdd_ctx->is_wiphy_suspended = false;
+			if (hif_ctx)
+				hif_pm_runtime_put(hif_ctx,
+						   RTPM_ID_SUSPEND_RESUME);
+		}
 		return 0;
 	}
 
@@ -1877,9 +1896,25 @@ static int _wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
 	if (errno)
 		return errno;
 
+	/*
+	 * Resume symmetry with suspend: a duplicate or
+	 * unsolicited resume (not suspended, no PM reference
+	 * held) must neither re-run the resume sequence nor put
+	 * a runtime-PM reference that was never taken. A resume
+	 * that left is_wiphy_suspended set (early exit) may be
+	 * retried, but its PM reference was already put once.
+	 */
+	if (!hdd_ctx->is_wiphy_suspended &&
+	    !hdd_ctx->cfg80211_suspend_pm_held) {
+		hdd_debug("Wiphy not suspended; duplicate resume");
+		return 0;
+	}
 	hif_ctx = cds_get_context(QDF_MODULE_ID_HIF);
 	errno = __wlan_hdd_cfg80211_resume_wlan(wiphy);
-	hif_pm_runtime_put(hif_ctx, RTPM_ID_SUSPEND_RESUME);
+	if (hdd_ctx->cfg80211_suspend_pm_held) {
+		hdd_ctx->cfg80211_suspend_pm_held = false;
+		hif_pm_runtime_put(hif_ctx, RTPM_ID_SUSPEND_RESUME);
+	}
 
 	return errno;
 }
@@ -2170,16 +2205,33 @@ static int _wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	if (errno)
 		return errno;
 
+	/*
+	 * Duplicate suspend: __wlan_hdd_cfg80211_suspend_wlan()
+	 * is idempotent, but taking a second runtime-PM
+	 * reference here would leak it (the single matching
+	 * resume puts once). Return success before the get.
+	 */
+	if (hdd_ctx->is_wiphy_suspended ||
+	    hdd_ctx->cfg80211_suspend_pm_held) {
+		hdd_debug("Wiphy already suspended");
+		return 0;
+	}
 	hif_ctx = cds_get_context(QDF_MODULE_ID_HIF);
 	errno = hif_pm_runtime_get_sync(hif_ctx, RTPM_ID_SUSPEND_RESUME);
 	if (errno)
 		return errno;
 
 	errno = __wlan_hdd_cfg80211_suspend_wlan(wiphy, wow);
-	if (errno) {
+	if (errno || !hdd_ctx->is_wiphy_suspended) {
+		/*
+		 * Failure, or success without suspending (driver
+		 * not enabled): no resume will pair with this
+		 * get, so put it now instead of leaking it.
+		 */
 		hif_pm_runtime_put(hif_ctx, RTPM_ID_SUSPEND_RESUME);
 		return errno;
 	}
+	hdd_ctx->cfg80211_suspend_pm_held = true;
 
 	return errno;
 }

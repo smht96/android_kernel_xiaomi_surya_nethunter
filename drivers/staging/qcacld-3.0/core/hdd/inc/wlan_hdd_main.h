@@ -1881,6 +1881,16 @@ struct hdd_context {
 
 	/* Flag keeps track of wiphy suspend/resume */
 	bool is_wiphy_suspended;
+	/*
+	 * The cfg80211 suspend wrapper holds one runtime-PM
+	 * reference (RTPM_ID_SUSPEND_RESUME) from a successful
+	 * suspend until the matching resume puts it. Tracked
+	 * separately so a duplicate suspend cannot take a second
+	 * reference (leaked: one resume puts once) and a
+	 * duplicate/unsolicited resume cannot put a reference
+	 * that was never taken.
+	 */
+	bool cfg80211_suspend_pm_held;
 
 #ifdef WLAN_FEATURE_DP_BUS_BANDWIDTH
 	struct qdf_periodic_work bus_bw_work;
