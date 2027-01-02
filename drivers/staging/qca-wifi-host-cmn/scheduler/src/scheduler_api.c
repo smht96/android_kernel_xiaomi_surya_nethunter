@@ -382,7 +382,7 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	uint16_t dest_id;
 	uint16_t que_id;
 	uint32_t generation;
-	QDF_STATUS status;
+	QDF_STATUS status = QDF_STATUS_E_FAILURE;
 
 	QDF_BUG(msg);
 	if (!msg)
@@ -464,9 +464,10 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	target_mq = &(sched_ctx->queue_ctx.sch_msg_q[qidx]);
 
 	queue_msg = scheduler_core_msg_dup(msg);
-	if (!queue_msg)
+	if (!queue_msg) {
 		status = QDF_STATUS_E_NOMEM;
 		goto post_done;
+	}
 
 	/*
 	 * Authoritative gate recheck, atomic with enqueue. Lock
