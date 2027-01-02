@@ -4161,7 +4161,7 @@ static int __hdd_stop(struct net_device *dev)
 		hdd_reset_pktcapture_cb(OL_TXRX_PDEV_ID);
 
 	if (adapter->device_mode == QDF_MONITOR_MODE)
-		hdd_mon_mgmt_inject_mac_changed(adapter);
+		hdd_mon_mgmt_inject_teardown(adapter);
 
 	/*
 	 * NAN data interface is different in some sense. The traffic on NDI is
@@ -4380,12 +4380,16 @@ static int __hdd_set_mac_address(struct net_device *dev, void *addr)
 	 * The hidden mgmt-TX helper MAC is derived from the monitor
 	 * MAC and its ready key includes it. The interface is down
 	 * (checked above), so teardown normally already destroyed
-	 * the helper; call it again so a deferred/stranded helper
-	 * cannot survive the MAC change and be reused or collide
-	 * under the new monitor MAC. Idempotent.
+	 * the helper; mac_changed is the owner-aware form for this
+	 * site: it tears down a deferred/stranded helper owned by
+	 * this adapter so it cannot survive the MAC change and be
+	 * reused or collide under the new monitor MAC, and is a
+	 * no-op for an unrelated adapter (whose MAC change must not
+	 * close admission or destroy another adapter's helper).
+	 * Idempotent.
 	 */
 	if (adapter->device_mode == QDF_MONITOR_MODE)
-		hdd_mon_mgmt_inject_teardown(adapter);
+		hdd_mon_mgmt_inject_mac_changed(adapter);
 
 	hdd_update_dynamic_mac(hdd_ctx, &adapter->mac_addr, &mac_addr);
 	memcpy(&adapter->mac_addr, psta_mac_addr->sa_data, ETH_ALEN);

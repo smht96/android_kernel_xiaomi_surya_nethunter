@@ -453,6 +453,57 @@ static void hdd_mgmt_inject_close_and_purge(
 }
 
 /*
+ * Purge only @adapter's queued frames, leaving admission, the
+ * epoch and other adapters' frames untouched. Used when a
+ * non-owner monitor adapter stops while another adapter owns
+ * the global helper: its frames must not submit after it goes
+ * down, but the owner's queue/admission must not be disturbed.
+ * Detached under @queue_lock, freed outside it, exactly once.
+ */
+static void hdd_mgmt_inject_purge_adapter_frames(struct hdd_adapter *adapter)
+{
+	struct sk_buff *skb;
+	struct sk_buff *purge_head = NULL;
+	struct sk_buff *purge_tail = NULL;
+	struct sk_buff **link;
+	unsigned long flags;
+
+	spin_lock_irqsave(&hdd_mgmt_inject.queue_lock, flags);
+	link = &hdd_mgmt_inject.queue_head;
+	while (*link) {
+		skb = *link;
+		if (WLAN_HDD_GET_PRIV_PTR(HDD_MGMT_INJECT_CB(skb)->dev) !=
+		    adapter) {
+			link = &skb->next;
+			continue;
+		}
+		*link = skb->next;
+		hdd_mgmt_inject.queue_frames--;
+		hdd_mgmt_inject.queue_bytes -= skb->len;
+		skb->next = NULL;
+		skb->prev = NULL;
+		if (purge_tail)
+			purge_tail->next = skb;
+		else
+			purge_head = skb;
+		purge_tail = skb;
+	}
+	hdd_mgmt_inject.queue_tail = NULL;
+	for (skb = hdd_mgmt_inject.queue_head; skb; skb = skb->next)
+		hdd_mgmt_inject.queue_tail = skb;
+	spin_unlock_irqrestore(&hdd_mgmt_inject.queue_lock, flags);
+
+	while (purge_head) {
+		skb = purge_head;
+		purge_head = skb->next;
+		skb->next = NULL;
+		atomic64_inc(&hdd_mgmt_inject.dropped_stale);
+		atomic64_inc(&hdd_mgmt_inject.rejected);
+		hdd_mgmt_inject_release_queued(skb, true);
+	}
+}
+
+/*
  * Download completion callback for
  * wlan_mgmt_txrx_helper_mgmt_frame_tx(). The MGMT_TXRX layer holds
  * the helper vdev reference and TX reservation until this returns;
@@ -814,6 +865,17 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	 * collide with that stale FW state; block until the delete
 	 * response arrives or SSR/module stop clears quarantine.
 	 */
+	/*
+	 * An unsettled quarantine-clear debt means SME quarantine
+	 * state is still uncleared and the sleeping clear cannot
+	 * run under this mutex. Fail closed with E_BUSY (the
+	 * ensure work settles the debt on exit; the next frame
+	 * retries) instead of racing the clear into a create.
+	 */
+	if (hdd_mgmt_inject.quarantine_clear_pending) {
+		hdd_err("helper creation blocked: quarantine clear owed");
+		return QDF_STATUS_E_BUSY;
+	}
 	if (sme_mgmt_tx_helper_recreate_blocked()) {
 		hdd_err("helper recreation blocked by quarantine");
 		return QDF_STATUS_E_BUSY;
@@ -963,6 +1025,16 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 	struct hdd_adapter *adapter;
 	uint32_t freq;
 
+	/*
+	 * Settle any quarantine-clear debt before taking the
+	 * lifecycle mutex (the clear sleeps in cancel_work_sync
+	 * and must run unlocked), so this run's create attempt is
+	 * not spuriously E_BUSY-blocked by a debt an earlier
+	 * invalidate recorded. Every exit below settles again for
+	 * a debt recorded during this run (invalidate in ensure/
+	 * destroy), instead of only the final exit.
+	 */
+	hdd_mgmt_inject_quarantine_clear_if_pending();
 	mutex_lock(&hdd_mgmt_inject.lock);
 	if (hdd_mgmt_inject_shutdown_snapshot(NULL)) {
 		/*
@@ -972,8 +1044,7 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 		 * before cds_post_disable()/cds_close().
 		 */
 		hdd_mgmt_inject_clear_pending_locked();
-		mutex_unlock(&hdd_mgmt_inject.lock);
-		return;
+		goto out;
 	}
 	if (hdd_mgmt_inject.teardown_pending) {
 		/*
@@ -989,8 +1060,7 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 			hdd_mgmt_inject.teardown_pending = false;
 		if (!hdd_mgmt_inject.helper_vdev)
 			hdd_mgmt_inject_clear_pending_locked();
-		mutex_unlock(&hdd_mgmt_inject.lock);
-		return;
+		goto out;
 	}
 	if (hdd_mgmt_inject.submit_wedge_pending) {
 		/*
@@ -1007,8 +1077,7 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 		hdd_mgmt_inject.submit_wedge_pending = false;
 		if (!hdd_mgmt_inject_target_usable()) {
 			hdd_mgmt_inject_clear_pending_locked();
-			mutex_unlock(&hdd_mgmt_inject.lock);
-			return;
+			goto out;
 		}
 		if (hdd_mgmt_inject.helper_vdev) {
 			hdd_err("destroying submit-wedged helper for "
@@ -1017,15 +1086,13 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 		}
 		if (hdd_mgmt_inject.helper_vdev) {
 			hdd_mgmt_inject_clear_pending_locked();
-			mutex_unlock(&hdd_mgmt_inject.lock);
-			return;
+			goto out;
 		}
 	}
 	if (!hdd_mgmt_inject_target_usable() ||
 	    !hdd_mgmt_inject_pending_valid_locked()) {
 		hdd_mgmt_inject_clear_pending_locked();
-		mutex_unlock(&hdd_mgmt_inject.lock);
-		return;
+		goto out;
 	}
 	/*
 	 * Keep the pending reference held across ensure so the adapter
@@ -1036,6 +1103,7 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 	hdd_mgmt_inject_ensure_helper_locked(adapter, freq);
 	if (hdd_mgmt_inject.pending_adapter == adapter)
 		hdd_mgmt_inject_clear_pending_locked();
+out:
 	mutex_unlock(&hdd_mgmt_inject.lock);
 	hdd_mgmt_inject_quarantine_clear_if_pending();
 }
@@ -1286,6 +1354,7 @@ static void hdd_mgmt_inject_tx_work(struct work_struct *work)
 			 * reg refusal, but tx_work never scheduled it.
 			 */
 			if (hdd_mgmt_inject.helper_vdev &&
+			    hdd_mgmt_inject.adapter == adapter &&
 			    hdd_mgmt_inject.helper_freq == cb->freq &&
 			    !hdd_mgmt_inject.teardown_pending &&
 			    !hdd_mgmt_inject_shutdown_snapshot(NULL)) {
@@ -1539,6 +1608,42 @@ void hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter)
 
 void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 {
+	bool other_owner;
+
+	/*
+	 * Owner-aware stop: if another adapter owns the helper or
+	 * a pending ensure, this stop must not close the global
+	 * admission, purge the owner's frames, cancel its works
+	 * or destroy its helper. Clear only the stopping
+	 * adapter's confirmed channel, purge only its queued
+	 * frames, and reschedule a stranded teardown retry (its
+	 * retry work may have been cancelled by an earlier full
+	 * teardown) so the closing helper is not left stranded.
+	 */
+	mutex_lock(&hdd_mgmt_inject.lock);
+	other_owner = (hdd_mgmt_inject.helper_vdev &&
+		       hdd_mgmt_inject.adapter != adapter) ||
+		      (hdd_mgmt_inject.pending_adapter &&
+		       hdd_mgmt_inject.pending_adapter != adapter);
+	mutex_unlock(&hdd_mgmt_inject.lock);
+	adapter->mon_chan_freq = 0;
+	adapter->mon_bandwidth = 0;
+	if (other_owner) {
+		hdd_mgmt_inject_purge_adapter_frames(adapter);
+		mutex_lock(&hdd_mgmt_inject.lock);
+		if (hdd_mgmt_inject.teardown_pending &&
+		    hdd_mgmt_inject.helper_vdev &&
+		    hdd_mgmt_inject.adapter != adapter &&
+		    !hdd_mgmt_inject_shutdown_snapshot(NULL)) {
+			hdd_mgmt_inject.teardown_retries = 0;
+			schedule_delayed_work(&hdd_mgmt_inject.ensure_work,
+					      0);
+		}
+		mutex_unlock(&hdd_mgmt_inject.lock);
+		hdd_mgmt_inject_quarantine_clear_if_pending();
+		return;
+	}
+
 	/*
 	 * Close admission and purge the queue first (single global
 	 * helper and queue; monitor open reopens admission), then
@@ -1546,25 +1651,24 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 	 * TX worker and ensure work take that mutex, so cancelling
 	 * under it would deadlock. cancel_work_sync() also waits out
 	 * a worker that rescheduled itself, and the close above
-	 * prevents any new schedule after the cancel.
+	 * prevents any new schedule after the cancel. The stopping
+	 * adapter's channel was cleared above; admission is closed
+	 * here before any new frame can snapshot a stale channel
+	 * and queue (xmit drops on zero frequency regardless).
 	 */
 	hdd_mgmt_inject_close_and_purge(
 				HDD_MGMT_INJECT_ADMISSION_CLOSED_TEARDOWN,
 				false, false);
-	/*
-	 * Clear the confirmed monitor channel: a later reopen must
-	 * not admit injection on the stale frequency before a new
-	 * channel set confirms one (xmit snapshots mon_chan_freq
-	 * and drops on zero). Admission is already closed above,
-	 * so no new frame can snapshot the stale value and queue.
-	 */
-	adapter->mon_chan_freq = 0;
-	adapter->mon_bandwidth = 0;
 	cancel_delayed_work_sync(&hdd_mgmt_inject.ensure_work);
 	cancel_work_sync(&hdd_mgmt_inject.tx_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
-	if (hdd_mgmt_inject.pending_adapter == adapter)
-		hdd_mgmt_inject_clear_pending_locked();
+	/*
+	 * Admission is closed and both works are cancelled, so a
+	 * pending ensure for any adapter is stranded: drop it
+	 * (a later frame after reopen re-records it) instead of
+	 * leaving it to fire against a closed admission.
+	 */
+	hdd_mgmt_inject_clear_pending_locked();
 	if (!cds_is_target_ready()) {
 		/*
 		 * Firmware is down (SSR/unload): STOP/DELETE responses may
@@ -1605,6 +1709,7 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 					      0);
 	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
+	hdd_mgmt_inject_quarantine_clear_if_pending();
 }
 
 void hdd_mon_mgmt_inject_mac_changed(struct hdd_adapter *adapter)

@@ -67,8 +67,14 @@ void hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter);
  * hdd_mon_mgmt_inject_teardown() - destroy helper for a monitor adapter
  * @adapter: monitor adapter being stopped
  *
- * Closes TX admission, purges queued frames, cancels the TX and
- * ensure works without holding the lifecycle mutex, waits for real
+ * Owner-aware stop path (__hdd_stop, adapter cleanup): always
+ * clears the stopping adapter's confirmed monitor channel. If
+ * another adapter owns the helper or a pending ensure, only the
+ * stopping adapter's queued frames are purged, a stranded
+ * teardown retry is rescheduled, and the other owner's helper,
+ * admission and works are left alone. Otherwise closes TX
+ * admission, purges queued frames, cancels the TX and ensure
+ * works without holding the lifecycle mutex, waits for real
  * MGMT_TXRX completions, then stops and deletes the hidden STA
  * helper through the normal SME path. Safe to call when no helper
  * was created; admission reopens on the next monitor open.
