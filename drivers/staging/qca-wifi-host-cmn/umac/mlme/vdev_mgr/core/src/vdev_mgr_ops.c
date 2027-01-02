@@ -168,8 +168,8 @@ static QDF_STATUS vdev_mgr_start_param_update(
 		state = wlan_reg_get_channel_state_for_freq(
 						pdev, des_chan->ch_freq);
 		if (state != CHANNEL_STATE_ENABLE) {
-			mlme_err("mgmt tx helper start refused freq %u "
-				 "reg state %d", des_chan->ch_freq, state);
+			mlme_err("mgmt tx helper start refused freq %u reg state %d",
+				 des_chan->ch_freq, state);
 			wlan_objmgr_pdev_release_ref(pdev, WLAN_MLME_SB_ID);
 			return QDF_STATUS_E_BUSY;
 		}

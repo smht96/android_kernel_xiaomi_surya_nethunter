@@ -2197,8 +2197,10 @@ QDF_STATUS sme_process_msg(struct mac_context *mac, struct scheduler_msg *pMsg)
 			struct del_vdev_params *rsp = pMsg->bodyptr;
 
 			if (rsp->sme_callback_ctx) {
-				/* Release first: callback must not run
-				 * under the SME global lock. */
+				/*
+				 * Release first: callback must not run
+				 * under the SME global lock.
+				 */
 				sme_release_global_lock(&mac->sme);
 				rsp->sme_callback_ctx(rsp->vdev_id,
 						      QDF_STATUS_E_FAILURE,
