@@ -485,3 +485,46 @@ fixed+build-verified; runtime still unvalidated. No flash/TX.
   processing, MCC/PS/scan overlap, drop counters).
 - No build, flash, or TX test this pass (not authorised).
   Injection not ready while C2/H9/H13/M11 remain blocked.
+
+## Independent-review follow-up (2027-01-02, no build authorised)
+
+- HB-5 cap claim corrected: capacity cap alone did NOT make
+  unmatched/duplicate/unreserved completions harmless while TX was
+  outstanding (max=31,num=30,R=1: duplicate restores to 31, phantom
+  credit; CE4 fastpath completions steal reserved credit; sync
+  restore could exceed max given pre-existing phantom). Scalar
+  outstanding count is mathematically equivalent to the cap.
+  Fixed-source (c09ad0a4c->67be3dee1): per-descriptor reserved_slot
+  flag set by reserved sendlist under ce_index_lock, captured and
+  cleared at completion/cancel consumption, restore only flagged
+  slots (legacy + SRNG); unreserved submitters clear the flag;
+  ce_batch_send/ce_send_single now hold ce_index_lock and batch
+  decrements deltacount. Cap retained as containment only.
+  Residual: HW read-index replay landing on a different legitimate
+  reserved descriptor is indistinguishable at this layer; budget
+  stays consistent with ring occupancy.
+- HB-4 re-audit defects fixed-source (ac02c0763->033253d2): worker
+  flush called void* flush_callback uncast (compile error);
+  process_fn double-read across unsynchronised deregistration;
+  legacy WMA/SYS handlers unchecked; deregister wrote map[qidx]
+  instead of map[qid]; cds_open error path freed wmi_handle before
+  scheduler flush (discard decrement in freed memory) — now
+  dispatcher_disable before err_wma_close. Unresolved: producer
+  race vs scheduler_disable can strand a message (zero-times
+  cleanup, leak not UAF after ordering fix); scheduler_deinit
+  destroys without flushing; flush callbacks in worker context
+  census showed no direct sleep/post, indirect objmgr/scan
+  listener effects unproven.
+- Peer-delete/channel-change defects fixed-source
+  (ca5dd2d5e->a708a3ffa, 304469fa3->363d960e4): peer-delete status
+  was written after detach published the param (inline/concurrent
+  delete-response callback could read SUCCESS, SME free param,
+  write into freed memory, lose quarantine) — now recorded before
+  detach. Channel change now invalidates stale pending ensure and
+  ensure work revalidates frequency, preventing helper recreation
+  on the old channel. Lock ordering sound; synchronous destroy
+  under rtnl is a latency tradeoff, not a correctness defect.
+- Validation: git diff --check clean, checkpatch 0 errors on each
+  diff (5 style checks on HB-5). No build/flash/TX authorised or
+  performed; nothing build- or runtime-validated this pass.
+  C2/H9/H13/M11 unchanged, injection not ready.
