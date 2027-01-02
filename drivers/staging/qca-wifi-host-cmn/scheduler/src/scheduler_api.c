@@ -286,9 +286,15 @@ static QDF_STATUS scheduler_deinit_locked(void)
 	 * generation bumped) and drop the in-flight count on
 	 * every exit path.
 	 */
-	qdf_wait_queue_interruptible(&sched_ctx->post_drained_wq,
-				     qdf_atomic_read(
-					     &sched_ctx->post_inflight) == 0);
+	/*
+	 * The wait must not be abandoned on a signal: destroying
+	 * queues/pool under an entered producer is a UAF, so loop
+	 * until the count actually reaches zero.
+	 */
+	while (qdf_atomic_read(&sched_ctx->post_inflight) != 0)
+		qdf_wait_queue_interruptible(&sched_ctx->post_drained_wq,
+					     qdf_atomic_read(
+						     &sched_ctx->post_inflight) == 0);
 
 	/* Retire any residue before destroying the queues. */
 	scheduler_queues_flush(sched_ctx);
