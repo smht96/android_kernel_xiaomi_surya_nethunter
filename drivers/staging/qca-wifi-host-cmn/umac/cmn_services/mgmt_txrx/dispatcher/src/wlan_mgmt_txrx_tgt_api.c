@@ -931,7 +931,7 @@ QDF_STATUS tgt_mgmt_txrx_rx_frame_handler(
 	struct mgmt_rx_handler *rx_handler;
 	struct mgmt_rx_handler *rx_handler_head = NULL, *rx_handler_tail = NULL;
 	u_int8_t *data, *ivp = NULL;
-	uint16_t buflen;
+	uint32_t buflen;
 	QDF_STATUS status = QDF_STATUS_SUCCESS;
 	bool is_from_addr_valid, is_bssid_valid;
 
@@ -955,6 +955,19 @@ QDF_STATUS tgt_mgmt_txrx_rx_frame_handler(
 	data = (uint8_t *)qdf_nbuf_data(buf);
 	wh = (struct ieee80211_frame *)data;
 	buflen = qdf_nbuf_len(buf);
+
+	/*
+	 * No caller guarantee on frame length (FW RX event buffer):
+	 * everything below dereferences the full 802.11 header
+	 * (i_fc/i_addr1-3/i_seq) and, for action frames, the
+	 * category+code bytes after it. Drop short frames instead
+	 * of reading past the nbuf.
+	 */
+	if (!data || buflen < sizeof(struct ieee80211_frame)) {
+		mgmt_txrx_err("short mgmt frame len %u", buflen);
+		qdf_nbuf_free(buf);
+		return QDF_STATUS_E_FAILURE;
+	}
 
 	/**
 	 * TO DO (calculate pdev)
@@ -1028,6 +1041,15 @@ QDF_STATUS tgt_mgmt_txrx_rx_frame_handler(
 			}
 			mpdu_data_ptr += WLAN_HDR_EXT_IV_LEN;
 		}
+	}
+
+	if ((mgmt_subtype == MGMT_SUBTYPE_ACTION ||
+	     mgmt_subtype == MGMT_SUBTYPE_ACTION_NO_ACK) &&
+	    buflen - (mpdu_data_ptr - data) <
+		    sizeof(struct action_frm_hdr)) {
+		mgmt_txrx_err("short action frame len %u", buflen);
+		qdf_nbuf_free(buf);
+		return QDF_STATUS_E_FAILURE;
 	}
 
 	frm_type = mgmt_txrx_get_frm_type(mgmt_subtype, mpdu_data_ptr);
