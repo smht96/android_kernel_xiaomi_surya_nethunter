@@ -125,6 +125,14 @@ struct scheduler_ctx {
 	 * under post_lock.
 	 */
 	qdf_spinlock_t post_lock;
+	/*
+	 * True only between final init publication and deinit
+	 * gate closure, under post_lock. Public operations that
+	 * touch queues/events/callbacks check it so a caller that
+	 * captured the static context cannot act on partially
+	 * initialised or destroying state.
+	 */
+	bool initialized;
 	bool accepting;
 	uint32_t post_generation;
 	/*
@@ -183,7 +191,28 @@ int scheduler_thread(void *arg);
  *
  * Return: QDF_STATUS based on success or failure
  */
-QDF_STATUS scheduler_create_ctx(void);
+QDF_STATUS scheduler_create_ctx(struct scheduler_ctx **sched_ctx);
+
+/**
+ * scheduler_publish_ctx() - publish fully initialised context
+ *
+ * Called as the final scheduler_init() step; before this,
+ * scheduler_get_context() returns NULL to concurrent callers.
+ *
+ * Return: none
+ */
+void scheduler_publish_ctx(void);
+
+/**
+ * scheduler_unpublish_ctx() - stop exposing the context
+ *
+ * Called during deinit before events/queues are destroyed.
+ * Callers that already captured the static context are gated
+ * by the initialized/accepting flags under post_lock.
+ *
+ * Return: none
+ */
+void scheduler_unpublish_ctx(void);
 /**
  * scheduler_destroy_ctx() - to destroy scheduler context
  *

@@ -22,6 +22,7 @@
 #include <qdf_module.h>
 #include <qdf_platform.h>
 #include <linux/mutex.h>
+#include <linux/wait.h>
 
 /*
  * Serialises scheduler lifecycle transitions (init, enable,
@@ -35,6 +36,33 @@
  */
 static DEFINE_MUTEX(scheduler_lifecycle_lock);
 static bool scheduler_lifecycle_inited;
+
+/*
+ * Enter a public operation that touches events/waitqueue/
+ * event flag: succeeds only while initialized, and counts
+ * in post_inflight so deinit (which clears initialized
+ * under post_lock, then drains post_inflight) cannot
+ * destroy that state under the operation. Every successful
+ * enter must pair with scheduler_ctx_exit().
+ */
+static bool scheduler_ctx_enter(struct scheduler_ctx *sched_ctx)
+{
+	bool entered = false;
+
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (sched_ctx->initialized) {
+		qdf_atomic_inc(&sched_ctx->post_inflight);
+		entered = true;
+	}
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	return entered;
+}
+
+static void scheduler_ctx_exit(struct scheduler_ctx *sched_ctx)
+{
+	if (qdf_atomic_dec_and_test(&sched_ctx->post_inflight))
+		qdf_wake_up_interruptible(&sched_ctx->post_drained_wq);
+}
 
 static QDF_STATUS scheduler_disable_locked(void)
 {
@@ -61,9 +89,18 @@ static QDF_STATUS scheduler_disable_locked(void)
 	}
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
-	/* send shutdown signal to scheduler thread */
+	/*
+	 * Send shutdown signal to scheduler thread. Shutdown
+	 * must be visible before releasing a scheduler-suspended
+	 * worker from its resume wait, otherwise disable waits
+	 * forever for a shutdown completion the suspended worker
+	 * can never produce.
+	 */
 	qdf_atomic_set_bit(MC_SHUTDOWN_EVENT_MASK, &sched_ctx->sch_event_flag);
 	qdf_atomic_set_bit(MC_POST_EVENT_MASK, &sched_ctx->sch_event_flag);
+	qdf_atomic_clear_bit(MC_SUSPEND_EVENT_MASK,
+			     &sched_ctx->sch_event_flag);
+	qdf_event_set(&sched_ctx->resume_sch_event);
 	qdf_wake_up_interruptible(&sched_ctx->sch_wait_queue);
 
 	/* wait for scheduler thread to shutdown */
@@ -146,6 +183,9 @@ static QDF_STATUS scheduler_enable_locked(void)
 			     &sched_ctx->sch_event_flag);
 	qdf_atomic_clear_bit(MC_POST_EVENT_MASK,
 			     &sched_ctx->sch_event_flag);
+	/* A stale suspend bit must not suspend the new epoch. */
+	qdf_atomic_clear_bit(MC_SUSPEND_EVENT_MASK,
+			     &sched_ctx->sch_event_flag);
 
 	/* create the scheduler thread */
 	sched_ctx->sch_thread = qdf_create_thread(scheduler_thread, sched_ctx,
@@ -183,17 +223,10 @@ static QDF_STATUS scheduler_init_locked(void)
 
 	sched_debug("Initializing Scheduler");
 
-	status = scheduler_create_ctx();
+	status = scheduler_create_ctx(&sched_ctx);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		sched_fatal("Failed to create context; status:%d", status);
 		return status;
-	}
-
-	sched_ctx = scheduler_get_context();
-	QDF_BUG(sched_ctx);
-	if (!sched_ctx) {
-		status = QDF_STATUS_E_FAILURE;
-		goto ctx_destroy;
 	}
 
 	status = scheduler_queues_init(sched_ctx);
@@ -230,6 +263,11 @@ static QDF_STATUS scheduler_init_locked(void)
 		       sched_ctx,
 		       QDF_TIMER_TYPE_SW);
 
+	/*
+	 * Publish only now that queues, mappings, events,
+	 * waitqueue and timer are fully initialised.
+	 */
+	scheduler_publish_ctx();
 	qdf_register_mc_timer_callback(scheduler_mc_timer_callback);
 
 	return QDF_STATUS_SUCCESS;
@@ -273,9 +311,11 @@ static QDF_STATUS scheduler_deinit_locked(void)
 		scheduler_disable_locked();
 
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	sched_ctx->initialized = false;
 	sched_ctx->accepting = false;
 	sched_ctx->post_generation++;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	scheduler_unpublish_ctx();
 
 	/*
 	 * Wait for producers that passed the gate before it
@@ -287,14 +327,17 @@ static QDF_STATUS scheduler_deinit_locked(void)
 	 * every exit path.
 	 */
 	/*
-	 * The wait must not be abandoned on a signal: destroying
-	 * queues/pool under an entered producer is a UAF, so loop
-	 * until the count actually reaches zero.
+	 * Uninterruptible wait on the waitqueue head itself:
+	 * destroying queues/pool under an entered producer is a
+	 * UAF, so the wait must not be abandoned on a signal,
+	 * and an interruptible wait retried in a loop would
+	 * busy-spin while a signal is pending. Every entered
+	 * producer/operation decrements post_inflight on every
+	 * exit path and wakes this queue on the transition to
+	 * zero, so the wait always terminates once they finish.
 	 */
-	while (qdf_atomic_read(&sched_ctx->post_inflight) != 0)
-		qdf_wait_queue_interruptible(&sched_ctx->post_drained_wq,
-					     qdf_atomic_read(
-						     &sched_ctx->post_inflight) == 0);
+	wait_event(sched_ctx->post_drained_wq,
+		   qdf_atomic_read(&sched_ctx->post_inflight) == 0);
 
 	/* Retire any residue before destroying the queues. */
 	scheduler_queues_flush(sched_ctx);
@@ -399,31 +442,9 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
-	/*
-	 * Posting gate, entry check: reject before allocating or
-	 * touching queues when shutdown has begun, and capture the
-	 * epoch generation. The authoritative recheck happens under
-	 * the same lock at enqueue time below; a message is only
-	 * accepted if it is queued while the gate is open in the
-	 * same generation, which is what guarantees disable's flush
-	 * (after gate close) retires every accepted message.
-	 * Rejection leaves bodyptr ownership with the producer,
-	 * matching every existing error return in this function.
-	 */
-	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
-	if (!sched_ctx->accepting) {
-		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
-		sched_err("Cannot post message; scheduler thread is stopped");
-		return QDF_STATUS_E_FAILURE;
-	}
-	generation = sched_ctx->post_generation;
-	qdf_atomic_inc(&sched_ctx->post_inflight);
-	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
-
 	if (msg->reserved != 0 && msg->reserved != SYS_MSG_COOKIE) {
 		QDF_DEBUG_PANIC("Scheduler messages must be initialized");
-		status = QDF_STATUS_E_FAILURE;
-		goto post_done;
+		return QDF_STATUS_E_FAILURE;
 	}
 
 	dest_id = scheduler_get_dest_id(qid);
@@ -433,8 +454,7 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	if (que_id >= QDF_MODULE_ID_MAX || src_id >= QDF_MODULE_ID_MAX ||
 	    dest_id >= QDF_MODULE_ID_MAX) {
 		sched_err("Src_id/Dest_id invalid, cannot post message");
-		status = QDF_STATUS_E_FAILURE;
-		goto post_done;
+		return QDF_STATUS_E_FAILURE;
 	}
 	/* Target_If is a special message queue in phase 3 convergence beacause
 	 * its used by both legacy WMA and as well as new UMAC components which
@@ -454,20 +474,42 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	}
 	qdf_mtrace(src_id, dest_id, msg->type, 0xFF, 0);
 
+	/*
+	 * Posting gate, entry check: reject before allocating or
+	 * touching queues when shutdown has begun, and capture the
+	 * epoch generation. The queue mapping/handler snapshot is
+	 * taken under the same lock register/deregister use, so it
+	 * cannot observe a half-registered queue (mapping written,
+	 * handler not yet) or a half-deregistered one. A transient
+	 * unregistered queue is a plain failure, not a panic:
+	 * producers legitimately race CDS module registration.
+	 * The authoritative recheck happens under the same lock at
+	 * enqueue time below; a message is only accepted if it is
+	 * queued while the gate is open in the same generation,
+	 * which is what guarantees disable's flush (after gate
+	 * close) retires every accepted message. Rejection leaves
+	 * bodyptr ownership with the producer, matching every
+	 * existing error return in this function.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (!sched_ctx->accepting) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		sched_err("Cannot post message; scheduler thread is stopped");
+		return QDF_STATUS_E_FAILURE;
+	}
+	generation = sched_ctx->post_generation;
+	qdf_atomic_inc(&sched_ctx->post_inflight);
 	qidx = sched_ctx->queue_ctx.scheduler_msg_qid_to_qidx[que_id];
-	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
-		sched_err("Scheduler is deinitialized ignore msg");
+	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    sched_ctx->queue_ctx.sch_msg_q[qidx].qid != que_id ||
+	    !sched_ctx->queue_ctx.scheduler_msg_process_fn[qidx]) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		sched_err("Scheduler queue not registered for qid[%d]",
+			  que_id);
 		status = QDF_STATUS_E_FAILURE;
 		goto post_done;
 	}
-
-	if (!sched_ctx->queue_ctx.scheduler_msg_process_fn[qidx]) {
-		QDF_DEBUG_PANIC("callback not registered for qid[%d]", que_id);
-		status = QDF_STATUS_E_FAILURE;
-		goto post_done;
-	}
-
-	target_mq = &(sched_ctx->queue_ctx.sch_msg_q[qidx]);
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	queue_msg = scheduler_core_msg_dup(msg);
 	if (!queue_msg) {
@@ -489,6 +531,7 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	if (!sched_ctx->accepting ||
 	    generation != sched_ctx->post_generation ||
 	    qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    sched_ctx->queue_ctx.sch_msg_q[qidx].qid != que_id ||
 	    !sched_ctx->queue_ctx.scheduler_msg_process_fn[qidx]) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		scheduler_core_msg_free(queue_msg);
@@ -508,8 +551,7 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 
 	status = QDF_STATUS_SUCCESS;
 post_done:
-	if (qdf_atomic_dec_and_test(&sched_ctx->post_inflight))
-		qdf_wake_up_interruptible(&sched_ctx->post_drained_wq);
+	scheduler_ctx_exit(sched_ctx);
 	return status;
 }
 
@@ -518,24 +560,47 @@ QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
 {
 	struct scheduler_mq_ctx *ctx;
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
+	int i;
 
 	sched_enter();
 
-	QDF_BUG(sched_ctx);
-	if (!sched_ctx || qid >= QDF_MODULE_ID_MAX)
+	if (!sched_ctx || !callback || (int)qid < 0 ||
+	    qid >= QDF_MODULE_ID_MAX)
 		return QDF_STATUS_E_FAILURE;
 
 	ctx = &sched_ctx->queue_ctx;
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
-	if (sched_ctx->sch_last_qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
+	if (!sched_ctx->initialized ||
+	    ctx->scheduler_msg_qid_to_qidx[qid] <
+		    SCHEDULER_NUMBER_OF_MSG_QUEUE) {
+		/* Not initialised, or duplicate registration. */
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		sched_err("Scheduler not initialised or qid[%d] registered",
+			  qid);
+		return QDF_STATUS_E_FAILURE;
+	}
+	/*
+	 * Allocate the first free slot, not sch_last_qidx:
+	 * deregistration can free any slot, and appending would
+	 * overwrite a still-registered module's queue/handler.
+	 * sch_last_qidx is only the registered-module count.
+	 * Handler is published before the mapping so a snapshot
+	 * under post_lock never sees a mapping without a handler
+	 * (both writes are under the lock regardless).
+	 */
+	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++) {
+		if (!ctx->scheduler_msg_process_fn[i])
+			break;
+	}
+	if (i >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		sched_err("Already registered max %d no of message queues",
 			  SCHEDULER_NUMBER_OF_MSG_QUEUE);
 		return QDF_STATUS_E_FAILURE;
 	}
-	ctx->scheduler_msg_qid_to_qidx[qid] = sched_ctx->sch_last_qidx;
-	ctx->sch_msg_q[sched_ctx->sch_last_qidx].qid = qid;
-	ctx->scheduler_msg_process_fn[sched_ctx->sch_last_qidx] = callback;
+	ctx->sch_msg_q[i].qid = qid;
+	ctx->scheduler_msg_process_fn[i] = callback;
+	ctx->scheduler_msg_qid_to_qidx[qid] = i;
 	sched_ctx->sch_last_qidx++;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
@@ -552,21 +617,25 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 
 	sched_enter();
 
-	QDF_BUG(sched_ctx);
-	if (!sched_ctx || qid >= QDF_MODULE_ID_MAX)
+	if (!sched_ctx || (int)qid < 0 || qid >= QDF_MODULE_ID_MAX)
 		return QDF_STATUS_E_FAILURE;
 
 	ctx = &sched_ctx->queue_ctx;
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	qidx = ctx->scheduler_msg_qid_to_qidx[qid];
-	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
+	if (!sched_ctx->initialized ||
+	    qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    ctx->sch_msg_q[qidx].qid != qid) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		sched_exit();
 		return QDF_STATUS_E_FAILURE;
 	}
+	ctx->scheduler_msg_qid_to_qidx[qid] =
+		SCHEDULER_NUMBER_OF_MSG_QUEUE;
 	ctx->scheduler_msg_process_fn[qidx] = NULL;
-	sched_ctx->sch_last_qidx--;
-	ctx->scheduler_msg_qid_to_qidx[qid] = SCHEDULER_NUMBER_OF_MSG_QUEUE;
+	ctx->sch_msg_q[qidx].qid = QDF_MODULE_ID_MAX;
+	if (sched_ctx->sch_last_qidx)
+		sched_ctx->sch_last_qidx--;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	sched_exit();
@@ -578,38 +647,51 @@ void scheduler_resume(void)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx)
+	if (sched_ctx && scheduler_ctx_enter(sched_ctx)) {
 		qdf_event_set(&sched_ctx->resume_sch_event);
+		scheduler_ctx_exit(sched_ctx);
+	}
 }
 
 void scheduler_register_hdd_suspend_callback(hdd_suspend_callback callback)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx)
+	if (!sched_ctx)
+		return;
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (sched_ctx->initialized)
 		sched_ctx->hdd_callback = callback;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 }
 void scheduler_wake_up_controller_thread(void)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx)
+	if (sched_ctx && scheduler_ctx_enter(sched_ctx)) {
 		qdf_wake_up_interruptible(&sched_ctx->sch_wait_queue);
+		scheduler_ctx_exit(sched_ctx);
+	}
 }
 void scheduler_set_event_mask(uint32_t event_mask)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx)
+	if (sched_ctx && scheduler_ctx_enter(sched_ctx)) {
 		qdf_atomic_set_bit(event_mask, &sched_ctx->sch_event_flag);
+		scheduler_ctx_exit(sched_ctx);
+	}
 }
 
 void scheduler_clear_event_mask(uint32_t event_mask)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx)
-		qdf_atomic_clear_bit(event_mask, &sched_ctx->sch_event_flag);
+	if (sched_ctx && scheduler_ctx_enter(sched_ctx)) {
+		qdf_atomic_clear_bit(event_mask,
+				     &sched_ctx->sch_event_flag);
+		scheduler_ctx_exit(sched_ctx);
+	}
 }
 
 QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
@@ -617,6 +699,7 @@ QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
 	QDF_STATUS status;
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 	QDF_STATUS (*target_if_msg_handler)(struct scheduler_msg *);
+	scheduler_msg_process_fn_t legacy_handler;
 
 	QDF_BUG(msg);
 	if (!msg)
@@ -627,7 +710,11 @@ QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
 		return QDF_STATUS_E_FAILURE;
 
 	target_if_msg_handler = msg->callback;
-	if (!target_if_msg_handler && !sched_ctx->legacy_wma_handler)
+	/* Snapshot once under post_lock; never re-read. */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	legacy_handler = sched_ctx->legacy_wma_handler;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	if (!target_if_msg_handler && !legacy_handler)
 		return QDF_STATUS_E_FAILURE;
 
 	/* Target_If is a special message queue in phase 3 convergence beacause
@@ -641,7 +728,7 @@ QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
 	 *    directly.
 	 */
 	if (!target_if_msg_handler)
-		status = sched_ctx->legacy_wma_handler(msg);
+		status = legacy_handler(msg);
 	else
 		status = target_if_msg_handler(msg);
 
@@ -671,6 +758,7 @@ QDF_STATUS scheduler_timer_q_mq_handler(struct scheduler_msg *msg)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 	qdf_mc_timer_callback_t timer_callback;
+	scheduler_msg_process_fn_t legacy_handler;
 
 	QDF_BUG(msg);
 	if (!msg)
@@ -682,9 +770,12 @@ QDF_STATUS scheduler_timer_q_mq_handler(struct scheduler_msg *msg)
 
 	/* legacy sys message handler? */
 	if (msg->reserved != SYS_MSG_COOKIE || msg->type != SYS_MSG_ID_MC_TIMER) {
-		if (!sched_ctx->legacy_sys_handler)
+		qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+		legacy_handler = sched_ctx->legacy_sys_handler;
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		if (!legacy_handler)
 			return QDF_STATUS_E_FAILURE;
-		return sched_ctx->legacy_sys_handler(msg);
+		return legacy_handler(msg);
 	}
 
 	timer_callback = msg->callback;
@@ -744,7 +835,13 @@ QDF_STATUS scheduler_register_wma_legacy_handler(scheduler_msg_process_fn_t
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (!sched_ctx->initialized) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		return QDF_STATUS_E_FAILURE;
+	}
 	sched_ctx->legacy_wma_handler = wma_callback;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -758,7 +855,13 @@ QDF_STATUS scheduler_register_sys_legacy_handler(scheduler_msg_process_fn_t
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (!sched_ctx->initialized) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		return QDF_STATUS_E_FAILURE;
+	}
 	sched_ctx->legacy_sys_handler = sys_callback;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -771,7 +874,9 @@ QDF_STATUS scheduler_deregister_wma_legacy_handler(void)
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	sched_ctx->legacy_wma_handler = NULL;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -784,7 +889,9 @@ QDF_STATUS scheduler_deregister_sys_legacy_handler(void)
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	sched_ctx->legacy_sys_handler = NULL;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -884,6 +991,9 @@ QDF_STATUS scheduler_get_queue_size(QDF_MODULE_ID qid, uint32_t *size)
 	struct scheduler_mq_type *target_mq;
 	struct scheduler_ctx *sched_ctx;
 
+	if (!size || (int)qid < 0 || qid >= QDF_MODULE_ID_MAX)
+		return QDF_STATUS_E_INVAL;
+
 	sched_ctx = scheduler_get_context();
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
@@ -892,15 +1002,26 @@ QDF_STATUS scheduler_get_queue_size(QDF_MODULE_ID qid, uint32_t *size)
 	if (QDF_MODULE_ID_WMA == qid)
 		qid = QDF_MODULE_ID_TARGET_IF;
 
+	/*
+	 * Mapping under post_lock (register/deregister/deinit
+	 * serialisation), list count under mq_lock (insert/
+	 * remove serialisation); lock order post_lock -> mq_lock
+	 * matches enqueue.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	qidx = sched_ctx->queue_ctx.scheduler_msg_qid_to_qidx[qid];
-	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
+	if (!sched_ctx->initialized ||
+	    qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    sched_ctx->queue_ctx.sch_msg_q[qidx].qid != qid) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		sched_err("Scheduler is deinitialized");
 		return QDF_STATUS_E_FAILURE;
 	}
-
 	target_mq = &(sched_ctx->queue_ctx.sch_msg_q[qidx]);
-
+	qdf_spin_lock_irqsave(&target_mq->mq_lock);
 	*size = qdf_list_size(&target_mq->mq_list);
+	qdf_spin_unlock_irqrestore(&target_mq->mq_lock);
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	return QDF_STATUS_SUCCESS;
 }

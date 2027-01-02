@@ -17,6 +17,7 @@
  */
 
 #include <scheduler_core.h>
+#include <linux/barrier.h>
 #include <qdf_atomic.h>
 #include "qdf_flex_mem.h"
 
@@ -96,10 +97,13 @@ static inline void sched_history_stop(void) { }
 
 #endif /* WLAN_SCHED_HISTORY_SIZE */
 
-QDF_STATUS scheduler_create_ctx(void)
+QDF_STATUS scheduler_create_ctx(struct scheduler_ctx **sched_ctx)
 {
 	static bool post_gate_inited;
 	int i;
+
+	if (!sched_ctx)
+		return QDF_STATUS_E_INVAL;
 
 	/*
 	 * post_lock and post_drained_wq are initialised exactly
@@ -112,8 +116,14 @@ QDF_STATUS scheduler_create_ctx(void)
 	 * across init cycles, so a producer that captured a
 	 * generation before deinit is rejected after re-init
 	 * instead of delivering a stale message into the new
-	 * epoch. Publication happens last: producers racing
-	 * init either see no context or accepting == false.
+	 * epoch.
+	 *
+	 * The context is deliberately NOT published here:
+	 * queues, mappings, events, waitqueue and timer are
+	 * initialised by scheduler_init_locked() afterwards, and
+	 * scheduler_publish_ctx() exposes gp_sched_ctx only as
+	 * the final init step. Concurrent public callers see
+	 * either no context or a fully initialised one.
 	 */
 	if (!post_gate_inited) {
 		qdf_spinlock_create(&g_sched_ctx.post_lock);
@@ -121,20 +131,48 @@ QDF_STATUS scheduler_create_ctx(void)
 		post_gate_inited = true;
 	}
 	qdf_spin_lock_irqsave(&g_sched_ctx.post_lock);
+	g_sched_ctx.initialized = false;
 	g_sched_ctx.accepting = false;
 	g_sched_ctx.post_generation++;
 	g_sched_ctx.sch_thread = NULL;
 	g_sched_ctx.sch_last_qidx = 0;
+	g_sched_ctx.sch_event_flag = 0;
+	g_sched_ctx.watchdog_callback = NULL;
 	g_sched_ctx.hdd_callback = NULL;
 	g_sched_ctx.legacy_wma_handler = NULL;
 	g_sched_ctx.legacy_sys_handler = NULL;
-	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++)
+	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++) {
 		g_sched_ctx.queue_ctx.scheduler_msg_process_fn[i] = NULL;
+		g_sched_ctx.queue_ctx.sch_msg_q[i].qid =
+			QDF_MODULE_ID_MAX;
+	}
+	for (i = 0; i < QDF_MODULE_ID_MAX; i++)
+		g_sched_ctx.queue_ctx.scheduler_msg_qid_to_qidx[i] =
+					SCHEDULER_NUMBER_OF_MSG_QUEUE;
 	qdf_spin_unlock_irqrestore(&g_sched_ctx.post_lock);
 	qdf_flex_mem_init(&sched_pool);
-	gp_sched_ctx = &g_sched_ctx;
+	*sched_ctx = &g_sched_ctx;
 
 	return QDF_STATUS_SUCCESS;
+}
+
+void scheduler_publish_ctx(void)
+{
+	/*
+	 * Mark initialized under post_lock, then publish with a
+	 * release store so a caller that observes gp_sched_ctx
+	 * also observes queues/events/timer initialised before
+	 * this point.
+	 */
+	qdf_spin_lock_irqsave(&g_sched_ctx.post_lock);
+	g_sched_ctx.initialized = true;
+	qdf_spin_unlock_irqrestore(&g_sched_ctx.post_lock);
+	smp_store_release(&gp_sched_ctx, &g_sched_ctx);
+}
+
+void scheduler_unpublish_ctx(void)
+{
+	smp_store_release(&gp_sched_ctx, NULL);
 }
 
 QDF_STATUS scheduler_destroy_ctx(void)
@@ -147,7 +185,7 @@ QDF_STATUS scheduler_destroy_ctx(void)
 	 * context memory outlives deinit and a late producer may
 	 * still take the lock to discover the closed gate.
 	 */
-	gp_sched_ctx = NULL;
+	scheduler_unpublish_ctx();
 	qdf_flex_mem_deinit(&sched_pool);
 
 	return QDF_STATUS_SUCCESS;
@@ -155,9 +193,13 @@ QDF_STATUS scheduler_destroy_ctx(void)
 
 struct scheduler_ctx *scheduler_get_context(void)
 {
-	QDF_BUG(gp_sched_ctx);
-
-	return gp_sched_ctx;
+	/*
+	 * No QDF_BUG on NULL: public operations explicitly
+	 * handle a NULL context so late callers before init or
+	 * after deinit reject cleanly instead of panicking in
+	 * PANIC_ON_BUG builds.
+	 */
+	return smp_load_acquire(&gp_sched_ctx);
 }
 
 static QDF_STATUS scheduler_mq_init(struct scheduler_mq_type *msg_q)
@@ -225,14 +267,26 @@ static QDF_STATUS scheduler_all_queues_deinit(struct scheduler_ctx *sched_ctx)
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
-	/* De-Initialize all message queues */
-	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++)
-		scheduler_mq_deinit(&sched_ctx->queue_ctx.sch_msg_q[i]);
-
-	/* Initialize all qid to qidx mapping to invalid values */
+	/*
+	 * Invalidate mappings/handlers first, under post_lock,
+	 * so no concurrent lookup can resolve a queue that is
+	 * about to be destroyed.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	for (i = 0; i < QDF_MODULE_ID_MAX; i++)
 		sched_ctx->queue_ctx.scheduler_msg_qid_to_qidx[i] =
 					SCHEDULER_NUMBER_OF_MSG_QUEUE;
+	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++) {
+		sched_ctx->queue_ctx.scheduler_msg_process_fn[i] = NULL;
+		sched_ctx->queue_ctx.sch_msg_q[i].qid =
+			QDF_MODULE_ID_MAX;
+	}
+	sched_ctx->sch_last_qidx = 0;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+
+	/* De-Initialize all message queues */
+	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++)
+		scheduler_mq_deinit(&sched_ctx->queue_ctx.sch_msg_q[i]);
 
 	sched_exit();
 
@@ -346,6 +400,7 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 	QDF_STATUS status;
 	struct scheduler_msg *msg;
 	scheduler_msg_process_fn_t process_fn;
+	hdd_suspend_callback hdd_callback;
 
 	if (!sch_ctx) {
 		QDF_DEBUG_PANIC("sch_ctx is null");
@@ -365,8 +420,12 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 			if (qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
 						&sch_ctx->sch_event_flag)) {
 				/* Unblock anyone waiting on suspend */
-				if (gp_sched_ctx->hdd_callback)
-					gp_sched_ctx->hdd_callback();
+				qdf_spin_lock_irqsave(&sch_ctx->post_lock);
+				hdd_callback = sch_ctx->hdd_callback;
+				qdf_spin_unlock_irqrestore(
+						&sch_ctx->post_lock);
+				if (hdd_callback)
+					hdd_callback();
 			}
 
 			break;
@@ -430,8 +489,11 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 		qdf_spin_lock(&sch_ctx->sch_thread_lock);
 		qdf_event_reset(&sch_ctx->resume_sch_event);
 		/* controller thread suspend completion callback */
-		if (gp_sched_ctx->hdd_callback)
-			gp_sched_ctx->hdd_callback();
+		qdf_spin_lock_irqsave(&sch_ctx->post_lock);
+		hdd_callback = sch_ctx->hdd_callback;
+		qdf_spin_unlock_irqrestore(&sch_ctx->post_lock);
+		if (hdd_callback)
+			hdd_callback();
 		qdf_spin_unlock(&sch_ctx->sch_thread_lock);
 		/* Wait for resume indication */
 		qdf_wait_single_event(&sch_ctx->resume_sch_event, 0);
