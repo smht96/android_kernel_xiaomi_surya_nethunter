@@ -662,6 +662,7 @@ QDF_STATUS cds_open(struct wlan_objmgr_psoc *psoc)
 	struct hdd_context *hdd_ctx;
 	struct cds_context *cds_ctx;
 	mac_handle_t mac_handle;
+	bool dispatcher_disabled = false;
 
 	cds_debug("Opening CDS");
 
@@ -882,6 +883,17 @@ err_soc_detach:
 	wlan_psoc_set_dp_handle(psoc, NULL);
 
 err_wma_close:
+	/*
+	 * Stop and flush the scheduler before freeing the WMI
+	 * handle: queued WMI events carry wmi_handle in their
+	 * params, and both the handler and the discard/flush
+	 * path dereference it. Flushing after detach (the old
+	 * order) could decrement the critical-event counter in
+	 * freed memory on this error path.
+	 */
+	if (QDF_IS_STATUS_ERROR(dispatcher_disable()))
+		QDF_DEBUG_PANIC("Failed to disable dispatcher");
+	dispatcher_disabled = true;
 	cds_shutdown_notifier_purge();
 	wma_close();
 	wma_wmi_service_close();
@@ -901,7 +913,8 @@ err_sched_close:
 		QDF_DEBUG_PANIC("Failed to close CDS Scheduler");
 
 err_dispatcher_disable:
-	if (QDF_IS_STATUS_ERROR(dispatcher_disable()))
+	if (!dispatcher_disabled &&
+	    QDF_IS_STATUS_ERROR(dispatcher_disable()))
 		QDF_DEBUG_PANIC("Failed to disable dispatcher");
 
 err_wma_complete_event:

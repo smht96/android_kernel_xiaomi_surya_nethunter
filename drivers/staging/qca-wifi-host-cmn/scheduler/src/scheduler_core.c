@@ -304,6 +304,7 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 	int i;
 	QDF_STATUS status;
 	struct scheduler_msg *msg;
+	scheduler_msg_process_fn_t process_fn;
 
 	if (!sch_ctx) {
 		QDF_DEBUG_PANIC("sch_ctx is null");
@@ -337,15 +338,21 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 			continue;
 		}
 
-		if (sch_ctx->queue_ctx.scheduler_msg_process_fn[i]) {
+		/*
+		 * Snapshot the handler once: deregistration is not
+		 * synchronised with this thread, and re-reading the
+		 * pointer for the call could observe NULL (or a
+		 * re-registered handler) after the test.
+		 */
+		process_fn = sch_ctx->queue_ctx.scheduler_msg_process_fn[i];
+		if (process_fn) {
 			sch_ctx->watchdog_msg_type = msg->type;
 			sch_ctx->watchdog_callback = msg->callback;
 
 			sched_history_start(msg);
 			qdf_timer_start(&sch_ctx->watchdog_timer,
 					SCHEDULER_WATCHDOG_TIMEOUT);
-			status = sch_ctx->queue_ctx.
-					scheduler_msg_process_fn[i](msg);
+			status = process_fn(msg);
 			qdf_timer_stop(&sch_ctx->watchdog_timer);
 			sched_history_stop();
 
@@ -365,7 +372,8 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 			 * accounting its body carries.
 			 */
 			if (msg->flush_callback)
-				msg->flush_callback(msg);
+				((QDF_STATUS (*)(struct scheduler_msg *))
+				 msg->flush_callback)(msg);
 			else if (msg->bodyptr)
 				qdf_mem_free(msg->bodyptr);
 			scheduler_core_msg_free(msg);

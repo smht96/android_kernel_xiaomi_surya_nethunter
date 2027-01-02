@@ -349,7 +349,7 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 	qidx = ctx->scheduler_msg_qid_to_qidx[qid];
 	ctx->scheduler_msg_process_fn[qidx] = NULL;
 	sched_ctx->sch_last_qidx--;
-	ctx->scheduler_msg_qid_to_qidx[qidx] = SCHEDULER_NUMBER_OF_MSG_QUEUE;
+	ctx->scheduler_msg_qid_to_qidx[qid] = SCHEDULER_NUMBER_OF_MSG_QUEUE;
 
 	sched_exit();
 
@@ -409,6 +409,8 @@ QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
 		return QDF_STATUS_E_FAILURE;
 
 	target_if_msg_handler = msg->callback;
+	if (!target_if_msg_handler && !sched_ctx->legacy_wma_handler)
+		return QDF_STATUS_E_FAILURE;
 
 	/* Target_If is a special message queue in phase 3 convergence beacause
 	 * its used by both legacy WMA and as well as new UMAC components. New
@@ -461,8 +463,11 @@ QDF_STATUS scheduler_timer_q_mq_handler(struct scheduler_msg *msg)
 		return QDF_STATUS_E_FAILURE;
 
 	/* legacy sys message handler? */
-	if (msg->reserved != SYS_MSG_COOKIE || msg->type != SYS_MSG_ID_MC_TIMER)
+	if (msg->reserved != SYS_MSG_COOKIE || msg->type != SYS_MSG_ID_MC_TIMER) {
+		if (!sched_ctx->legacy_sys_handler)
+			return QDF_STATUS_E_FAILURE;
 		return sched_ctx->legacy_sys_handler(msg);
+	}
 
 	timer_callback = msg->callback;
 	QDF_BUG(timer_callback);
