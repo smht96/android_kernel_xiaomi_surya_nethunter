@@ -1,5 +1,13 @@
 # QCACLD management-TX buffer ownership and teardown audit
 
+> **SUPERSEDED / HISTORICAL (2027-01-02):** this document describes an
+> earlier state. Current state, issue status and blockers live in
+> `qcacld-mgmt-tx-issue-ledger.md` (branch
+> `qcacld-hidden-sta-hardening-2`); C2/H9/H13/M11 are unresolved and
+> injection is NOT READY. Do not follow instructions below without
+> checking them against the ledger.
+
+
 Branch `qcacld-hidden-sta-implementation`. Source evidence only;
 no runtime safety claim. Proven vs assumed is marked per claim.
 

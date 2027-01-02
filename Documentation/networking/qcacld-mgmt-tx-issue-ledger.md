@@ -1115,3 +1115,76 @@ build/runtime validated.
   C2 DMA quiescence, H9 duplicate/late completion, H13
   helper-create rollback, M11 HTC flush/cancel remain
   unresolved; quarantine preserved; injection NOT READY.
+
+## Fix round 4 (config/CI/build/packaging/docs), 2027-01-02
+
+No kernel source changes, no build/flash/install/device/TX. Local
+commits on `qcacld-hidden-sta-hardening-2` from `0e7a10007`:
+CI/packaging `80c81e17c`, safe `build.sh` `d00b6b703`, CAN select
+prefix `9fd362d8d`, defconfig/README `98f2d4927`,
+build.config/AndroidKernel.mk `4c41a9160`, plus this docs commit.
+Snapshot-pushed except `.github/workflows/build.yml`: the GitHub
+connector returns 403 for workflow files (integration lacks the
+workflows permission), so that file needs a manual push; remote
+therefore does not yet contain the CI changes.
+
+- CI verify extended: KSU_SUSFS, KSU_MANUAL_HOOK (defaults y,
+  KPROBES off), THREAD_INFO_IN_TASK, LTO_NONE, QCA_CLD_WLAN=y +
+  profile "default" + FEATURE_MONITOR_MODE_SUPPORT in qcacld
+  default_defconfig, CAN_KVASER_USB, LOCALVERSION/version
+  4.14.357-Nethunter, MEMCG/DEBUG_FS unset, zero =m.
+- Actions pinned to SHAs verified against official repos' tags;
+  permissions split (build read-only, tag-only release job write);
+  clang/LLD 23.1.8 asserted (llvm.sh unpinned, apt signature
+  verification + version assertion instead); reproducible
+  KBUILD_BUILD_TIMESTAMP from commit; only the three driver
+  submodules fetched (checkout has no per-path submodule selection;
+  kali builder not fetched). Kconfig submodule sources cannot be
+  guarded: 4.14 Kconfig has no optional source.
+- Packaging: stale-image assertions (exist, non-empty, newer than
+  build start, cmp after copy), zip-content assertions, sanitized
+  zip name with short SHA; banner/kernel.string corrected (POCO X3
+  NFC surya / POCO X3 karna, crDroid 12.11/Android 16, smht96
+  source). AnyKernel3 dtb/dtbo gitignored but still tracked;
+  deletion needs manual `git rm --cached` (snapshot cannot delete).
+- build.sh rewritten safe, mirroring CI; nethunter/Kconfig
+  `select CONFIG_CAN_EMS_USB/KVASER` prefix fixed (was selecting
+  nonexistent symbols).
+- Defconfig: 11 Kconfig-proven dead lines hand-removed (8x DOCKER*,
+  THIN_ARCHIVES, SECURITY_APPARMOR_BOOTPARAM_VALUE, DEFAULT_SECURITY
+  string), header 4.14.356->357; not regenerated, no semantic change.
+  CGROUP_NET_CLASSID is ON in final config (NET_CLS_CGROUP selects
+  it) -- README corrected.
+- Validation: `git diff --check` clean per commit, workflow YAML
+  parsed with python yaml, `bash -n build.sh`. No build run.
+
+### Ledger totals recount (2027-01-02)
+
+Table entries: 44 (2 Critical, 13 High, 22 Medium, 7 Low) =
+39 fixed-source, 4 blocked (C2, H9, H13, M11), 1 superseded
+(M12 by H10). Post-table passes (HB-4/HB-5, scheduler/CE lifecycle,
+fix rounds 1-3) fixed additional defects at fixed-source level;
+they are recorded in their sections above and are NOT included in
+the 44, so do not add the two counts together as a single total.
+Terminology: "fixed-source" = committed + source-reviewed only.
+"build-verified" applies only to the state covered by the
+2027-01-01 final residual-risk build pass; every commit after that
+pass (including fix rounds 1-4) is fixed-source at best. Current
+HEAD is NOT build-validated and nothing is runtime-validated.
+C2/H9/H13/M11 remain unresolved; injection NOT READY.
+
+### Build-readiness checklist (next authorised build)
+
+- [ ] Push `.github/workflows/build.yml` manually (connector 403),
+      or run the build locally with `bash build.sh`.
+- [ ] Confirm submodules at recorded SHAs (rtl8812au, rtl88x2bu,
+      mt76); kali builder not required.
+- [ ] clang/LLD exactly 23.1.8; `nethunter_surya_defconfig`.
+- [ ] Config invariants pass (CI Verify config step list).
+- [ ] Image.gz/dtb.img/dtbo.img produced fresh; zip contents and
+      SHA-256 recorded; kernel string 4.14.357-Nethunter.
+- [ ] Helper/inject symbols present in System.map.
+- [ ] Only after a clean build: separate authorisation for flash,
+      then device tests (FW completion emission, monitor RX
+      non-interference, channel change, SSR). C2/H9/H13/M11
+      dispositions re-read before any TX test.

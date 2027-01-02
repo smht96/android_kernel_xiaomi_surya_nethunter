@@ -1,5 +1,13 @@
 # QCACLD Internal Management-Frame Injection — Implementation Handoff
 
+> **SUPERSEDED / HISTORICAL (2027-01-02):** this document describes an
+> earlier state. Current state, issue status and blockers live in
+> `qcacld-mgmt-tx-issue-ledger.md` (branch
+> `qcacld-hidden-sta-hardening-2`); C2/H9/H13/M11 are unresolved and
+> injection is NOT READY. Do not follow instructions below without
+> checking them against the ledger.
+
+
 **Read this document before changing code.** It is the project brief and execution instruction for an AI/code agent taking over the implementation. It consolidates the goal, repository state, known findings, reference implementations, exact source paths, safety constraints and completion criteria.
 
 Last handoff refresh: 2027-01-01.
