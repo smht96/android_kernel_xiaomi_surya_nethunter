@@ -476,6 +476,13 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 	struct hif_softc *scn;
 	struct CE_ring_state *src_ring;
 	u_int32_t ctrl_addr;
+	uint32_t nentries_mask;
+	uint32_t sw_index, write_index;
+	struct CE_src_desc *src_desc_base;
+	uint32_t *src_desc;
+	struct CE_src_desc lsrc_desc = {0};
+	int deltacount = 0;
+	qdf_nbuf_t freelist = NULL, hfreelist = NULL, tempnext;
 	/*  A_target_id_t targid = TARGID(scn);*/
 
 	/*
@@ -489,17 +496,9 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 	scn = ce_state->scn;
 	src_ring = ce_state->src_ring;
 	ctrl_addr = ce_state->ctrl_addr;
-
-	uint32_t nentries_mask = src_ring->nentries_mask;
-	uint32_t sw_index, write_index;
-
-	struct CE_src_desc *src_desc_base =
+	nentries_mask = src_ring->nentries_mask;
+	src_desc_base =
 		(struct CE_src_desc *)src_ring->base_addr_owner_space;
-	uint32_t *src_desc;
-
-	struct CE_src_desc lsrc_desc = {0};
-	int deltacount = 0;
-	qdf_nbuf_t freelist = NULL, hfreelist = NULL, tempnext;
 
 	/*
 	 * Unreserved submitter: must hold ce_index_lock like every
@@ -662,6 +661,12 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 	struct hif_softc *scn;
 	struct CE_ring_state *src_ring;
 	uint32_t ctrl_addr;
+	uint32_t nentries_mask;
+	uint32_t sw_index, write_index;
+	struct CE_src_desc *src_desc_base;
+	uint32_t *src_desc;
+	struct CE_src_desc lsrc_desc = {0};
+	enum hif_ce_event_type event_type;
 	/*A_target_id_t targid = TARGID(scn);*/
 
 	if (!ce_state || !ce_state->src_ring || ce_srng_based(ce_state->scn))
@@ -669,16 +674,9 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 	scn = ce_state->scn;
 	src_ring = ce_state->src_ring;
 	ctrl_addr = ce_state->ctrl_addr;
-
-	uint32_t nentries_mask = src_ring->nentries_mask;
-	uint32_t sw_index, write_index;
-
-	struct CE_src_desc *src_desc_base =
+	nentries_mask = src_ring->nentries_mask;
+	src_desc_base =
 		(struct CE_src_desc *)src_ring->base_addr_owner_space;
-	uint32_t *src_desc;
-
-	struct CE_src_desc lsrc_desc = {0};
-	enum hif_ce_event_type event_type;
 
 	/* Unreserved submitter: serialise with reserved sendlist. */
 	qdf_spin_lock_bh(&ce_state->ce_index_lock);
