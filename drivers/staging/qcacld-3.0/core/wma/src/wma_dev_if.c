@@ -782,19 +782,24 @@ static QDF_STATUS wma_vdev_self_peer_delete(tp_wma_handle wma_handle,
 
 			wma_err("can't remove selfpeer, send rsp session: %d",
 				vdev_id);
+			/*
+			 * Record the failure before detach publishes
+			 * the param: the delete-response callback can
+			 * run inline (no sync-delete service) or on the
+			 * WMI RX thread before detach returns, reads
+			 * param->status, and SME then frees the param.
+			 * Writing it afterwards races that callback
+			 * and can write into freed memory. On detach
+			 * failure send_rsp overwrites with the detach
+			 * error, still an error, so quarantine holds.
+			 */
+			pdel_vdev_req_param->status = peer_status;
 			status = wma_handle_vdev_detach(wma_handle,
 							pdel_vdev_req_param);
 			if (QDF_IS_STATUS_ERROR(status)) {
 				wma_err("Trigger recovery for vdev %d",
 					vdev_id);
 				cds_trigger_recovery(QDF_REASON_UNSPECIFIED);
-			} else {
-				/*
-				 * Detach queued; its response callback
-				 * preserves this recorded failure instead
-				 * of masking it as delete success.
-				 */
-				pdel_vdev_req_param->status = peer_status;
 			}
 			return status;
 		}
