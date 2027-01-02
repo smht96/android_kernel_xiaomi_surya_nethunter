@@ -706,6 +706,73 @@ static void htc_issue_packets_bundle(HTC_TARGET *target,
 }
 #endif
 
+/*
+ * Reclaim the credits consumed for every packet still in
+ * @pPktQueue (the caller requeues them to the endpoint TxQueue
+ * head, where the next attempt consumes credits again).
+ * Mirrors the hif_send failure path in htc_issue_packets().
+ * With async_update the caller holds LOCK_HTC_TX; otherwise
+ * take it here, as get_htc_send_packets* (the credit
+ * consumer) runs under it.
+ */
+static void htc_reclaim_queued_credits(HTC_TARGET *target,
+				       HTC_ENDPOINT *pEndpoint,
+				       HTC_PACKET_QUEUE *pPktQueue)
+{
+	HTC_PACKET *pPacket;
+
+	if (!pEndpoint->async_update)
+		LOCK_HTC_TX(target);
+	HTC_PACKET_QUEUE_ITERATE_ALLOW_REMOVE(pPktQueue, pPacket) {
+		pEndpoint->TxCredits +=
+			pPacket->PktInfo.AsTx.CreditsUsed;
+		pPacket->PktInfo.AsTx.CreditsUsed = 0;
+	} HTC_PACKET_QUEUE_ITERATE_END;
+	if (!pEndpoint->async_update)
+		UNLOCK_HTC_TX(target);
+}
+
+/*
+ * Drop a malformed packet with an error completion instead of
+ * requeueing it at the head: a packet with no netbuf (or no
+ * fragment vaddr for the HTC header) can never be sent, so
+ * head-requeue wedged the endpoint behind it forever and each
+ * retry re-consumed credits for the whole batch. Credits are
+ * reclaimed exactly once (CreditsUsed cleared) and ownership
+ * passes to the endpoint completion callback, exactly as the
+ * endpoint TX flush does. With no netbuf, restore_tx_packet()
+ * must not run (it would unmap/pull a NULL buffer), so the
+ * callback is invoked directly; the WMI completion handles a
+ * NULL buffer, and a missing callback frees the packet shell.
+ */
+static void htc_drop_malformed_packet(HTC_TARGET *target,
+				      HTC_ENDPOINT *pEndpoint,
+				      HTC_PACKET *pPacket)
+{
+	HTC_EP_SEND_PKT_COMPLETE EpTxComplete;
+
+	if (!pEndpoint->async_update)
+		LOCK_HTC_TX(target);
+	pEndpoint->TxCredits += pPacket->PktInfo.AsTx.CreditsUsed;
+	pPacket->PktInfo.AsTx.CreditsUsed = 0;
+	if (!pEndpoint->async_update)
+		UNLOCK_HTC_TX(target);
+
+	pPacket->Status = QDF_STATUS_E_FAILURE;
+	if (GET_HTC_PACKET_NET_BUF_CONTEXT(pPacket)) {
+		send_packet_completion(target, pPacket);
+		return;
+	}
+	pPacket->PktInfo.AsTx.Flags &=
+		~(HTC_TX_PACKET_FLAG_FIXUP_NETBUF |
+		  HTC_TX_PACKET_FLAG_HTC_HEADER_IN_NETBUF_DATA);
+	EpTxComplete = pEndpoint->EpCallBacks.EpTxComplete;
+	if (EpTxComplete)
+		EpTxComplete(pEndpoint->EpCallBacks.pContext, pPacket);
+	else
+		qdf_mem_free(pPacket);
+}
+
 /**
  * htc_issue_packets() - HTC function to send packets from a queue
  * @target: HTC target on which packets need to be sent
@@ -783,20 +850,12 @@ static QDF_STATUS htc_issue_packets(HTC_TARGET *target,
 
 		netbuf = GET_HTC_PACKET_NET_BUF_CONTEXT(pPacket);
 		if (qdf_unlikely(!netbuf)) {
-			/*
-			 * Malformed packet: keep ownership with the
-			 * queue (caller requeues to TxQueue head)
-			 * instead of dereferencing NULL below or
-			 * dropping the packet and its credits, as
-			 * the map-failure path below does. No
-			 * completion callback here: with async_update
-			 * the caller holds LOCK_HTC_TX.
-			 */
+			/* Malformed: drop + reclaim, do not wedge. */
 			AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
 					("%s Invalid netbuf\n", __func__));
-			HTC_PACKET_ENQUEUE_TO_HEAD(pPktQueue, pPacket);
-			status = QDF_STATUS_E_FAILURE;
-			break;
+			htc_drop_malformed_packet(target, pEndpoint,
+						  pPacket);
+			continue;
 		}
 		/* Non-credit enabled endpoints have been mapped and setup by
 		 * now, so no need to revisit the HTC headers
@@ -809,19 +868,14 @@ static QDF_STATUS htc_issue_packets(HTC_TARGET *target,
 			pHtcHdr = (HTC_FRAME_HDR *)
 				qdf_nbuf_get_frag_vaddr(netbuf, 0);
 			if (qdf_unlikely(!pHtcHdr)) {
-				/*
-				 * Requeue at head like the map-failure
-				 * path: breaking with the packet
-				 * dequeued leaked it and the credits
-				 * already consumed for it.
-				 */
+				/* Malformed: drop + reclaim, as above. */
 				AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
 						("%s Invalid pHtcHdr\n",
 						 __func__));
-				HTC_PACKET_ENQUEUE_TO_HEAD(pPktQueue,
-							   pPacket);
-				status = QDF_STATUS_E_FAILURE;
-				break;
+				htc_drop_malformed_packet(target,
+							  pEndpoint,
+							  pPacket);
+				continue;
 			}
 
 			HTC_WRITE32(pHtcHdr,
@@ -848,7 +902,21 @@ static QDF_STATUS htc_issue_packets(HTC_TARGET *target,
 				AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
 					("%s nbuf Map Fail Endpnt %pK\n",
 					__func__, pEndpoint));
+				/*
+				 * Map failure may be transient, so
+				 * requeue -- but reclaim the credits
+				 * consumed for the whole batch first
+				 * (caller transfers it to the TxQueue
+				 * head and the next attempt consumes
+				 * credits again), as the hif_send
+				 * failure path does. Without this
+				 * every retry leaked the batch's
+				 * credits until the endpoint wedged.
+				 */
 				HTC_PACKET_ENQUEUE_TO_HEAD(pPktQueue, pPacket);
+				htc_reclaim_queued_credits(target,
+							   pEndpoint,
+							   pPktQueue);
 				status = QDF_STATUS_E_FAILURE;
 				break;
 			}

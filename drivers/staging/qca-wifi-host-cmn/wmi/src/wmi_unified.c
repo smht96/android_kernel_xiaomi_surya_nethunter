@@ -3051,41 +3051,27 @@ static void wmi_htc_tx_complete(void *ctx, HTC_PACKET *htc_pkt)
 	wmi_cmd_buf = GET_HTC_PACKET_NET_BUF_CONTEXT(htc_pkt);
 	wmi_handle = soc ? wmi_get_pdev_ep(soc, htc_pkt->Endpoint) : NULL;
 	if (!wmi_handle) {
-		struct wmi_unified *sole_owner = NULL;
-		uint32_t i, owners = 0;
-
 		/*
 		 * Endpoint no longer maps to a pdev handle. The old
-		 * early return leaked htc_pkt, the WMI buffer and
-		 * the pending_cmds increment. Free both buffers
-		 * exactly as the normal path does. Decrement
-		 * pending_cmds only when the owner is identifiable:
-		 * pdev handles are created once and removed only
-		 * together at detach, so if exactly one handle
-		 * exists in this soc it must be the sender that
-		 * incremented the counter. With zero/multiple
-		 * handles the increment is left (counter drift
-		 * until detach) rather than decrementing a
-		 * possibly-wrong handle below its true count.
+		 * early return leaked htc_pkt and the WMI buffer.
+		 * Free both exactly as the normal path does.
+		 * pending_cmds is deliberately NOT decremented:
+		 * identifying the owner would require scanning
+		 * soc->wmi_pdev[] unsynchronised against detach,
+		 * which frees the handles -- a sole-owner scan
+		 * races detach into a use-after-free / decrement
+		 * of a recreated handle. The counter drifts until
+		 * detach frees the handle anyway; that is
+		 * strictly safer than guessing.
 		 */
 		WMI_LOGE("%s: Unable to get wmi handle for ep %d\n",
 			 __func__, htc_pkt->Endpoint);
-		if (soc) {
-			for (i = 0; i < WMI_MAX_RADIOS; i++) {
-				if (soc->wmi_pdev[i]) {
-					sole_owner = soc->wmi_pdev[i];
-					owners++;
-				}
-			}
-		}
 		if (wmi_cmd_buf) {
 			qdf_mem_zero(wmi_buf_data(wmi_cmd_buf),
 				     qdf_nbuf_len(wmi_cmd_buf));
 			wmi_buf_free(wmi_cmd_buf);
 		}
 		qdf_mem_free(htc_pkt);
-		if (owners == 1)
-			qdf_atomic_dec(&sole_owner->pending_cmds);
 		return;
 	}
 	if (!wmi_cmd_buf) {
