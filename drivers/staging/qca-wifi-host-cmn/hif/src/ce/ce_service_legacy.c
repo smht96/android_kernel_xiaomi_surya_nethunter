@@ -157,15 +157,40 @@ static void ce_restore_reserved_slot(struct CE_state *CE_state,
 void ce_advance_sw_index_locked(struct CE_state *CE_state,
 				unsigned int new_sw_index)
 {
-	struct CE_ring_state *src_ring = CE_state->src_ring;
-	unsigned int nentries_mask = src_ring->nentries_mask;
-	unsigned int sw_index = src_ring->sw_index;
-	unsigned int write_index = src_ring->write_index;
+	struct CE_ring_state *src_ring;
+	unsigned int nentries_mask;
+	unsigned int sw_index;
+	unsigned int write_index;
 
-	if (!src_ring)
+	if (!CE_state || !CE_state->src_ring)
 		return;
+	/*
+	 * Callback suppression is only the reap semantics for
+	 * HTT H2T data (TXCOMPACT, non-EPPING); never consume
+	 * descriptors of a pipe whose completions must run the
+	 * send callback to retire their buffers.
+	 */
+	if (!CE_state->htt_tx_data)
+		return;
+	src_ring = CE_state->src_ring;
+	nentries_mask = src_ring->nentries_mask;
+	sw_index = src_ring->sw_index;
+	write_index = src_ring->write_index;
 
-	new_sw_index &= nentries_mask;
+	/*
+	 * Reject sentinel/corrupt HW values before masking: a
+	 * legitimate read index is < nentries, so any bit above
+	 * the mask (dead-target 0xffffffff, DDR all-ones) is
+	 * bogus. Masking it first could land inside the
+	 * outstanding window and consume descriptors HW has
+	 * not completed, freeing credits for DMA-live buffers.
+	 */
+	if (new_sw_index & ~nentries_mask) {
+		HIF_ERROR("CE%d bogus HW read index %u (sw %u write %u)",
+			  CE_state->id, new_sw_index, sw_index,
+			  write_index);
+		return;
+	}
 	if (CE_RING_DELTA(nentries_mask, sw_index, new_sw_index) >
 	    CE_RING_DELTA(nentries_mask, sw_index, write_index)) {
 		HIF_ERROR("CE%d bogus HW read index %u (sw %u write %u)",
@@ -785,6 +810,15 @@ ce_sendlist_send_legacy(struct CE_handle *copyeng,
 			queued++;
 		}
 		if (status != QDF_STATUS_SUCCESS) {
+			/*
+			 * Unreachable on SNOC (delta pre-check, dummy
+			 * target access, ce_index_lock held): queued
+			 * gather descriptors would still DMA-read a
+			 * buffer the caller unmaps/requeues on
+			 * failure. Assert rather than silently
+			 * unmark-and-fail if the contract breaks.
+			 */
+			QDF_ASSERT(queued == 0);
 			if (src_ring->reserved_slot) {
 				for (i = 0; i < queued; i++)
 					src_ring->reserved_slot[
@@ -1196,6 +1230,13 @@ ce_cancel_send_next_legacy(struct CE_handle *copyeng,
 		/* Update sw_index */
 		sw_index = CE_RING_IDX_INCR(nentries_mask, sw_index);
 		src_ring->sw_index = sw_index;
+		/*
+		 * Force completed-next to refresh hw_index from
+		 * DDR: leaving it ahead of sw_index would let
+		 * reap consume up to a stale cached value
+		 * without checking HW actually completed them.
+		 */
+		src_ring->hw_index = sw_index;
 		status = QDF_STATUS_SUCCESS;
 	} else {
 		status = QDF_STATUS_E_FAILURE;

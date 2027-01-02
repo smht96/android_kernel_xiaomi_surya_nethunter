@@ -602,9 +602,22 @@ void ce_update_tx_ring(struct CE_handle *ce_tx_hdl, uint32_t num_htt_cmpls)
 	 * stranded reservation flags.
 	 */
 	qdf_spin_lock_bh(&ce_state->ce_index_lock);
-	ce_advance_sw_index_locked(ce_state,
-		CE_RING_IDX_ADD(nentries_mask, src_ring->sw_index,
-				num_htt_cmpls));
+	/*
+	 * Validate the count before adding: CE_RING_IDX_ADD
+	 * masks, so a count >= nentries would wrap to a small
+	 * in-range index and consume uncompleted descriptors.
+	 * The count must also not exceed descriptors actually
+	 * outstanding.
+	 */
+	if (num_htt_cmpls <= CE_RING_DELTA(nentries_mask,
+					   src_ring->sw_index,
+					   src_ring->write_index))
+		ce_advance_sw_index_locked(ce_state,
+			CE_RING_IDX_ADD(nentries_mask, src_ring->sw_index,
+					num_htt_cmpls));
+	else
+		HIF_ERROR("CE%d bogus HTT completion count %u",
+			  ce_state->id, num_htt_cmpls);
 	qdf_spin_unlock_bh(&ce_state->ce_index_lock);
 }
 #else
