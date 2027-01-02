@@ -652,3 +652,49 @@ fixed+build-verified; runtime still unvalidated. No flash/TX.
   call-site/lock/ownership tracing. No build/flash/install/TX;
   nothing build- or runtime-validated. C2/H9/H13/M11 unresolved,
   quarantine preserved, injection not ready.
+
+## Scheduler regression + final source audit (2027-01-02)
+
+- Missing-braces regression fixed-source (e8e250615):
+  scheduler_post_msg_by_priority() had an unconditional
+  goto post_done after the scheduler_core_msg_dup() NULL check:
+  every successfully duplicated message leaked from the pool, was
+  never enqueued, and status was returned uninitialised (breaking
+  e.g. WMI critical-event exactly-once accounting). Braced the
+  failure block; status initialised defensively. Posting audit:
+  sole implementation, all public APIs funnel into it;
+  post_inflight inc only under post_lock when accepting, every
+  later path reaches post_done exactly once; bodyptr remains
+  producer-owned on every failure return, handler/flush-owned on
+  success (flush_callback or qdf_mem_free fallback).
+- Deinit drain fixed-source (1588cce29): interruptible wait
+  result was ignored; a signal let deinit destroy queues/pool
+  under entered producers. Now loops until post_inflight == 0.
+- CE reap HW-index validation fixed-source (c39be19b2):
+  ce_completed_send_next_nolock_legacy refreshed hw_index from
+  DDR unvalidated; beyond-write values consumed never-submitted
+  descriptors, mask-bit values spun reap loops under
+  ce_index_lock. Same rejection as ce_advance_sw_index_locked.
+- Remaining scheduler risks (documented, not fixed): pre-gate
+  delayed producer enters new epoch (no caller epoch token);
+  register/deregister qidx aliasing on partial/out-of-order use
+  (CDS flow safe, API unenforced); handler snapshot vs
+  deregistration lifetime, legacy/HDD double-read NULL-call;
+  disable-during-suspend deadlock; gate open during worker
+  shutdown (success-then-flush); disable does not drain
+  post_inflight; context publication before queues/events exist;
+  unlocked preliminary reads can debug-panic on transient
+  deregistration; get_queue_size bounds/locking latent.
+- Remaining CE risks: SRNG config does not link
+  (ce_advance_sw_index_locked legacy-only, batch/single legacy
+  format on SRNG rings); SRNG sendlist partial failure returns
+  success; SRNG recv-enqueue target-access leak; teardown
+  cleanliness assert tautology; legacy ring setup trusts HW
+  indices; hif_send_head sync restore uncapped vs budget reset;
+  reset pairing incomplete (dest/status rings, stale state).
+  Surya compiles legacy CE; SRNG items are not surya-reachable.
+- Validation: git diff --check clean; checkpatch on changed
+  files; call-site/ownership/lock tracing. No build, flash,
+  install or TX; nothing build- or runtime-validated.
+  C2/H9/H13/M11 unresolved, quarantine preserved, injection
+  NOT READY.
