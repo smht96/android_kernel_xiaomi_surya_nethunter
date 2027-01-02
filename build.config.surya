@@ -1,3 +1,7 @@
+# NOTE: AOSP build.config for the NetHunter surya kernel. The supported
+# build is CI / build.sh (nethunter_surya_defconfig, clang/LLD 23.1.8,
+# everything built in, zero modules); this file is kept consistent with
+# that config for anyone driving it via AOSP kernel build tooling.
 # Build Flags
 ARCH=arm64
 CC=clang
@@ -14,7 +18,7 @@ LINUX_GCC_CROSS_COMPILE_PREBUILTS_BIN=prebuilts/gcc/linux-x86/aarch64/aarch64-el
 LINUX_GCC_CROSS_COMPILE_ARM32_PREBUILTS_BIN=prebuilts/gcc/linux-x86/arm/arm-eabi/bin
 
 # Define Defconfig
-DEFCONFIG=surya_defconfig
+DEFCONFIG=nethunter_surya_defconfig
 KERNEL_DIR=kernel/surya
 
 # Artifacts to be copied over for the prebuilt repo.
@@ -28,6 +32,6 @@ vmlinux
 
 # Extras
 STOP_SHIP_TRACEPRINTK=1
-IN_KERNEL_MODULES=1
+IN_KERNEL_MODULES=0
 DO_NOT_STRIP_MODULES=1
 SKIP_MRPROPER=1

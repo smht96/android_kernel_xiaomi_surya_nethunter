@@ -1,4 +1,15 @@
 #Android makefile to build kernel as a part of Android Build
+#
+# NOTE (surya NetHunter fork): this in-ROM build path is NOT the
+# supported NetHunter build and is untested for it. Use CI
+# (.github/workflows/build.yml) or build.sh, which build
+# nethunter_surya_defconfig with clang/LLD 23.1.8, everything built
+# in (zero =m) and AnyKernel3 packaging. In particular the
+# vendor/$(KERNEL_DEFCONFIG) prefixing below assumes a device tree
+# that passes a bare defconfig name; this tree's defconfig is
+# arch/arm64/configs/nethunter_surya_defconfig (no vendor/ subdir),
+# and the modules targets below are meaningless for the all-built-in
+# NetHunter config.
 PERL		= perl
 
 KERNEL_TARGET := $(strip $(INSTALLED_KERNEL_TARGET))
