@@ -916,3 +916,107 @@ below is fixed-source at best, nothing build/runtime validated.
   duplicate/late completion, H13 helper-create rollback, M11
   HTC flush/cancel remain unresolved; quarantine preserved;
   injection NOT READY.
+
+## Fix round 2 (CE/HIF/HTC/WMI), 2027-01-02
+
+Base local `cdde2a410` / remote
+`604b340bbc1de5c1a4cd6d40ac471d08205f232e` on
+`qcacld-hidden-sta-hardening-2`, verified clean and remote head
+confirmed before work; each commit snapshot-pushed via the GitHub
+connector with head verified before/after and sync record updated.
+Primary branch untouched, quarantine preserved. No build, flash,
+install, device test or management TX; fixed-source at best,
+nothing build/runtime validated.
+
+- WMI event table fixed-source (35a6360d→bf01e07a): unregister
+  swap-with-last moved event_handler/event_id but not ctx, so the
+  moved handler inherited the removed handler's rx context and a
+  later register reused stale tail ctx. Both register variants and
+  both unregister variants now mutate all three parallel arrays
+  plus max_event_idx only under soc->ctx_lock (previously ctx-only);
+  unregister clears the tail slot. RX lookup
+  (wmi_process_control_rx, __wmi_control_rx) snapshots handler+ctx
+  atomically under ctx_lock and invokes unlocked -- ctx_lock is a
+  leaf (no alloc/callbacks held), so no lock-order break; this
+  closes torn reads (wrong handler/ctx, NULL tail call) across a
+  concurrent unregister. Residual: snapshot does not extend
+  handler lifetime; a handler unregistered concurrently may run
+  once from a pre-unregister snapshot, so handler-context teardown
+  still requires caller quiescence (pre-existing contract, not
+  proven per unregister call site). NULL handle/soc/handler guards
+  added (unregister_event dereferenced wmi_handle->soc unchecked).
+- WMI TX completion fixed-source (same commit): wmi_htc_tx_complete
+  early return on unmapped endpoint leaked htc_pkt, WMI buffer and
+  the pending_cmds increment. Now frees both buffers as the normal
+  path does; pending_cmds decremented only when the owner is
+  identifiable (exactly one pdev handle exists in the soc -- handles
+  are created once and removed only together at detach, so it must
+  be the sender). Residual: zero/multiple-handle orphan leaves
+  pending_cmds drift until detach rather than decrementing a
+  possibly-wrong handle.
+- HTC accounting fixed-source (a7add4c6→e4c7a194):
+  htc_lookup_tx_packet decrements ul_outstanding_cnt only when a
+  packet is actually found/removed (miss/duplicate/late completion
+  drove it negative). htc_flush_endpoint_txlookupQ: dead guard
+  `!endpoint && endpoint->service_id` replaced with target/id
+  bounds validation before forming the pointer; dequeue+count
+  settlement under lookup->TX lock order, one decrement per flushed
+  packet, drift reset to 0 on empty queue, completion/free unlocked
+  (callbacks no longer run under LOCK_HTC_TX). reset_endpoint_states
+  explicitly resets ul_outstanding_cnt, TxCredits, TxCreditSize,
+  TxCreditsPerMaxMsg and SeqNo. TxCredits decision: flushed
+  packets' credits are NOT restored -- FW credit reports and
+  wholesale reassignment at service connect own the balance, so
+  restoring would double-count; zeroing at reset only prevents
+  spending stale credits before reconnect assignment. SeqNo is
+  debug-only. htc_tx_completion_handler EpID bounds, flush_endpoint
+  and get_tx_queue_depth bounds, htc_issue_packets NULL netbuf/frag
+  requeue-at-head (mirrors map-failure; no callback under possible
+  LOCK_HTC_TX with async_update) instead of leaking packet+credits.
+  Residuals (M11): lookup flush with call_ep_callback=false still
+  frees only the HTC packet (netbuf/pending_cmds leak on WMI SSR
+  path); htc_stop/htc_flush_surprise_remove flush lookup queues
+  only for WMI/HTC-CTRL endpoints and reset_endpoint_states
+  re-initialises queues, orphaning any unflushed packets;
+  htc_flush_endpoint_tx still completes under LOCK_HTC_TX.
+- CE/HIF/SRNG guards fixed-source (1eb9fc1f→60c13488):
+  ce_restore_reserved_slot_srng now capture-and-clears the reserved
+  flag after the pipe_info check, mirroring legacy (duplicate
+  consumption/reuse restored credit repeatedly). ce_cancel_send_next
+  legacy+SRNG and ce_revoke_recv_next SRNG check CE_state before
+  dereferencing src/dest ring; generic ce_completed_recv/send,
+  ce_revoke, ce_cancel validate copyeng/scn/ring and ce_services
+  ops before dereferencing scn. ce_init validates scn/CE_id and
+  returns NULL for attr==NULL with no existing state instead of
+  dereferencing attr->flags. hif_send_head validates
+  hif_ctx/nbuf/pipe<CE_COUNT_MAX/nbytes (non-zero, <= nbuf len)
+  before indexing pipe_info or walking fragments, returning failure
+  so HTC requeues intact (old code asserted and continued).
+  msi_data_count==0 modulo guarded at both MSI assignment sites.
+  hal_srng_setup returns NULL on NULL hal/ring_params/table, bad
+  ring_type, zero entries/entry_size or NULL ring base;
+  hal_get_srng_ring_id rejects negative ring_num;
+  hal_srng_max_entries/get_entrysize and hal_srng_src_num_reaped
+  guard NULL/zero entry_size. Residuals: other HAL inline helpers
+  still divide/modulo by entry_size/ring_size assuming a
+  setup-validated ring (setup now rejects entry_size==0); per-engine
+  CE reap paths assume ce_id_to_state[ce_id] non-NULL; SRNG paths
+  not surya-reachable (legacy CE compiled).
+- Mgmt RX short frame fixed-source (206b1808→7a441f60):
+  tgt_mgmt_txrx_rx_frame_handler had no caller length guarantee and
+  dereferenced the full 802.11 header plus action category/code.
+  Frames shorter than sizeof(ieee80211_frame), and action frames
+  without a full action_frm_hdr after the (possibly IV-shifted)
+  mpdu pointer, are dropped; buflen widened from uint16_t.
+- Skipped, needing reachability proof: CE double-init re-entry and
+  dest-ring stale-index handling (no clearly-safe guard without
+  proving the re-init/teardown ordering); documented here as
+  residuals, unchanged.
+- Validation: git diff --check clean overall and per commit;
+  checkpatch per commit 0 errors/0 warnings (WMI 6, HTC 11, CE 3,
+  mgmt 1 style checks, pre-existing type/CamelCase style in touched
+  lines). Targeted lock/ownership/caller tracing per item above.
+  No build/flash/install/device/TX. C2 DMA quiescence, H9
+  duplicate/late completion, H13 helper-create rollback, M11 HTC
+  flush/cancel remain unresolved; quarantine preserved; injection
+  NOT READY.
