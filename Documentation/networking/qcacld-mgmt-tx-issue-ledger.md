@@ -786,3 +786,133 @@ fixed+build-verified; runtime still unvalidated. No flash/TX.
   completion, H13 helper-create rollback, M11 HTC flush/
   cancel unresolved; quarantine preserved; injection
   NOT READY.
+
+## Fix round 1 (scheduler + heartbeat), 2027-01-02
+
+Base local `c826cbaf9` / remote `36ae0b770a93a1528fb91a581c0e231435e42b44`
+on `qcacld-hidden-sta-hardening-2`, verified clean before work.
+Primary branch untouched, quarantine preserved. No build, flash,
+install, device test or management TX in this round; every item
+below is fixed-source at best, nothing build/runtime validated.
+
+- Class B scheduler callback deregistration race fixed-source
+  (270dcb295→9ae308f36): per-slot state {FREE, REGISTERED,
+  DRAINING} + slot_active count + per-slot waitqueue (initialised
+  once with post_lock, never destroyed). Worker snapshots
+  process_fn/qid under post_lock only while REGISTERED and counts
+  slot_active, executes unlocked, decrements+wakes; DRAINING/FREE
+  queues are skipped with messages left queued. Queue flush
+  (deregister, disable, deinit, cds flush) counts in slot_active
+  for its whole duration. Deregister clears mapping/handler/qid
+  and marks DRAINING under post_lock, flushes the single queue
+  unlocked, waits uninterruptibly for slot_active==0, then marks
+  FREE; register only takes FREE slots with slot_active==0, so
+  old messages can never reach a re-registered handler and no
+  handler/flush callback outlives deregistration. Register and
+  deregister count in post_inflight (not the lifecycle mutex), so
+  deinit cannot destroy queues under them. Self-deregistration
+  from the worker thread (own callback) is detected
+  (current == sch_thread) and rejected; flush callbacks must not
+  deregister the slot being flushed (re-entrant deregister of a
+  DRAINING slot is rejected, mapping already cleared). No
+  callback runs under post_lock. cds_open error path: rollback/
+  deregister runs while worker runs and PE/SME still open, flush+
+  drain is safe there; cds_close: worker disabled and queues
+  flushed before deregister_all_modules at the end, active==0,
+  flush empty. Residuals: legacy WMA/SYS handlers and the HDD
+  suspend callback are snapshotted under post_lock (no NULL call)
+  but not drain-tracked; they rely on disable-before-teardown
+  ordering. Register concurrent with a disable flush that has
+  not yet reached the slot is lifecycle misuse and can flush new
+  messages; CDS does not do this.
+- C-1 fixed-source (1e4e1ebca→52b1fc7eb): all 13
+  QDF_BUG(sched_ctx) sites removed (10 scheduler_api.c, 3
+  scheduler_core.c); every site already had a NULL check
+  immediately after, so NULL context (before init/after deinit)
+  now rejects cleanly instead of panicking in PANIC_ON_BUG
+  builds. QDF_BUG on msg/callback/timer arguments retained.
+- SC-E fixed-source (same commit): NULL-handler exits in the
+  scheduler queue handlers (target_if no handler/no context,
+  timer no legacy handler/no timer callback/no context, os_if/
+  mlme/scan no callback) now run flush_callback (or free
+  bodyptr) and clear both fields, since the body provably was
+  not consumed. Ownership contract documented at
+  scheduler_msg_process_fn_t: a handler that ran owns the body
+  even on error and the worker never flushes after it, so
+  consumed-then-error cannot double-free. Residual: PE/SME
+  handlers returning E_FAILURE on NULL mac_ctx still leak the
+  body; not flushed there because flush callbacks may dereference
+  the closed MAC context.
+- SC-A suspend lost-wakeup fixed-source (2f7589c7a→695da3a52):
+  HDD re-arms mc_sus_event_var with reinit_completion() before
+  setting the suspend mask (it was init-once, so a stale/late
+  complete() poisoned the next suspend); suspend timeout now
+  clears the mask and calls scheduler_resume() unconditionally
+  instead of goto resume_tx leaving a just-suspending worker
+  parked forever with is_scheduler_suspended false.
+  scheduler_resume() clears the suspend bit and sets the resume
+  event under sch_thread_lock, serialised against the worker's
+  test-and-clear + event reset under the same lock, closing the
+  reset-erases-resume race. Worker also checks the suspend bit
+  between messages (busy queue no longer starves the handshake
+  to timeout), leaving messages queued and re-arming POST so
+  they process after resume.
+- SC-B fixed-source (0ac41c39c→39149a7c1):
+  cds_register_all_modules() propagates the first error
+  (legacy handlers included) and rolls back exactly the modules
+  registered, in reverse order; cds_open now checks the result
+  and goes through deregister_modules/sme_close instead of
+  succeeding with a missing queue. cds_deregister_all_modules()
+  attempts every module and returns the first error instead of
+  overwriting status; cds_close logs it without aborting close
+  (worker already disabled/flushed, so no dispatch into freed
+  context; a leftover registration surfaces as a propagated
+  duplicate-registration failure on next cds_open).
+- HB-A fixed-source (db0f1452e→b1c6db927):
+  lim_send_heart_beat_timeout_ind() no longer posts
+  bodyptr=&gpSession[i] with NULL flush_callback (queue flush
+  would qdf_mem_free an interior array pointer). Message now
+  carries bodyptr=NULL, a noop flush_callback, and
+  bodyval=vdev_id|generation<<8; generation is preserved across
+  the pe_create_session() memset and bumped per slot reuse.
+  Handler resolves via pe_find_session_by_vdev_id and validates
+  valid+generation before any dereference, rejecting stale/
+  recreated sessions.
+- HB-D fixed-source (same commit): duplicate HB trigger while
+  LimHBFailureStatus is already true is ignored both at post
+  time and in the queued-message handler, so it no longer
+  resets LimRxedBeaconCntDuringHB, resends the probe or re-arms
+  the probe timer. Residual: IBSS/DFS paths do not set
+  LimHBFailureStatus, so duplicates there are not suppressed.
+- HB-C fixed-source (same commit): currentBssBeaconCnt is
+  snapshotted at HB entry; at probe timeout, resumed beacons
+  (count advanced) or a counted probe response/beacon mark the
+  AP alive, clear LimHBFailureStatus and skip teardown (the old
+  alive path left the flag set forever). Probe TX status is
+  captured and logged; bounded retry (max 2, each with a fresh
+  full probe window) happens only when the probe provably never
+  left the host (TX error) -- retrying a successfully sent
+  probe was rejected as it only delays teardown of a dead link.
+- HB-B fixed-source (same commit): SIR_LIM_PROBE_HB_FAILURE_TIMEOUT
+  is posted at normal priority instead of put-front, so beacon/
+  probe-response messages already queued are processed and
+  counted before the timeout handler runs; other LIM timers
+  keep high priority. Chosen over timestamping responses as the
+  smallest safe change; delay is bounded by queue drain.
+- HB-E fixed-source (same commit): per-session probe deadline
+  (monotonic ms) recorded at HB entry and on retry; the shared
+  global timer expiring early for a session (another session
+  re-armed it) skips that session and re-arms the timer.
+  Re-arm uses the configured probe timeout, which is >= any
+  remaining window, so evaluation can be up to one window late
+  but never early.
+- Validation: git diff --check clean overall and per commit;
+  checkpatch per commit: slot commit 0 errors/0 warnings/2
+  checks, C-1/SC-E 0/1/0 (pre-existing typedef spacing in touched
+  context), SC-A 0/0/0, SC-B 0/0/2, heartbeat 0/5/29 (mostly
+  pre-existing CamelCase/type style in touched LIM lines).
+  Targeted lock/ownership/lifecycle tracing per item above.
+  No build/flash/install/device/TX. C2 DMA quiescence, H9
+  duplicate/late completion, H13 helper-create rollback, M11
+  HTC flush/cancel remain unresolved; quarantine preserved;
+  injection NOT READY.
