@@ -744,33 +744,55 @@ static void htc_reclaim_queued_credits(HTC_TARGET *target,
  * must not run (it would unmap/pull a NULL buffer), so the
  * callback is invoked directly; the WMI completion handles a
  * NULL buffer, and a missing callback frees the packet shell.
+ *
+ * Runtime PM: get_htc_send_packets*() took one reference per
+ * packet except AUTO_PM packets (extracted without a get),
+ * and the normal TX completion puts it for every non-AUTO_PM
+ * packet. A malformed drop never reaches that completion, so
+ * put it here -- except AUTO_PM, which never took one.
+ *
+ * Locking: with async_update the caller (htc_try_send) holds
+ * LOCK_HTC_TX across htc_issue_packets(). The completion
+ * callback must not run under it (it may re-enter HTC send),
+ * so drop the lock around the PM put + completion and retake
+ * it before returning. The packet is already detached from
+ * every queue and its credits reclaimed; TxProcessCount
+ * still excludes a concurrent drainer of this endpoint.
  */
 static void htc_drop_malformed_packet(HTC_TARGET *target,
 				      HTC_ENDPOINT *pEndpoint,
 				      HTC_PACKET *pPacket)
 {
 	HTC_EP_SEND_PKT_COMPLETE EpTxComplete;
+	wlan_rtpm_dbgid rtpm_dbgid;
 
 	if (!pEndpoint->async_update)
 		LOCK_HTC_TX(target);
 	pEndpoint->TxCredits += pPacket->PktInfo.AsTx.CreditsUsed;
 	pPacket->PktInfo.AsTx.CreditsUsed = 0;
-	if (!pEndpoint->async_update)
-		UNLOCK_HTC_TX(target);
+	UNLOCK_HTC_TX(target);
+
+	if (pPacket->PktInfo.AsTx.Tag != HTC_TX_PACKET_TAG_AUTO_PM) {
+		rtpm_dbgid = pEndpoint->service_id == HTT_DATA_MSG_SVC ?
+			RTPM_ID_HTC : RTPM_ID_WMI;
+		hif_pm_runtime_put(target->hif_dev, rtpm_dbgid);
+	}
 
 	pPacket->Status = QDF_STATUS_E_FAILURE;
 	if (GET_HTC_PACKET_NET_BUF_CONTEXT(pPacket)) {
 		send_packet_completion(target, pPacket);
-		return;
+	} else {
+		pPacket->PktInfo.AsTx.Flags &=
+			~(HTC_TX_PACKET_FLAG_FIXUP_NETBUF |
+			  HTC_TX_PACKET_FLAG_HTC_HEADER_IN_NETBUF_DATA);
+		EpTxComplete = pEndpoint->EpCallBacks.EpTxComplete;
+		if (EpTxComplete)
+			EpTxComplete(pEndpoint->EpCallBacks.pContext, pPacket);
+		else
+			qdf_mem_free(pPacket);
 	}
-	pPacket->PktInfo.AsTx.Flags &=
-		~(HTC_TX_PACKET_FLAG_FIXUP_NETBUF |
-		  HTC_TX_PACKET_FLAG_HTC_HEADER_IN_NETBUF_DATA);
-	EpTxComplete = pEndpoint->EpCallBacks.EpTxComplete;
-	if (EpTxComplete)
-		EpTxComplete(pEndpoint->EpCallBacks.pContext, pPacket);
-	else
-		qdf_mem_free(pPacket);
+	if (pEndpoint->async_update)
+		LOCK_HTC_TX(target);
 }
 
 /**

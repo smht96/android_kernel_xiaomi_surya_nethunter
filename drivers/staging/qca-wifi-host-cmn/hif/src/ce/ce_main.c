@@ -2101,7 +2101,7 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 	struct HIF_CE_state *hif_state = HIF_GET_CE_STATE(hif_ctx);
 	struct HIF_CE_pipe_info *pipe_info;
 	struct CE_handle *ce_hdl;
-	int bytes = nbytes, nfrags = 0;
+	int bytes = nbytes, nfrags = 0, frag_idx = 0;
 	struct ce_sendlist sendlist;
 	int status, i = 0;
 	unsigned int mux_id = 0;
@@ -2140,8 +2140,28 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 		qdf_dma_addr_t frag_paddr;
 		int frag_bytes;
 
-		frag_paddr = qdf_nbuf_get_frag_paddr(nbuf, nfrags);
-		frag_bytes = qdf_nbuf_get_frag_len(nbuf, nfrags);
+		/*
+		 * Bound the walk by the fragment count and skip
+		 * zero-length fragments: a zero-len fragment made
+		 * no progress on @bytes yet consumed a sendlist
+		 * slot and a num_sends_allowed debit for a
+		 * descriptor carrying no data, and inconsistent
+		 * fragment lengths could walk past the last
+		 * fragment. nbytes <= nbuf length was checked
+		 * above, so exhausting fragments with bytes left
+		 * is malformed and fails for HTC requeue.
+		 */
+		if (frag_idx >= qdf_nbuf_get_num_frags(nbuf)) {
+			HIF_ERROR("%s: frags exhausted, %d bytes left",
+				  __func__, bytes);
+			return QDF_STATUS_E_FAILURE;
+		}
+		frag_bytes = qdf_nbuf_get_frag_len(nbuf, frag_idx);
+		if (frag_bytes <= 0) {
+			frag_idx++;
+			continue;
+		}
+		frag_paddr = qdf_nbuf_get_frag_paddr(nbuf, frag_idx);
 		/*
 		 * Clear the packet offset for all but the first CE desc.
 		 */
@@ -2153,15 +2173,16 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 				    bytes ? bytes : frag_bytes,
 				    qdf_nbuf_get_frag_is_wordstream
 				    (nbuf,
-				    nfrags) ? 0 :
+				    frag_idx) ? 0 :
 				    CE_SEND_FLAG_SWAP_DISABLE,
 				    data_attr);
 		if (status != QDF_STATUS_SUCCESS) {
 			HIF_ERROR("%s: error, frag_num %d larger than limit",
-				__func__, nfrags);
+				__func__, frag_idx);
 			return status;
 		}
 		bytes -= frag_bytes;
+		frag_idx++;
 		nfrags++;
 	} while (bytes > 0);
 
