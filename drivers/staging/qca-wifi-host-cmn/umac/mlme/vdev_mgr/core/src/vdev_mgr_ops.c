@@ -139,6 +139,56 @@ static QDF_STATUS vdev_mgr_start_param_update(
 			param->channel.dfs_set_cfreq2 =
 				utils_is_dfs_cfreq2_ch(pdev);
 	}
+	if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+		enum channel_state state;
+		uint8_t nss;
+
+		/*
+		 * The helper bypasses LIM pre-vdev-start, which is
+		 * what populates these START fields for a normal
+		 * STA, so they were all zero: chan_id 0, maxregpower
+		 * 0 and preferred streams 0. Populate them from the
+		 * same sources LIM uses -- regulatory channel/power
+		 * for the frequency and the vdev NSS populated at
+		 * create (lim_pre_vdev_start() maps nss==2 to 2
+		 * chains, else 1) -- never invented constants.
+		 * regdomain above already comes from
+		 * wlan_reg_get_dfs_region() for every vdev.
+		 * maxpower/minpower/antennamax/reg_class_id are zero
+		 * for every vdev in this tree (no setter exists), so
+		 * they are left as-is rather than fabricated.
+		 *
+		 * Refuse START unless the regulatory state permits
+		 * TX initiation: passive/DFS/disabled channels may
+		 * be monitored (RX) but the helper has no CAC/radar
+		 * or passive-association basis to transmit there.
+		 * HDD refuses earlier; this is the last gate before
+		 * FW START.
+		 */
+		state = wlan_reg_get_channel_state_for_freq(
+						pdev, des_chan->ch_freq);
+		if (state != CHANNEL_STATE_ENABLE) {
+			mlme_err("mgmt tx helper start refused freq %u "
+				 "reg state %d", des_chan->ch_freq, state);
+			wlan_objmgr_pdev_release_ref(pdev, WLAN_MLME_SB_ID);
+			return QDF_STATUS_E_BUSY;
+		}
+		if (!des_chan->ch_ieee)
+			des_chan->ch_ieee = wlan_reg_freq_to_chan(
+						pdev, des_chan->ch_freq);
+		mlme_obj->mgmt.generic.maxregpower =
+			wlan_reg_get_channel_reg_power_for_freq(
+						pdev, des_chan->ch_freq);
+		nss = des_chan->ch_freq < 3000 ?
+			mlme_obj->proto.generic.nss_2g :
+			mlme_obj->proto.generic.nss_5g;
+		mlme_obj->mgmt.chainmask_info.num_rx_chain =
+							nss == 2 ? 2 : 1;
+		mlme_obj->mgmt.chainmask_info.num_tx_chain =
+							nss == 2 ? 2 : 1;
+		/* HT20 phymode is set by helper start_and_wait(). */
+		mlme_obj->proto.ht_info.allow_ht = true;
+	}
 	param->beacon_interval = mlme_obj->proto.generic.beacon_interval;
 	param->dtim_period = mlme_obj->proto.generic.dtim_period;
 	param->disable_hw_ack = mlme_obj->mgmt.generic.disable_hw_ack;

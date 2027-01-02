@@ -561,6 +561,8 @@ struct vdev_mlme_obj {
 	qdf_event_t mgmt_tx_helper_stopped;
 	bool mgmt_tx_helper_initialized;
 	bool mgmt_tx_helper_closing;
+	/* Guarded by mgmt_tx_helper_lock; see tx_begin/is_ready. */
+	bool mgmt_tx_helper_ready;
 };
 
 /**

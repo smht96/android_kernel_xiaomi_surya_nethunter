@@ -59,6 +59,7 @@ static QDF_STATUS mlme_mgmt_tx_helper_state_init(
 	qdf_atomic_init(&vdev_mlme->mgmt_tx_helper_inflight);
 	qdf_atomic_set(&vdev_mlme->mgmt_tx_helper_inflight, 0);
 	vdev_mlme->mgmt_tx_helper_closing = false;
+	vdev_mlme->mgmt_tx_helper_ready = false;
 	vdev_mlme->mgmt_tx_helper_initialized = true;
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_stopped);
@@ -99,12 +100,24 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev)
 	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
 		return QDF_STATUS_E_FAILURE;
 
-	if (vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_START ||
-	    vdev->vdev_mlme.mlme_substate !=
-					WLAN_VDEV_SS_START_CONN_PROGRESS)
-		return QDF_STATUS_E_BUSY;
-
+	/*
+	 * Admission predicate under the helper lock: ready is set
+	 * only by mark_ready() and cleared by close_admission()/
+	 * mark_stopped()/start_and_wait(), all under the same lock.
+	 * Checking mlme_state outside the lock raced a generic
+	 * DOWN: state could pass, DOWN+close could run, and the
+	 * increment below would still admit TX to a stopping
+	 * helper. The state check is kept as a belt-and-braces
+	 * predicate inside the lock.
+	 */
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	if (!vdev_mlme->mgmt_tx_helper_ready ||
+	    vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_START ||
+	    vdev->vdev_mlme.mlme_substate !=
+					WLAN_VDEV_SS_START_CONN_PROGRESS) {
+		qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+		return QDF_STATUS_E_BUSY;
+	}
 	if (vdev_mlme->mgmt_tx_helper_closing) {
 		status = QDF_STATUS_E_CANCELED;
 	} else {
@@ -137,7 +150,8 @@ bool wlan_vdev_mgmt_tx_helper_is_ready(struct wlan_objmgr_vdev *vdev)
 	 * dead helper and never recreate it.
 	 */
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
-	ready = !vdev_mlme->mgmt_tx_helper_closing &&
+	ready = vdev_mlme->mgmt_tx_helper_ready &&
+		!vdev_mlme->mgmt_tx_helper_closing &&
 		vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
 		vdev->vdev_mlme.mlme_substate ==
 				WLAN_VDEV_SS_START_CONN_PROGRESS;
@@ -186,8 +200,18 @@ void wlan_vdev_mgmt_tx_helper_mark_ready(struct wlan_objmgr_vdev *vdev)
 		return;
 
 	vdev_mlme = wlan_vdev_mlme_get_cmpt_obj(vdev);
-	if (vdev_mlme && vdev_mlme->mgmt_tx_helper_initialized)
-		qdf_event_set(&vdev_mlme->mgmt_tx_helper_ready);
+	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
+		return;
+	/*
+	 * Set ready and signal under the lock so start_and_wait()'s
+	 * reset-under-lock cannot lose this wakeup or resurrect a
+	 * stale ready after close_admission().
+	 */
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	if (!vdev_mlme->mgmt_tx_helper_closing)
+		vdev_mlme->mgmt_tx_helper_ready = true;
+	qdf_event_set(&vdev_mlme->mgmt_tx_helper_ready);
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 }
 
 void wlan_vdev_mgmt_tx_helper_mark_stopped(struct wlan_objmgr_vdev *vdev)
@@ -201,8 +225,11 @@ void wlan_vdev_mgmt_tx_helper_mark_stopped(struct wlan_objmgr_vdev *vdev)
 	if (!vdev_mlme || !vdev_mlme->mgmt_tx_helper_initialized)
 		return;
 
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	vdev_mlme->mgmt_tx_helper_ready = false;
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_ready);
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_stopped);
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 }
 
 QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
@@ -253,6 +280,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
 		qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 		return QDF_STATUS_E_CANCELED;
 	}
+	vdev_mlme->mgmt_tx_helper_ready = false;
 	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_ready);
 	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
@@ -273,6 +301,21 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
 		return QDF_STATUS_E_FAILURE;
 
 	return QDF_STATUS_SUCCESS;
+}
+
+/*
+ * Reset the stopped event under the helper lock, serializing
+ * against mark_stopped()'s set-under-lock: a stop completing
+ * concurrently either signals after this reset (wait returns) or
+ * already transitioned to INIT (callers re-check INIT after the
+ * reset), so no wakeup is lost and no stale signal is consumed.
+ */
+static void mlme_mgmt_tx_helper_reset_stopped(
+					struct vdev_mlme_obj *vdev_mlme)
+{
+	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
+	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 }
 
 QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
@@ -304,7 +347,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 		 * Defer STOP until its response arrives; the START disconnection
 		 * substate handles both START_RESP and START_REQ_FAIL.
 		 */
-		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		mlme_mgmt_tx_helper_reset_stopped(vdev_mlme);
 		status = wlan_vdev_mlme_sm_deliver_evt(
 				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
 		if (QDF_IS_STATUS_ERROR(status))
@@ -312,7 +355,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
 		   vdev->vdev_mlme.mlme_substate ==
 					WLAN_VDEV_SS_START_CONN_PROGRESS) {
-		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		mlme_mgmt_tx_helper_reset_stopped(vdev_mlme);
 		status = wlan_vdev_mlme_sm_deliver_evt(
 				vdev, WLAN_VDEV_SM_EV_CONNECTION_FAIL, 0, NULL);
 		if (QDF_IS_STATUS_ERROR(status))
@@ -330,12 +373,12 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 		 * a stale stopped signal, then re-check INIT in case the
 		 * transition raced the reset.
 		 */
-		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		mlme_mgmt_tx_helper_reset_stopped(vdev_mlme);
 		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
 			return QDF_STATUS_SUCCESS;
 	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_STOP) {
 		/* Ignore the initially-signaled/stale stopped event. */
-		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		mlme_mgmt_tx_helper_reset_stopped(vdev_mlme);
 		if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_INIT)
 			return QDF_STATUS_SUCCESS;
 	} else if (vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
@@ -354,7 +397,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 		 * bounded retry take the SUSPEND branch. Never
 		 * strand with E_BUSY.
 		 */
-		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		mlme_mgmt_tx_helper_reset_stopped(vdev_mlme);
 		status = wlan_vdev_mlme_sm_deliver_evt(
 				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
 		if (QDF_IS_STATUS_ERROR(status))
@@ -387,7 +430,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 		 * delivery runs the disconnect. Bounded: at most two
 		 * deliveries, then wait.
 		 */
-		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		mlme_mgmt_tx_helper_reset_stopped(vdev_mlme);
 		status = wlan_vdev_mlme_sm_deliver_evt(
 				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
 		if (QDF_IS_STATUS_ERROR(status))
@@ -409,7 +452,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_stop_and_wait(
 		 * defined exit (UP -> SUSPEND, DFS -> STOP); a retry
 		 * then takes the SUSPEND/STOP branch. Do not E_BUSY.
 		 */
-		qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
+		mlme_mgmt_tx_helper_reset_stopped(vdev_mlme);
 		status = wlan_vdev_mlme_sm_deliver_evt(
 				vdev, WLAN_VDEV_SM_EV_DOWN, 0, NULL);
 		if (QDF_IS_STATUS_ERROR(status))
@@ -443,6 +486,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_close_admission(
 
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	vdev_mlme->mgmt_tx_helper_closing = true;
+	vdev_mlme->mgmt_tx_helper_ready = false;
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 
 	return QDF_STATUS_SUCCESS;
