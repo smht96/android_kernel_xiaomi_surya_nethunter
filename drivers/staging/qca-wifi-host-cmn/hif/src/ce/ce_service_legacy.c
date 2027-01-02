@@ -1118,6 +1118,25 @@ ce_completed_send_next_nolock_legacy(struct CE_state *CE_state,
 	}
 	read_index = src_ring->hw_index;
 
+	/*
+	 * Reject bogus HW read indices with the same validation as
+	 * ce_advance_sw_index_locked(): bits above the mask
+	 * (dead-target sentinel/DDR garbage) or beyond write_index
+	 * would otherwise consume never-submitted descriptors, and
+	 * a value that never equals the masked sw_index would spin
+	 * the reap while-loops forever under ce_index_lock.
+	 * Reset the cached index so the next call re-reads DDR.
+	 */
+	if ((read_index & ~nentries_mask) ||
+	    CE_RING_DELTA(nentries_mask, sw_index, read_index) >
+	    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index)) {
+		HIF_ERROR("CE%d bogus HW read index %u (sw %u write %u)",
+			  CE_state->id, read_index, sw_index,
+			  src_ring->write_index);
+		src_ring->hw_index = sw_index;
+		return QDF_STATUS_E_FAILURE;
+	}
+
 	if (sw_idx)
 		*sw_idx = sw_index;
 
