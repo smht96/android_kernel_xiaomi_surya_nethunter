@@ -2053,7 +2053,15 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 		return -EAGAIN;
 	}
 
-	/* Suspend control path scheduler */
+	/*
+	 * Suspend control path scheduler. Re-arm the completion
+	 * before requesting suspend: it is only init_completion()ed
+	 * once at HDD start, so a previous suspend's complete()
+	 * would otherwise make this wait return immediately (or a
+	 * late complete() from a timed-out attempt poison the
+	 * next one).
+	 */
+	reinit_completion(&hdd_ctx->mc_sus_event_var);
 	scheduler_register_hdd_suspend_callback(hdd_suspend_cb);
 	scheduler_set_event_mask(MC_SUSPEND_EVENT);
 	scheduler_wake_up_controller_thread();
@@ -2062,7 +2070,19 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	rc = wait_for_completion_timeout(&hdd_ctx->mc_sus_event_var,
 		msecs_to_jiffies(WLAN_WAIT_TIME_MCTHREAD_SUSPEND));
 	if (!rc) {
+		/*
+		 * The worker may enter the suspend wait just
+		 * after this timeout (its completion then lands
+		 * in the re-armed completion above and is
+		 * discarded by the next reinit). Resume
+		 * unconditionally -- clearing the mask alone
+		 * leaves a worker that already test-and-cleared
+		 * it parked in the resume wait forever, with
+		 * is_scheduler_suspended false so no later
+		 * resume path would ever wake it.
+		 */
 		scheduler_clear_event_mask(MC_SUSPEND_EVENT);
+		scheduler_resume();
 		hdd_err("Failed to stop mc thread");
 		goto resume_tx;
 	}

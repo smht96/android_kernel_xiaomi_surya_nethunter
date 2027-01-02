@@ -716,10 +716,26 @@ void scheduler_resume(void)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx && scheduler_ctx_enter(sched_ctx)) {
-		qdf_event_set(&sched_ctx->resume_sch_event);
-		scheduler_ctx_exit(sched_ctx);
-	}
+	if (!sched_ctx || !scheduler_ctx_enter(sched_ctx))
+		return;
+	/*
+	 * Clear the suspend request and set the resume event
+	 * under sch_thread_lock, the same lock the worker holds
+	 * while test-and-clearing the suspend bit and resetting
+	 * the resume event. That closes the lost-wakeup race:
+	 * either resume runs first (bit cleared, worker never
+	 * suspends) or the worker runs first (event already
+	 * reset, this set is latched for its wait). Setting the
+	 * event without the lock could be erased by the
+	 * worker's reset, parking it in the resume wait with
+	 * nobody left to wake it (suspend-timeout path).
+	 */
+	qdf_spin_lock(&sched_ctx->sch_thread_lock);
+	qdf_atomic_clear_bit(MC_SUSPEND_EVENT_MASK,
+			     &sched_ctx->sch_event_flag);
+	qdf_event_set(&sched_ctx->resume_sch_event);
+	qdf_spin_unlock(&sched_ctx->sch_thread_lock);
+	scheduler_ctx_exit(sched_ctx);
 }
 
 void scheduler_register_hdd_suspend_callback(hdd_suspend_callback callback)

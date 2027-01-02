@@ -446,6 +446,23 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 		}
 
 		/*
+		 * Honour a suspend request between messages, not
+		 * only once every queue has drained: a busy queue
+		 * otherwise starves the suspend handshake until
+		 * the HDD timeout. Queued messages stay queued
+		 * (exactly as for messages posted while suspended)
+		 * and the POST bit re-arms processing after
+		 * resume, including if resume clears the suspend
+		 * bit before the suspend block below runs.
+		 */
+		if (qdf_atomic_test_bit(MC_SUSPEND_EVENT_MASK,
+					&sch_ctx->sch_event_flag)) {
+			qdf_atomic_set_bit(MC_POST_EVENT_MASK,
+					   &sch_ctx->sch_event_flag);
+			break;
+		}
+
+		/*
 		 * Snapshot handler/qid and take a slot_active
 		 * reference under post_lock, only while REGISTERED.
 		 * Deregistration marks the slot DRAINING under the
@@ -499,10 +516,17 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 		i = 0;
 	}
 
-	/* Check for any Suspend Indication */
+	/*
+	 * Check for any Suspend Indication. Test-and-clear and
+	 * the resume-event reset run under sch_thread_lock,
+	 * serialised against scheduler_resume() (which clears
+	 * the bit and sets the event under the same lock), so
+	 * a resume racing suspend entry cannot be lost.
+	 * Lock order: sch_thread_lock -> post_lock.
+	 */
+	qdf_spin_lock(&sch_ctx->sch_thread_lock);
 	if (qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
 			&sch_ctx->sch_event_flag)) {
-		qdf_spin_lock(&sch_ctx->sch_thread_lock);
 		qdf_event_reset(&sch_ctx->resume_sch_event);
 		/* controller thread suspend completion callback */
 		qdf_spin_lock_irqsave(&sch_ctx->post_lock);
@@ -513,6 +537,11 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 		qdf_spin_unlock(&sch_ctx->sch_thread_lock);
 		/* Wait for resume indication */
 		qdf_wait_single_event(&sch_ctx->resume_sch_event, 0);
+		/* Re-arm processing for anything left queued. */
+		qdf_atomic_set_bit(MC_POST_EVENT_MASK,
+				   &sch_ctx->sch_event_flag);
+	} else {
+		qdf_spin_unlock(&sch_ctx->sch_thread_lock);
 	}
 
 	return;  /* Nothing to process wait on wait queue */
