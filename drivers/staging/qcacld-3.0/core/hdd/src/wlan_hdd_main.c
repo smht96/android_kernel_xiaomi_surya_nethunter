@@ -7957,6 +7957,7 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 		 */
 		adapter->mon_chan_freq = freq;
 		adapter->mon_bandwidth = bandwidth;
+		hdd_mon_mgmt_inject_channel_changed(adapter);
 	}
 
 	return qdf_status_to_os_return(status);

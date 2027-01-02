@@ -39,6 +39,7 @@
 #include "sir_params.h"
 #include "dot11f.h"
 #include "wlan_hdd_assoc.h"
+#include "wlan_hdd_mgmt_inject.h"
 #include "wlan_hdd_wext.h"
 #include "sme_api.h"
 #include "sme_power_save_api.h"
@@ -23970,6 +23971,7 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 	 */
 	adapter->mon_chan_freq = chandef->chan->center_freq;
 	adapter->mon_bandwidth = ch_width;
+	hdd_mon_mgmt_inject_channel_changed(adapter);
 
 	hdd_exit();
 

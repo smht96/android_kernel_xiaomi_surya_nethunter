@@ -72,6 +72,18 @@ void hdd_mon_mgmt_inject_admission_open(void);
 void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter);
 
 /**
+ * hdd_mon_mgmt_inject_channel_changed() - monitor channel changed
+ * @adapter: monitor adapter whose confirmed channel just changed
+ *
+ * Destroy a helper started on the previous frequency so it does not
+ * strand a second started vdev on a different channel (unintended
+ * firmware MCC time-slicing) until the next injection. Admission
+ * stays open; the next TX recreates the helper on the new channel.
+ * No-op when no helper exists or it already matches.
+ */
+void hdd_mon_mgmt_inject_channel_changed(struct hdd_adapter *adapter);
+
+/**
  * hdd_mon_mgmt_inject_ssr_invalidate() - invalidate helper on SSR
  *
  * Firmware restart destroys the firmware helper vdev while host state
@@ -109,6 +121,11 @@ static inline void hdd_mon_mgmt_inject_admission_open(void)
 }
 
 static inline void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
+{
+}
+
+static inline void
+hdd_mon_mgmt_inject_channel_changed(struct hdd_adapter *adapter)
 {
 }
 

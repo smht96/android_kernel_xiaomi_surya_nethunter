@@ -1478,6 +1478,18 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 	mutex_unlock(&hdd_mgmt_inject.lock);
 }
 
+void hdd_mon_mgmt_inject_channel_changed(struct hdd_adapter *adapter)
+{
+	mutex_lock(&hdd_mgmt_inject.lock);
+	if (hdd_mgmt_inject.helper_vdev &&
+	    hdd_mgmt_inject.adapter == adapter &&
+	    hdd_mgmt_inject.helper_freq != adapter->mon_chan_freq) {
+		hdd_mgmt_inject.teardown_retries = 0;
+		hdd_mgmt_inject_destroy_helper_locked();
+	}
+	mutex_unlock(&hdd_mgmt_inject.lock);
+}
+
 void hdd_mon_mgmt_inject_shutdown(void)
 {
 	/*

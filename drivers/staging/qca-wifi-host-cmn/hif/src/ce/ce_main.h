@@ -128,7 +128,8 @@ struct HIF_CE_pipe_info {
 	int num_sends_allowed;
 	/* Capacity num_sends_allowed is initialised to (src_nentries - 1);
 	 * completion restore must never exceed it, so an unmatched or
-	 * post-reset completion cannot inflate the send budget. */
+	 * post-reset completion cannot inflate the send budget.
+	 */
 	int max_sends_allowed;
 
 	/* adding three counts for debugging ring buffer errors */

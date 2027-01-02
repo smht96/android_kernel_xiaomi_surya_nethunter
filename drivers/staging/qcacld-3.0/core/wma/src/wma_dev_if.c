@@ -494,7 +494,14 @@ QDF_STATUS wma_vdev_detach_callback(struct vdev_delete_response *rsp)
 	qdf_mem_zero(iface, sizeof(*iface));
 	wma_vdev_init(iface);
 
-	param->status = QDF_STATUS_SUCCESS;
+	/*
+	 * Preserve an earlier failure (e.g. self-peer removal) recorded
+	 * in param->status: firmware vdev deletion succeeding does not
+	 * prove the peer is gone, and upper layers must quarantine
+	 * rather than assume clean teardown.
+	 */
+	if (!QDF_IS_STATUS_ERROR(param->status))
+		param->status = QDF_STATUS_SUCCESS;
 	wma_send_vdev_del_resp(param);
 
 	return QDF_STATUS_SUCCESS;
@@ -771,6 +778,8 @@ static QDF_STATUS wma_vdev_self_peer_delete(tp_wma_handle wma_handle,
 	    wlan_vdev_is_mgmt_tx_helper(iface->vdev)) {
 		status = wma_self_peer_remove(wma_handle, pdel_vdev_req_param);
 		if (QDF_IS_STATUS_ERROR(status)) {
+			QDF_STATUS peer_status = status;
+
 			wma_err("can't remove selfpeer, send rsp session: %d",
 				vdev_id);
 			status = wma_handle_vdev_detach(wma_handle,
@@ -779,6 +788,13 @@ static QDF_STATUS wma_vdev_self_peer_delete(tp_wma_handle wma_handle,
 				wma_err("Trigger recovery for vdev %d",
 					vdev_id);
 				cds_trigger_recovery(QDF_REASON_UNSPECIFIED);
+			} else {
+				/*
+				 * Detach queued; its response callback
+				 * preserves this recorded failure instead
+				 * of masking it as delete success.
+				 */
+				pdel_vdev_req_param->status = peer_status;
 			}
 			return status;
 		}
