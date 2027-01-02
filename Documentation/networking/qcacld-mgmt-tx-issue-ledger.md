@@ -698,3 +698,91 @@ fixed+build-verified; runtime still unvalidated. No flash/TX.
   install or TX; nothing build- or runtime-validated.
   C2/H9/H13/M11 unresolved, quarantine preserved, injection
   NOT READY.
+
+## Final scheduler lifecycle hardening (from 32377b224, source-reviewed only)
+
+- Scheduler publication fixed-source (d15152cc7):
+  scheduler_create_ctx() published gp_sched_ctx before queues,
+  mappings, events, waitqueue and timer existed; public ops
+  (register/deregister/get_queue_size/resume/wake/masks) could
+  act on partial or destroying state. Now create returns the
+  unpublished static context, scheduler_publish_ctx() runs as
+  the final init step (initialized flag under post_lock, then
+  smp_store_release), deinit clears initialized/accepting and
+  unpublishes before destroying events/queues/pool.
+  scheduler_get_context() no longer QDF_BUGs on NULL (late
+  callers reject cleanly, incl. PANIC_ON_BUG builds).
+  Invariant: gp_sched_ctx non-NULL => fully initialised;
+  initialized true only between publication and deinit gate
+  closure. Resume/wake/event-mask ops enter via post_inflight
+  accounting so deinit drain covers them; register/deregister/
+  get_queue_size/legacy+HDD callback writes serialised by
+  post_lock + initialized check; legacy/HDD callbacks
+  snapshotted once under post_lock (no double-read NULL call).
+- Deinit drain fixed-source (same commit): wait passed
+  &post_drained_wq to wait_event_interruptible (bogus label
+  address as waitqueue head) and busy-looped on pending
+  signals. Now uninterruptible wait_event on the head itself;
+  every entered producer/operation decrements post_inflight
+  on every exit and wakes on zero transition.
+- Posting reads fixed-source: preliminary qid->qidx/handler
+  reads moved under post_lock (registration order previously
+  exposed mapping-without-handler, spurious debug-panic/
+  reject during CDS registration); final recheck also
+  verifies queue identity (sch_msg_q[qidx].qid == que_id).
+  Register allocates first free slot (append-at-count
+  overwrote a live module after partial deregistration),
+  rejects duplicate/NULL/negative qid; deregister clears
+  mapping/handler/qid and decrements count only on success.
+- Disable-while-suspended fixed-source: disable now clears
+  suspend bit and sets resume event after shutdown bits
+  (worker in resume wait could never produce shutdown
+  completion); enable clears stale suspend bit.
+- Producer epoch limitation retained: a producer paused
+  before post_lock gate entry across disable+re-enable (or
+  deinit+re-init+enable) captures the new generation and can
+  enqueue a stale message; indistinguishable from a new
+  producer without a caller epoch token or proven producer
+  quiescence before teardown. Entered producers are fully
+  protected (generation capture + enqueue recheck atomic
+  under post_lock; accepted => processed-or-flushed).
+  Handler lifetime after deregistration likewise requires
+  disable-first ordering (CDS close) or in-flight tracking;
+  snapshot fixes NULL call, not use-after-teardown.
+- CE recheck fixed-source (01c1b1a77): legacy ring setup
+  validates HW src/dest indices < nentries (sentinel reset
+  to empty ring + programmed write index; first submit
+  previously indexed contexts/flags/descriptors OOB);
+  entries-done send/recv reject sentinel/beyond-write HW
+  indices (EPPING recheck spin under ce_index_lock);
+  plain ce_index_lock sites converted to _bh (legacy revoke,
+  entries-avail, per-engine outer lock; inner plain
+  unlock/relock keeps BH disabled around callbacks);
+  sendlist advance DATA_CE guard added; batch/single/update
+  refuse SRNG rings (legacy format/doorbell) and SRNG stub
+  for ce_advance_sw_index_locked fixes SRNG link;
+  hif_send_head sync restore capped at max_sends_allowed;
+  restore-slot checks pipe_info before clearing flag
+  (legacy+SRNG); ce_fini NULL check, poll timer freed before
+  rings regardless of dest ring, h2t cleanup assert uses
+  real write_index. Advance/reap NULL ordering, high-bit
+  rejection, outstanding validation, HTT-only suppression,
+  ce_index_lock and exactly-once flag restore re-verified.
+  Retained limitation: in-range stale HW index (<= write,
+  ahead of true completion) is indistinguishable from
+  genuine completion and can consume/restore early over
+  DMA-live descriptors. Remaining documented CE risks:
+  SRNG bogus tail-pointer reap loop, SRNG setup/teardown
+  ownership, reset/re-init pairing and unlocked budget
+  reset, EPPING callback-suppression inconsistency,
+  partial-submission failure semantics if invariants break,
+  send_cb registration without ce_index_lock. Surya compiles
+  legacy CE; SRNG items not surya-reachable.
+- Validation: git diff --check clean; checkpatch 0 errors/
+  0 warnings on CE diff (3 type-style checks); targeted
+  call-site/ownership/lock tracing, two independent audits.
+  No build/flash/install/device/TX; nothing build- or
+  runtime-validated. C2 DMA quiescence, H9 duplicate/late
+  completion, H13 helper-create rollback, M11 HTC flush/
+  cancel unresolved; quarantine preserved; injection
+  NOT READY.
