@@ -275,6 +275,18 @@ struct hdd_mgmt_inject_state {
 	 * when it consumes it.
 	 */
 	bool submit_wedge_pending;
+	/*
+	 * SME quarantine clear owed by an invalidate. The clear
+	 * sleeps in cancel_work_sync() on the SME deferred reaper,
+	 * which can wait on the SME global lock; running it under
+	 * @lock would invert against a thread holding that lock
+	 * and waiting for @lock (ensure/destroy). Invalidate only
+	 * records the debt under @lock; the caller settles it
+	 * after dropping @lock via
+	 * hdd_mgmt_inject_quarantine_clear_if_pending(). Until
+	 * then recreation stays blocked (fail-closed).
+	 */
+	bool quarantine_clear_pending;
 	atomic_t inflight;
 	atomic64_t submitted;
 	atomic64_t completed_ok;
@@ -568,10 +580,14 @@ static void hdd_mgmt_inject_drop_helper_locked(bool close_admission)
  * Invalidate helper state for SSR/target-not-ready/module shutdown,
  * where recovery/module shutdown deletes host vdevs and drains
  * descriptors through pdev close: close helper TX admission, drop
- * the pointer and HDD reference, and clear SME delete/create
- * quarantine (firmware state is being destroyed wholesale; the
- * generation bump makes a late delete response harmless). Never
- * attempt an SME delete here. Caller holds the lock.
+ * the pointer and HDD reference, and record that SME delete/create
+ * quarantine must be cleared (firmware state is being destroyed
+ * wholesale; the generation bump makes a late delete response
+ * harmless). The clear itself sleeps (cancel_work_sync) and must
+ * run after the caller drops the lifecycle mutex -- see
+ * quarantine_clear_pending. Never attempt an SME delete here.
+ * Caller holds the lock and must call
+ * hdd_mgmt_inject_quarantine_clear_if_pending() after unlocking.
  */
 static void hdd_mgmt_inject_invalidate_locked(void)
 {
@@ -585,7 +601,25 @@ static void hdd_mgmt_inject_invalidate_locked(void)
 		hdd_mgmt_inject_clear_adapter_locked();
 	}
 	hdd_mgmt_inject_clear_pending_locked();
-	sme_mgmt_tx_helper_quarantine_clear();
+	hdd_mgmt_inject.quarantine_clear_pending = true;
+}
+
+/*
+ * Settle a quarantine-clear debt recorded by invalidate, outside
+ * the lifecycle mutex. The flag is claimed under the mutex so
+ * concurrent settlers clear exactly once; the sleeping clear
+ * itself runs unlocked.
+ */
+static void hdd_mgmt_inject_quarantine_clear_if_pending(void)
+{
+	bool owed;
+
+	mutex_lock(&hdd_mgmt_inject.lock);
+	owed = hdd_mgmt_inject.quarantine_clear_pending;
+	hdd_mgmt_inject.quarantine_clear_pending = false;
+	mutex_unlock(&hdd_mgmt_inject.lock);
+	if (owed)
+		sme_mgmt_tx_helper_quarantine_clear();
 }
 
 /*
@@ -1003,6 +1037,7 @@ static void hdd_mgmt_inject_ensure_work(struct work_struct *work)
 	if (hdd_mgmt_inject.pending_adapter == adapter)
 		hdd_mgmt_inject_clear_pending_locked();
 	mutex_unlock(&hdd_mgmt_inject.lock);
+	hdd_mgmt_inject_quarantine_clear_if_pending();
 }
 
 static bool hdd_mgmt_inject_helper_ready_locked(struct hdd_adapter *adapter,
@@ -1239,6 +1274,28 @@ static void hdd_mgmt_inject_tx_work(struct work_struct *work)
 		if (!hdd_mgmt_inject_freq_tx_allowed_locked(adapter,
 							   cb->freq)) {
 			atomic64_inc(&hdd_mgmt_inject.dropped_not_ready);
+			/*
+			 * Regulatory state now forbids TX initiation on
+			 * this frequency (e.g. country change made it
+			 * passive/DFS without a channel change): a
+			 * helper still started on it must not linger
+			 * as a transmitting vdev there. Schedule its
+			 * destroy through ensure work (teardown wins
+			 * there); frames keep dropping not-ready.
+			 * The ensure-helper path already destroys on
+			 * reg refusal, but tx_work never scheduled it.
+			 */
+			if (hdd_mgmt_inject.helper_vdev &&
+			    hdd_mgmt_inject.helper_freq == cb->freq &&
+			    !hdd_mgmt_inject.teardown_pending &&
+			    !hdd_mgmt_inject_shutdown_snapshot(NULL)) {
+				hdd_mgmt_inject.teardown_pending = true;
+				hdd_mgmt_inject.teardown_retries = 0;
+				schedule_delayed_work(
+					&hdd_mgmt_inject.ensure_work, 0);
+				hdd_err("helper reg-refused freq %u destroy",
+					cb->freq);
+			}
 			goto drop;
 		}
 		if (!hdd_mgmt_inject_helper_ready_locked(adapter, cb->freq)) {
@@ -1338,6 +1395,7 @@ drop:
 	spin_unlock_irqrestore(&hdd_mgmt_inject.queue_lock, flags);
 
 	mutex_unlock(&hdd_mgmt_inject.lock);
+	hdd_mgmt_inject_quarantine_clear_if_pending();
 }
 
 /*
@@ -1460,13 +1518,19 @@ void hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter)
 	unsigned long flags;
 
 	/*
-	 * Reopen admission after a teardown close. The epoch is not
-	 * bumped: frames queued before the close were purged then, and
-	 * any batch detached by the worker still carries the old epoch
-	 * and drops as stale.
+	 * Reopen admission after a teardown/SSR/shutdown close:
+	 * clear the shutdown flag and any SSR-closed state. The
+	 * epoch is not bumped: frames queued before the close were
+	 * purged then, and any batch detached by the worker still
+	 * carries the old epoch and drops as stale.
+	 *
+	 * Do NOT clear the adapter's monitor channel here: teardown
+	 * already cleared the stale confirmed channel, and a
+	 * channel set while the interface was down (set-then-up,
+	 * the normal iw sequence) presets mon_chan_freq for this
+	 * open -- clearing it would drop every injection until
+	 * the channel is set again.
 	 */
-	adapter->mon_chan_freq = 0;
-	adapter->mon_bandwidth = 0;
 	spin_lock_irqsave(&hdd_mgmt_inject.queue_lock, flags);
 	hdd_mgmt_inject.admission = HDD_MGMT_INJECT_ADMISSION_OPEN;
 	hdd_mgmt_inject.shutdown = false;
@@ -1509,6 +1573,7 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 		 */
 		hdd_mgmt_inject_invalidate_locked();
 		mutex_unlock(&hdd_mgmt_inject.lock);
+		hdd_mgmt_inject_quarantine_clear_if_pending();
 		return;
 	}
 	if (hdd_mgmt_inject.helper_vdev &&
@@ -1540,6 +1605,25 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 					      0);
 	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
+}
+
+void hdd_mon_mgmt_inject_mac_changed(struct hdd_adapter *adapter)
+{
+	bool owner;
+
+	/*
+	 * Only the adapter that owns the helper (or has a pending
+	 * ensure) may tear it down on a MAC change. The helper is
+	 * a single global; an unrelated monitor adapter changing
+	 * its MAC must not close admission, purge the queue and
+	 * destroy another adapter's helper.
+	 */
+	mutex_lock(&hdd_mgmt_inject.lock);
+	owner = hdd_mgmt_inject.adapter == adapter ||
+		hdd_mgmt_inject.pending_adapter == adapter;
+	mutex_unlock(&hdd_mgmt_inject.lock);
+	if (owner)
+		hdd_mon_mgmt_inject_teardown(adapter);
 }
 
 void hdd_mon_mgmt_inject_channel_changed(struct hdd_adapter *adapter)
@@ -1600,6 +1684,8 @@ void hdd_mon_mgmt_inject_shutdown(void)
 	}
 	hdd_mgmt_inject_invalidate_locked();
 	mutex_unlock(&hdd_mgmt_inject.lock);
+	/* Before cds_post_disable()/cds_close(), but unlocked. */
+	hdd_mgmt_inject_quarantine_clear_if_pending();
 }
 
 void hdd_mon_mgmt_inject_ssr_invalidate(void)
@@ -1626,6 +1712,7 @@ void hdd_mon_mgmt_inject_ssr_invalidate(void)
 	mutex_lock(&hdd_mgmt_inject.lock);
 	hdd_mgmt_inject_invalidate_locked();
 	mutex_unlock(&hdd_mgmt_inject.lock);
+	hdd_mgmt_inject_quarantine_clear_if_pending();
 }
 
 #endif /* FEATURE_MONITOR_MODE_SUPPORT */

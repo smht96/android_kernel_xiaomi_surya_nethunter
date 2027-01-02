@@ -4161,7 +4161,7 @@ static int __hdd_stop(struct net_device *dev)
 		hdd_reset_pktcapture_cb(OL_TXRX_PDEV_ID);
 
 	if (adapter->device_mode == QDF_MONITOR_MODE)
-		hdd_mon_mgmt_inject_teardown(adapter);
+		hdd_mon_mgmt_inject_mac_changed(adapter);
 
 	/*
 	 * NAN data interface is different in some sense. The traffic on NDI is

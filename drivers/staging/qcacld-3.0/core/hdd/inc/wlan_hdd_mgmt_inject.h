@@ -55,10 +55,10 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
  * @adapter: monitor adapter that just opened
  *
  * Called after a successful monitor interface open to undo the
- * admission close performed by hdd_mon_mgmt_inject_teardown().
- * Clears the adapter's confirmed monitor channel first, so
- * injection cannot resume on a stale frequency from before the
- * stop/SSR/shutdown; a new channel set must confirm one.
+ * admission close performed by hdd_mon_mgmt_inject_teardown()
+ * (also clears shutdown/SSR-closed state). The monitor channel
+ * is preserved: teardown cleared the stale confirmed channel,
+ * and a channel preset while down (set-then-up) must survive.
  * Frames queued before that close were purged and stay dropped.
  */
 void hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter);
@@ -74,6 +74,17 @@ void hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter);
  * was created; admission reopens on the next monitor open.
  */
 void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter);
+
+/**
+ * hdd_mon_mgmt_inject_mac_changed() - monitor MAC is changing
+ * @adapter: monitor adapter whose MAC is about to change
+ *
+ * Tears the helper down only if @adapter owns it (or has a
+ * pending ensure): its MAC is derived from the owner monitor
+ * MAC. A MAC change on any other adapter is a no-op and must
+ * not disturb the global helper/admission.
+ */
+void hdd_mon_mgmt_inject_mac_changed(struct hdd_adapter *adapter);
 
 /**
  * hdd_mon_mgmt_inject_channel_changed() - monitor channel changed
@@ -126,6 +137,11 @@ hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter)
 }
 
 static inline void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
+{
+}
+
+static inline void
+hdd_mon_mgmt_inject_mac_changed(struct hdd_adapter *adapter)
 {
 }
 
