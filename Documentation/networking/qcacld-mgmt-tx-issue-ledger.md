@@ -1583,3 +1583,32 @@ preserved; primary `qcacld-hidden-sta-implementation` untouched
   evidence of runtime, injection, heartbeat, or device behaviour.
   Flash and device/TX tests still need separate authorisation;
   C2/H9/H13/M11 dispositions must be re-read before any TX test.
+
+## Build-warning fixes 2027-01-02 (34383ddb2)
+
+The 9 warnings from the c1e39caa build were audited individually;
+all were fixed, none left:
+
+- rtl8188eus rtw_cfgvendor.c: `u16 kflags` truncated GFP_KERNEL/
+  GFP_ATOMIC in both async-event and hotlist-event paths (real
+  defect: wrong allocation flags); now `gfp_t`.
+- hid-qvr.c fd_show: snprintf size was sizeof(char*) (8),
+  truncating large fd values in the PAGE_SIZE sysfs buffer;
+  now PAGE_SIZE.
+- peak_usb pcan_usb_pro.c: va_start on u8 id (default-promoted,
+  UB); parameter is now int, callers pass constants/u8 data_type.
+- smack_lsm.c: smack_sem_free_security existed but was never
+  registered; sem_free_security hook now registered.
+- ath6kl main.c: extraneous parentheses removed.
+- sortextable.c: dead w8/w2 writer accessors and helpers removed
+  (assigned, never read).
+- dtc-lexer.l: dead dts_version removed (assigned, never read).
+
+Full `bash build.sh` at 34383ddb2: exit 0, 0 warnings (all
+changed objects recompiled; dtc lexer additionally verified
+standalone with clang -Wall -Wextra). Zip
+surya_nethunter_20270102-34383ddb-ksunext-builtin.zip,
+24,675,618 bytes, SHA-256
+9118f9bbfafbdd5a37f9e272410e72f7616ba1c5ea7be4ea750c2fca693a7351.
+Compilation/packaging only; injection NOT READY,
+C2/H9/H13/M11 unchanged, no flash/device/TX.
