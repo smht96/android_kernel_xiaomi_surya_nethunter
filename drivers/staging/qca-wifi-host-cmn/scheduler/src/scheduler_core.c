@@ -354,6 +354,21 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 					  sch_ctx->queue_ctx.sch_msg_q[i].qid);
 
 			scheduler_core_msg_free(msg);
+		} else {
+			/*
+			 * Queue handler deregistered while message was
+			 * queued. The message was already dequeued, so
+			 * this is its only terminal path: run the flush
+			 * callback (or free bodyptr) exactly as
+			 * scheduler_flush_single_queue() would, instead
+			 * of dropping the message and any ownership
+			 * accounting its body carries.
+			 */
+			if (msg->flush_callback)
+				msg->flush_callback(msg);
+			else if (msg->bodyptr)
+				qdf_mem_free(msg->bodyptr);
+			scheduler_core_msg_free(msg);
 		}
 
 		/* start again with highest priority queue at index 0 */

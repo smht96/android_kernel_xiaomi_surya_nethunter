@@ -2120,6 +2120,9 @@ static void wmi_discard_fw_event(struct scheduler_msg *msg)
 		return;
 
 	event_param = (struct wmi_process_fw_event_params *)msg->bodyptr;
+	if (event_param->critical)
+		qdf_atomic_dec(&((struct wmi_unified *)
+			event_param->wmi_handle)->critical_events_in_flight);
 	qdf_nbuf_free(event_param->evt_buf);
 	qdf_mem_free(msg->bodyptr);
 	msg->bodyptr = NULL;
@@ -2132,14 +2135,11 @@ static QDF_STATUS wmi_process_fw_event_handler(struct scheduler_msg *msg)
 	struct wmi_process_fw_event_params *params =
 		(struct wmi_process_fw_event_params *)msg->bodyptr;
 	struct wmi_unified *wmi_handle;
-	uint32_t event_id;
 
 	wmi_handle = (struct wmi_unified *)params->wmi_handle;
-	event_id = WMI_GET_FIELD(qdf_nbuf_data(params->evt_buf),
-				 WMI_CMD_HDR, COMMANDID);
 	wmi_process_fw_event(wmi_handle, params->evt_buf);
 
-	if (wmi_is_event_critical(wmi_handle, event_id))
+	if (params->critical)
 		qdf_atomic_dec(&wmi_handle->critical_events_in_flight);
 
 	qdf_mem_free(msg->bodyptr);
@@ -2176,7 +2176,8 @@ wmi_process_fw_event_sched_thread_ctx(struct wmi_unified *wmi,
 
 	event_id = WMI_GET_FIELD(qdf_nbuf_data(params_buf->evt_buf),
 				 WMI_CMD_HDR, COMMANDID);
-	if (wmi_is_event_critical(wmi, event_id))
+	params_buf->critical = wmi_is_event_critical(wmi, event_id);
+	if (params_buf->critical)
 		qdf_atomic_inc(&wmi->critical_events_in_flight);
 
 	msg.bodyptr = params_buf;
@@ -2188,6 +2189,8 @@ wmi_process_fw_event_sched_thread_ctx(struct wmi_unified *wmi,
 		scheduler_post_message(QDF_MODULE_ID_TARGET_IF,
 				       QDF_MODULE_ID_TARGET_IF,
 				       QDF_MODULE_ID_TARGET_IF, &msg)) {
+		if (params_buf->critical)
+			qdf_atomic_dec(&wmi->critical_events_in_flight);
 		qdf_nbuf_free(ev);
 		qdf_mem_free(params_buf);
 		return QDF_STATUS_E_FAULT;

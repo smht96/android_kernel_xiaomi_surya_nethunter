@@ -2374,10 +2374,14 @@ struct wmi_soc {
  * struct wmi_process_fw_event_params - fw event parameters
  * @wmi_handle: wmi handle
  * @evt_buf: event buffer
+ * @critical: critical_events_in_flight holds one count for this event;
+ *	exactly one terminal path (handler, discard/flush, or
+ *	scheduler-post failure) releases it
  */
 struct wmi_process_fw_event_params {
 	void *wmi_handle;
 	void *evt_buf;
+	bool critical;
 };
 
 /**
