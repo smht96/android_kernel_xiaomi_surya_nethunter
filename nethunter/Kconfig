@@ -483,13 +483,13 @@ config NETHUNTER_CAN_SUBSYSTEM_SUPPORT
 
 	select	CAN_MCP251X
 
-	select	CONFIG_CAN_EMS_USB
+	select	CAN_EMS_USB
 
 	select	CAN_ESD_USB2
 
 	select	CAN_GS_USB
 
-	select	CONFIG_CAN_KVASER_USB
+	select	CAN_KVASER_USB
 
 	select	CAN_PEAK_USB
 
