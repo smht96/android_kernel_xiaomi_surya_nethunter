@@ -72,7 +72,6 @@ static QDF_STATUS scheduler_disable_locked(void)
 	sched_debug("Disabling Scheduler");
 
 	sched_ctx = scheduler_get_context();
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
@@ -168,7 +167,6 @@ static QDF_STATUS scheduler_enable_locked(void)
 	sched_debug("Enabling Scheduler");
 
 	sched_ctx = scheduler_get_context();
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
@@ -296,7 +294,6 @@ static QDF_STATUS scheduler_deinit_locked(void)
 	sched_debug("Deinitializing Scheduler");
 
 	sched_ctx = scheduler_get_context();
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
@@ -439,7 +436,6 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 		return QDF_STATUS_E_INVAL;
 
 	sched_ctx = scheduler_get_context();
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
@@ -767,6 +763,26 @@ void scheduler_clear_event_mask(uint32_t event_mask)
 	}
 }
 
+/*
+ * Retire a message body that provably was not consumed (no
+ * sub-handler exists to run). Mirrors the queue-flush path:
+ * flush_callback if set, else free bodyptr. Both fields are
+ * cleared so no later path can retire the body twice. See
+ * the ownership contract at scheduler_msg_process_fn_t: a
+ * handler that did run owns the body even on error, so this
+ * is only for NULL-handler exits.
+ */
+static void scheduler_msg_flush_body(struct scheduler_msg *msg)
+{
+	if (msg->flush_callback)
+		((QDF_STATUS (*)(struct scheduler_msg *))
+		 msg->flush_callback)(msg);
+	else if (msg->bodyptr)
+		qdf_mem_free(msg->bodyptr);
+	msg->flush_callback = NULL;
+	msg->bodyptr = NULL;
+}
+
 QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
 {
 	QDF_STATUS status;
@@ -778,17 +794,20 @@ QDF_STATUS scheduler_target_if_mq_handler(struct scheduler_msg *msg)
 	if (!msg)
 		return QDF_STATUS_E_FAILURE;
 
-	QDF_BUG(sched_ctx);
-	if (!sched_ctx)
+	if (!sched_ctx) {
+		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	target_if_msg_handler = msg->callback;
 	/* Snapshot once under post_lock; never re-read. */
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	legacy_handler = sched_ctx->legacy_wma_handler;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
-	if (!target_if_msg_handler && !legacy_handler)
+	if (!target_if_msg_handler && !legacy_handler) {
+		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	/* Target_If is a special message queue in phase 3 convergence beacause
 	 * its used by both legacy WMA and as well as new UMAC components. New
@@ -819,8 +838,10 @@ QDF_STATUS scheduler_os_if_mq_handler(struct scheduler_msg *msg)
 	os_if_msg_handler = msg->callback;
 
 	QDF_BUG(os_if_msg_handler);
-	if (!os_if_msg_handler)
+	if (!os_if_msg_handler) {
+		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	os_if_msg_handler(msg);
 
@@ -837,24 +858,29 @@ QDF_STATUS scheduler_timer_q_mq_handler(struct scheduler_msg *msg)
 	if (!msg)
 		return QDF_STATUS_E_FAILURE;
 
-	QDF_BUG(sched_ctx);
-	if (!sched_ctx)
+	if (!sched_ctx) {
+		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	/* legacy sys message handler? */
 	if (msg->reserved != SYS_MSG_COOKIE || msg->type != SYS_MSG_ID_MC_TIMER) {
 		qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 		legacy_handler = sched_ctx->legacy_sys_handler;
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
-		if (!legacy_handler)
+		if (!legacy_handler) {
+			scheduler_msg_flush_body(msg);
 			return QDF_STATUS_E_FAILURE;
+		}
 		return legacy_handler(msg);
 	}
 
 	timer_callback = msg->callback;
 	QDF_BUG(timer_callback);
-	if (!timer_callback)
+	if (!timer_callback) {
+		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	timer_callback(msg->bodyptr);
 
@@ -872,8 +898,10 @@ QDF_STATUS scheduler_mlme_mq_handler(struct scheduler_msg *msg)
 	mlme_msg_handler = msg->callback;
 
 	QDF_BUG(mlme_msg_handler);
-	if (!mlme_msg_handler)
+	if (!mlme_msg_handler) {
+		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	mlme_msg_handler(msg);
 
@@ -891,8 +919,10 @@ QDF_STATUS scheduler_scan_mq_handler(struct scheduler_msg *msg)
 	scan_q_msg_handler = msg->callback;
 
 	QDF_BUG(scan_q_msg_handler);
-	if (!scan_q_msg_handler)
+	if (!scan_q_msg_handler) {
+		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	scan_q_msg_handler(msg);
 
@@ -904,7 +934,6 @@ QDF_STATUS scheduler_register_wma_legacy_handler(scheduler_msg_process_fn_t
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
@@ -924,7 +953,6 @@ QDF_STATUS scheduler_register_sys_legacy_handler(scheduler_msg_process_fn_t
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
@@ -943,7 +971,6 @@ QDF_STATUS scheduler_deregister_wma_legacy_handler(void)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
@@ -958,7 +985,6 @@ QDF_STATUS scheduler_deregister_sys_legacy_handler(void)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 

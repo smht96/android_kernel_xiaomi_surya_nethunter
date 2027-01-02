@@ -248,7 +248,6 @@ static QDF_STATUS scheduler_all_queues_init(struct scheduler_ctx *sched_ctx)
 
 	sched_enter();
 
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
@@ -277,7 +276,6 @@ static QDF_STATUS scheduler_all_queues_deinit(struct scheduler_ctx *sched_ctx)
 
 	sched_enter();
 
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 
@@ -353,7 +351,6 @@ QDF_STATUS scheduler_queues_init(struct scheduler_ctx *sched_ctx)
 
 	sched_enter();
 
-	QDF_BUG(sched_ctx);
 	if (!sched_ctx)
 		return QDF_STATUS_E_FAILURE;
 

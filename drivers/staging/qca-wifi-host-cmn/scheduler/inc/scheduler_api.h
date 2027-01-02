@@ -92,6 +92,20 @@ struct scheduler_msg {
 #endif /* WLAN_SCHED_HISTORY_SIZE */
 };
 
+/*
+ * Message body ownership contract: a process_fn (queue handler)
+ * that runs owns bodyptr/flush_callback and must consume them
+ * (free/release, or hand them on) whether it returns success
+ * or error; the worker frees only the message shell and never
+ * flushes after a handler ran, because a consumed-then-error
+ * handler would otherwise be double-freed. The sole exception
+ * is a queue handler that proves the message was not consumed
+ * at all (no sub-handler registered): it runs flush_callback
+ * (or frees bodyptr) itself and clears both fields before
+ * returning an error. Producers whose bodyptr is not a
+ * standalone allocation must therefore always set a
+ * flush_callback that retires it correctly.
+ */
 typedef QDF_STATUS (*scheduler_msg_process_fn_t) (struct scheduler_msg  *msg);
 typedef void (*hdd_suspend_callback)(void);
 
