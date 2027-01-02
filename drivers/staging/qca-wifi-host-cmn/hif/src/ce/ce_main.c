@@ -1620,6 +1620,31 @@ struct CE_handle *ce_init(struct hif_softc *scn,
 		nentries = roundup_pwr2(nentries);
 		if (CE_state->src_ring) {
 			QDF_ASSERT(CE_state->src_ring->nentries == nentries);
+			/*
+			 * Re-init on existing ring state skips ring
+			 * setup. Pair accounting with the budget
+			 * reset in hif_start: stale reserved flags
+			 * or contexts consumed against a fresh
+			 * budget would restore phantom credit. Only
+			 * valid after stop/cleanup has cancelled
+			 * outstanding descriptors, as in the normal
+			 * SSR/unload ordering.
+			 */
+			qdf_spin_lock_bh(&CE_state->ce_index_lock);
+			if (CE_state->src_ring->reserved_slot)
+				qdf_mem_zero(
+					CE_state->src_ring->reserved_slot,
+					CE_state->src_ring->nentries);
+			if (CE_state->src_ring->per_transfer_context)
+				qdf_mem_zero(
+					CE_state->src_ring->
+						per_transfer_context,
+					CE_state->src_ring->nentries *
+						sizeof(void *));
+			CE_state->src_ring->sw_index = 0;
+			CE_state->src_ring->write_index = 0;
+			CE_state->src_ring->hw_index = 0;
+			qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 		} else {
 			src_ring = CE_state->src_ring =
 				ce_alloc_ring_state(CE_state,

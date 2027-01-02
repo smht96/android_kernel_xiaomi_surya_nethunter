@@ -1653,6 +1653,35 @@ hal_srng_src_num_avail(void *hal_soc,
 }
 
 /**
+ * hal_srng_src_num_reaped - Number of reaped src entries available
+ * for posting via hal_srng_src_get_next_reaped()
+ * @hal_soc: Opaque HAL SOC handle
+ * @hal_ring_hdl: Source ring pointer
+ *
+ * Caller must hold ring access (hal_srng_access_start) so hp and
+ * reap_hp cannot move between this count and the posting loop;
+ * every poster and reaper takes that lock, so a count checked
+ * here is still valid when the descriptors are posted. This is
+ * the count that actually bounds get_next_reaped() success --
+ * hal_srng_src_num_avail() measures HW space and can pass while
+ * fewer reaped slots than requested exist, which is how a
+ * sendlist could queue a partial gather chain and then fail.
+ *
+ * Return: number of reaped entries available for posting
+ */
+static inline uint32_t
+hal_srng_src_num_reaped(void *hal_soc, hal_ring_handle_t hal_ring_hdl)
+{
+	struct hal_srng *srng = (struct hal_srng *)hal_ring_hdl;
+	uint32_t hp = srng->u.src_ring.hp;
+	uint32_t reap_hp = srng->u.src_ring.reap_hp;
+
+	if (reap_hp >= hp)
+		return (reap_hp - hp) / srng->entry_size;
+	return (srng->ring_size - hp + reap_hp) / srng->entry_size;
+}
+
+/**
  * hal_srng_access_end_unlocked - End ring access (unlocked) - update cached
  * ring head/tail pointers to HW.
  * This should be used only if hal_srng_access_start_unlocked to start ring

@@ -144,8 +144,11 @@ static void ce_restore_reserved_slot_srng(struct CE_state *CE_state,
 		return;
 	src_ring->reserved_slot[sw_index] = 0;
 	pipe_info = (struct HIF_CE_pipe_info *)CE_state->send_context;
-	if (!pipe_info)
+	if (!pipe_info) {
+		HIF_ERROR("CE%d reserved slot %u with no pipe_info; credit lost",
+			  CE_state->id, sw_index);
 		return;
+	}
 	qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
 	hif_ce_restore_send_slot(pipe_info);
 	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
@@ -188,6 +191,11 @@ ce_send_nolock_srng(struct CE_handle *copyeng,
 		src_desc = hal_srng_src_get_next_reaped(scn->hal_soc,
 				src_ring->srng_ctx);
 		if (!src_desc) {
+			/* Release SRNG_LOCK; returning without
+			 * access_end_reap leaked it and wedged the ring.
+			 */
+			hal_srng_access_end_reap(scn->hal_soc,
+						 src_ring->srng_ctx);
 			Q_TARGET_ACCESS_END(scn);
 			return QDF_STATUS_E_INVAL;
 		}
@@ -236,6 +244,48 @@ ce_send_nolock_srng(struct CE_handle *copyeng,
 	return status;
 }
 
+/*
+ * Post one descriptor assuming Q_TARGET_ACCESS_BEGIN and
+ * hal_srng_access_start are already held by the caller and the
+ * reaped-slot preflight has passed. Cannot fail: the preflight
+ * count was taken under the same SRNG_LOCK every poster/reaper
+ * uses, so get_next_reaped() success is guaranteed. Returns
+ * false only if that invariant is broken, in which case the
+ * caller must not treat already-queued fragments as rolled
+ * back -- they are live gather descriptors.
+ */
+static bool
+ce_srng_post_locked(struct CE_state *CE_state, void *per_transfer_context,
+		    qdf_dma_addr_t buffer, uint32_t nbytes,
+		    uint32_t transfer_id, uint32_t flags, bool reserved)
+{
+	struct CE_ring_state *src_ring = CE_state->src_ring;
+	unsigned int write_index = src_ring->write_index;
+	struct hif_softc *scn = CE_state->scn;
+	struct ce_srng_src_desc *src_desc;
+
+	src_desc = hal_srng_src_get_next_reaped(scn->hal_soc,
+						src_ring->srng_ctx);
+	if (!src_desc)
+		return false;
+
+	src_desc->buffer_addr_lo = (uint32_t)(buffer & 0xFFFFFFFF);
+	src_desc->buffer_addr_hi = (uint32_t)((buffer >> 32) & 0xFF);
+	src_desc->meta_data = transfer_id;
+	src_desc->byte_swap =
+		(((CE_state->attr_flags & CE_ATTR_BYTE_SWAP_DATA) != 0) &
+		 ((flags & CE_SEND_FLAG_SWAP_DISABLE) == 0));
+	src_desc->gather = ((flags & CE_SEND_FLAG_GATHER) != 0);
+	src_desc->nbytes = nbytes;
+
+	src_ring->per_transfer_context[write_index] = per_transfer_context;
+	if (src_ring->reserved_slot)
+		src_ring->reserved_slot[write_index] = reserved ? 1 : 0;
+	src_ring->write_index =
+		CE_RING_IDX_INCR(src_ring->nentries_mask, write_index);
+	return true;
+}
+
 static int
 ce_sendlist_send_srng(struct CE_handle *copyeng,
 		 void *per_transfer_context,
@@ -246,75 +296,83 @@ ce_sendlist_send_srng(struct CE_handle *copyeng,
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
 	struct CE_ring_state *src_ring = CE_state->src_ring;
 	unsigned int num_items = sl->num_items;
-	unsigned int sw_index;
-	unsigned int write_index;
 	struct hif_softc *scn = CE_state->scn;
+	struct ce_sendlist_item *item;
+	unsigned int i;
 
 	QDF_ASSERT((num_items > 0) && (num_items < src_ring->nentries));
 
 	qdf_spin_lock_bh(&CE_state->ce_index_lock);
-	sw_index = src_ring->sw_index;
-	write_index = src_ring->write_index;
 
-	if (hal_srng_src_num_avail(scn->hal_soc, src_ring->srng_ctx, false) >=
+	/*
+	 * All-or-nothing preflight in a single access session.
+	 *
+	 * The old loop posted fragment-by-fragment, each with its
+	 * own doorbell, and unmarked queued fragments on failure.
+	 * Credit stayed exactly-once, but buffer ownership did
+	 * not: HTC treats send failure as "nothing queued" and
+	 * unmaps/requeues the nbuf while the live gather chain
+	 * still DMA-reads it, and the next descriptor posted
+	 * becomes its continuation. Rollback is impossible once
+	 * the doorbell has rung, so failure must be decided
+	 * before the first descriptor is posted.
+	 *
+	 * hal_srng_src_num_avail() alone is not sufficient: it
+	 * measures HW space, while posting consumes reaped slots.
+	 * Check both under hal_srng_access_start (SRNG_LOCK),
+	 * which every poster and reaper takes, so neither count
+	 * can shrink before the posting loop finishes.
+	 */
+	if (Q_TARGET_ACCESS_BEGIN(scn) < 0)
+		goto out;
+	if (hal_srng_access_start(scn->hal_soc, src_ring->srng_ctx)) {
+		Q_TARGET_ACCESS_END(scn);
+		goto out;
+	}
+	if (hal_srng_src_num_avail(scn->hal_soc, src_ring->srng_ctx,
+				   false) < num_items ||
+	    hal_srng_src_num_reaped(scn->hal_soc, src_ring->srng_ctx) <
 	    num_items) {
-		struct ce_sendlist_item *item;
-		unsigned int first_slot = write_index;
-		unsigned int i, queued = 0;
+		hal_srng_access_end_reap(scn->hal_soc, src_ring->srng_ctx);
+		Q_TARGET_ACCESS_END(scn);
+		goto out;
+	}
 
-		/* Reserved path: mark queued fragments; on partial
-		 * failure unmark them so the caller's synchronous
-		 * restore is the single credit (see legacy variant).
-		 */
-		for (i = 0; i < num_items; i++) {
-			unsigned int slot = src_ring->write_index;
-
-			item = &sl->item[i];
-			QDF_ASSERT(item->send_type == CE_SIMPLE_BUFFER_TYPE);
-			status = ce_send_nolock_srng(copyeng,
-				i < num_items - 1 ?
-					CE_SENDLIST_ITEM_CTXT :
-					per_transfer_context,
-				(qdf_dma_addr_t) item->data,
-				item->u.nbytes, transfer_id,
+	for (i = 0; i < num_items; i++) {
+		item = &sl->item[i];
+		QDF_ASSERT(item->send_type == CE_SIMPLE_BUFFER_TYPE);
+		if (!ce_srng_post_locked(CE_state,
+				i < num_items - 1 ? CE_SENDLIST_ITEM_CTXT :
+						    per_transfer_context,
+				(qdf_dma_addr_t)item->data, item->u.nbytes,
+				transfer_id,
 				i < num_items - 1 ?
 					item->flags | CE_SEND_FLAG_GATHER :
 					item->flags,
-				item->user_flags);
-			if (status != QDF_STATUS_SUCCESS)
-				break;
-			if (src_ring->reserved_slot)
-				src_ring->reserved_slot[slot] = 1;
-			queued++;
+				true)) {
+			/*
+			 * Unreachable by the preflight proof above.
+			 * Queued fragments are live and cannot be
+			 * rolled back; assert rather than pretend
+			 * the send failed cleanly.
+			 */
+			QDF_ASSERT(0);
+			break;
 		}
-		if (status != QDF_STATUS_SUCCESS) {
-			if (src_ring->reserved_slot) {
-				for (i = 0; i < queued; i++)
-					src_ring->reserved_slot[
-						CE_RING_IDX_ADD(
-							src_ring->nentries_mask,
-							first_slot, i)] = 0;
-			}
-			qdf_spin_unlock_bh(&CE_state->ce_index_lock);
-			return status;
-		}
-		QDF_NBUF_UPDATE_TX_PKT_COUNT((qdf_nbuf_t)per_transfer_context,
-					QDF_NBUF_TX_PKT_CE);
-		DPTRACE(qdf_dp_trace((qdf_nbuf_t)per_transfer_context,
-			QDF_DP_TRACE_CE_PACKET_PTR_RECORD,
-			QDF_TRACE_DEFAULT_PDEV_ID,
-			(uint8_t *)(((qdf_nbuf_t)per_transfer_context)->data),
-			sizeof(((qdf_nbuf_t)per_transfer_context)->data), QDF_TX));
-	} else {
-		/*
-		 * Probably not worth the additional complexity to support
-		 * partial sends with continuation or notification.  We expect
-		 * to use large rings and small sendlists. If we can't handle
-		 * the entire request at once, punt it back to the caller.
-		 */
 	}
-	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
+	hal_srng_access_end(scn->hal_soc, src_ring->srng_ctx);
+	Q_TARGET_ACCESS_END(scn);
+	status = QDF_STATUS_SUCCESS;
 
+	QDF_NBUF_UPDATE_TX_PKT_COUNT((qdf_nbuf_t)per_transfer_context,
+				     QDF_NBUF_TX_PKT_CE);
+	DPTRACE(qdf_dp_trace((qdf_nbuf_t)per_transfer_context,
+		QDF_DP_TRACE_CE_PACKET_PTR_RECORD,
+		QDF_TRACE_DEFAULT_PDEV_ID,
+		(uint8_t *)(((qdf_nbuf_t)per_transfer_context)->data),
+		sizeof(((qdf_nbuf_t)per_transfer_context)->data), QDF_TX));
+out:
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 	return status;
 }
 
@@ -553,6 +611,8 @@ ce_revoke_recv_next_srng(struct CE_handle *copyeng,
 	if (!dest_ring)
 		return QDF_STATUS_E_FAILURE;
 
+	/* Serialise with submitters/reap like legacy revoke. */
+	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	sw_index = dest_ring->sw_index;
 
 	if (per_CE_contextp)
@@ -566,8 +626,10 @@ ce_revoke_recv_next_srng(struct CE_handle *copyeng,
 		*per_transfer_contextp =
 			dest_ring->per_transfer_context[sw_index];
 
-	if (!dest_ring->per_transfer_context[sw_index])
+	if (!dest_ring->per_transfer_context[sw_index]) {
+		qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 		return QDF_STATUS_E_FAILURE;
+	}
 
 	/* provide end condition */
 	dest_ring->per_transfer_context[sw_index] = NULL;
@@ -575,6 +637,7 @@ ce_revoke_recv_next_srng(struct CE_handle *copyeng,
 	/* Update sw_index */
 	sw_index = CE_RING_IDX_INCR(dest_ring->nentries_mask, sw_index);
 	dest_ring->sw_index = sw_index;
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -669,13 +732,21 @@ ce_cancel_send_next_srng(struct CE_handle *copyeng,
 	if (!src_ring)
 		return QDF_STATUS_E_FAILURE;
 
+	/*
+	 * ce_index_lock like every submitter and the legacy cancel:
+	 * without it, sw_index/context/reserved_slot consumption
+	 * races posting and reap, shifting flag/context association
+	 * by one for every subsequent consumption. Lock order
+	 * ce_index_lock -> SRNG_LOCK, as in the sendlist path.
+	 */
+	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	nentries_mask = src_ring->nentries_mask;
 	sw_index = src_ring->sw_index;
 	scn = CE_state->scn;
 
 	if (hal_srng_access_start(scn->hal_soc, src_ring->srng_ctx)) {
-		status = QDF_STATUS_E_FAILURE;
-		return status;
+		qdf_spin_unlock_bh(&CE_state->ce_index_lock);
+		return QDF_STATUS_E_FAILURE;
 	}
 
 	src_desc = hal_srng_src_pending_reap_next(scn->hal_soc,
@@ -707,6 +778,7 @@ ce_cancel_send_next_srng(struct CE_handle *copyeng,
 		status = QDF_STATUS_SUCCESS;
 	}
 	hal_srng_access_end_reap(scn->hal_soc, src_ring->srng_ctx);
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 
 	return status;
 }
@@ -800,6 +872,21 @@ static void ce_srng_src_ring_setup(struct hif_softc *scn, uint32_t ce_id,
 		ring_params.intr_batch_cntr_thres_entries = 1;
 		ring_params.prefetch_timer = HAL_SRNG_PREFETCH_TIMER;
 	}
+
+	/*
+	 * Pair accounting state with the budget reset in hif_start:
+	 * stale reserved flags/contexts/indices from a previous
+	 * incarnation would otherwise restore phantom credit when
+	 * consumed against the fresh budget.
+	 */
+	if (src_ring->reserved_slot)
+		qdf_mem_zero(src_ring->reserved_slot, src_ring->nentries);
+	if (src_ring->per_transfer_context)
+		qdf_mem_zero(src_ring->per_transfer_context,
+			     src_ring->nentries * sizeof(void *));
+	src_ring->sw_index = 0;
+	src_ring->write_index = 0;
+	src_ring->hw_index = 0;
 
 	src_ring->srng_ctx = hal_srng_setup(scn->hal_soc, CE_SRC, ce_id, 0,
 			&ring_params);
