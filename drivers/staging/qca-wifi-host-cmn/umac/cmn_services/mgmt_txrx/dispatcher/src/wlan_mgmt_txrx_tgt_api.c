@@ -1045,8 +1045,8 @@ QDF_STATUS tgt_mgmt_txrx_rx_frame_handler(
 
 	if ((mgmt_subtype == MGMT_SUBTYPE_ACTION ||
 	     mgmt_subtype == MGMT_SUBTYPE_ACTION_NO_ACK) &&
-	    buflen - (mpdu_data_ptr - data) <
-		    sizeof(struct action_frm_hdr)) {
+	    (int64_t)buflen - (mpdu_data_ptr - data) <
+		    (int64_t)sizeof(struct action_frm_hdr)) {
 		mgmt_txrx_err("short action frame len %u", buflen);
 		qdf_nbuf_free(buf);
 		return QDF_STATUS_E_FAILURE;

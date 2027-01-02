@@ -23,27 +23,57 @@ DEFCONFIG="nethunter_surya_defconfig"
 # Pinned toolchain: clang/LLD 23.1.8 (apt.llvm.org), matching CI and
 # the boot-tested build. Other versions are refused unless explicitly
 # overridden, because this 4.14 tree carries clang-23 build fixes.
+# No silent fallback to unversioned clang/ld.lld: that could pick a
+# different major version than the pin. Point-release bump procedure:
+# update the 23.1.8 pin here, in .github/workflows/build.yml and in
+# NETHUNTER_README.md together, then boot-test before tagging.
 CLANG="${CLANG:-clang-23}"
 LLD="${LLD:-ld.lld-23}"
-command -v "$CLANG" >/dev/null || CLANG=clang
-command -v "$LLD" >/dev/null || LLD=ld.lld
-for tool in "$CLANG" "$LLD" make zip; do
+for tool in "$CLANG" "$LLD" make zip unzip sha256sum cmp \
+	    aarch64-linux-gnu-gcc arm-linux-gnueabi-gcc; do
 	command -v "$tool" >/dev/null || {
 		echo "error: $tool not found in PATH" >&2
 		exit 1
 	}
 done
-if ! "$CLANG" --version | head -1 | grep -q "clang version 23\.1\.8"; then
+toolchain_ok=1
+"$CLANG" --version | head -1 | grep -q "clang version 23\.1\.8" || toolchain_ok=0
+"$LLD" --version | head -1 | grep -q "LLD 23\.1\.8" || toolchain_ok=0
+if [ "$toolchain_ok" -ne 1 ]; then
 	if [ "${ALLOW_TOOLCHAIN_MISMATCH:-0}" != "1" ]; then
-		echo "error: expected clang 23.1.8, got: $("$CLANG" --version | head -1)" >&2
+		echo "error: expected clang/LLD 23.1.8, got:" >&2
+		echo "  $("$CLANG" --version | head -1)" >&2
+		echo "  $("$LLD" --version | head -1)" >&2
 		echo "Install clang-23/lld-23 from apt.llvm.org, or set" >&2
 		echo "ALLOW_TOOLCHAIN_MISMATCH=1 to build anyway (untested)." >&2
 		exit 1
 	fi
-	echo "warning: building with untested toolchain: $("$CLANG" --version | head -1)" >&2
+	echo "warning: building with untested toolchain:" >&2
+	echo "  $("$CLANG" --version | head -1)" >&2
+	echo "  $("$LLD" --version | head -1)" >&2
 fi
 LLVM_BIN="$(dirname "$(command -v "$CLANG")")"
+# Pin the LLVM binutils to clang's directory (prefer -23 suffixed
+# names) instead of whatever PATH resolves first.
+llvm_tool() {
+	if [ -x "$LLVM_BIN/$1-23" ]; then echo "$LLVM_BIN/$1-23";
+	elif [ -x "$LLVM_BIN/$1" ]; then echo "$LLVM_BIN/$1";
+	elif command -v "$1-23" >/dev/null; then command -v "$1-23";
+	else echo "error: $1-23 not found" >&2; exit 1; fi
+}
+LLVM_AS="$(llvm_tool llvm-as)"
+LLVM_AR="$(llvm_tool llvm-ar)"
+LLVM_NM="$(llvm_tool llvm-nm)"
+LLVM_OBJCOPY="$(llvm_tool llvm-objcopy)"
+LLVM_OBJDUMP="$(llvm_tool llvm-objdump)"
+LLVM_STRIP="$(llvm_tool llvm-strip)"
 export PATH="$LLVM_BIN:$PATH"
+
+# Fail before the long build if the output zip already exists
+# (its name is date+HEAD based, known up front).
+short_sha="$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
+ZIP="surya_nethunter_$(date -u +%Y%m%d)-${short_sha}-ksunext-builtin.zip"
+[ ! -e "$ZIP" ] || { echo "error: $ZIP already exists; not overwriting" >&2; exit 1; }
 
 # The three driver submodules are sourced unconditionally by Kconfig
 # (4.14 Kconfig has no optional source), so fail early with the fix
@@ -85,6 +115,11 @@ for sym in CONFIG_MEMCG CONFIG_DEBUG_FS; do
 done
 grep -qx 'CONFIG_LOCALVERSION="-Nethunter"' out/.config || {
 	echo "error: CONFIG_LOCALVERSION is not \"-Nethunter\"" >&2; fail=1; }
+grep -qx '# CONFIG_LOCALVERSION_AUTO is not set' out/.config || {
+	echo "error: CONFIG_LOCALVERSION_AUTO must be unset" >&2; fail=1; }
+grep -qx 'VERSION = 4' Makefile && grep -qx 'PATCHLEVEL = 14' Makefile \
+	&& grep -qx 'SUBLEVEL = 357' Makefile || {
+	echo "error: kernel version is not 4.14.357" >&2; fail=1; }
 grep -qx 'CONFIG_QCA_CLD_WLAN_PROFILE="default"' out/.config || {
 	echo "error: CONFIG_QCA_CLD_WLAN_PROFILE is not \"default\"" >&2; fail=1; }
 grep -qx 'CONFIG_FEATURE_MONITOR_MODE_SUPPORT := y' \
@@ -97,31 +132,39 @@ if grep -q '=m$' out/.config; then
 fi
 [ "$fail" -eq 0 ] || exit 1
 
-marker="$(mktemp)"
-trap 'rm -f "$marker"' EXIT
 make -j"$(nproc)" O=out ARCH=arm64 \
-	CC="$CLANG" LD="$LLD" AS=llvm-as AR=llvm-ar NM=llvm-nm \
-	OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+	CC="$CLANG" LD="$LLD" AS="$LLVM_AS" AR="$LLVM_AR" NM="$LLVM_NM" \
+	OBJCOPY="$LLVM_OBJCOPY" OBJDUMP="$LLVM_OBJDUMP" \
+	STRIP="$LLVM_STRIP" \
 	CROSS_COMPILE=aarch64-linux-gnu- \
 	CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
 	LLVM=1 LLVM_IAS=1 \
 	Image.gz dtb.img dtbo.img
 
+# Freshness by content hash, not mtime: make is the authority on
+# whether outputs are up to date (a no-op rebuild leaves valid
+# images older than any marker), so record each output's sha256
+# and verify the packaged zip entries hash identically. That
+# proves the zip carries exactly this build's outputs -- never
+# the tracked AnyKernel3 placeholder images.
+declare -A img_sha
 for img in Image.gz dtb.img dtbo.img; do
 	src="out/arch/arm64/boot/$img"
 	[ -s "$src" ] || { echo "error: $src missing or empty" >&2; exit 1; }
-	[ "$src" -nt "$marker" ] || {
-		echo "error: $src is not newer than build start (stale?)" >&2
-		exit 1
-	}
+	img_sha[$img]="$(sha256sum "$src" | cut -d' ' -f1)"
 	cp "$src" "AnyKernel3/$img"
 	cmp "$src" "AnyKernel3/$img"
+	echo "$img sha256 ${img_sha[$img]}"
 done
 
-short_sha="$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
-ZIP="surya_nethunter_$(date -u +%Y%m%d)-${short_sha}-ksunext-builtin.zip"
-[ ! -e "$ZIP" ] || { echo "error: $ZIP already exists; not overwriting" >&2; exit 1; }
 (cd AnyKernel3 && zip -r9 "../$ZIP" . -x '*.git*')
 unzip -t "$ZIP" >/dev/null
+for img in Image.gz dtb.img dtbo.img; do
+	zip_sha="$(unzip -p "$ZIP" "$img" | sha256sum | cut -d' ' -f1)"
+	[ "$zip_sha" = "${img_sha[$img]}" ] || {
+		echo "error: $img in zip hashes $zip_sha, expected ${img_sha[$img]}" >&2
+		exit 1
+	}
+done
 echo "Zip: $ZIP"
 sha256sum "$ZIP"

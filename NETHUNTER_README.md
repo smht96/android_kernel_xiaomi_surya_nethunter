@@ -34,6 +34,20 @@ crDroid `16.0` @ `95cfd2e0`), with these changes on top:
 Kernel version: `4.14.357-Nethunter` (same sublevel as crDroid 12.11's
 `4.14.357-[死神]`, so no rollback warning).
 
+## Internal WiFi monitor/injection status: NOT READY
+
+This branch also carries work-in-progress QCACLD changes for
+management-frame injection on the internal WiFi (hidden STA helper
+vdev + monitor self-peer). **Injection is NOT READY**: it is not
+runtime-validated, the current HEAD is not build-validated, and
+known blockers remain open (ledger IDs C2 DMA quiescence unprovable,
+H9 duplicate/late firmware completion, H13 helper create rollback
+quarantine, M11 HTC async flush/cancel -- see
+`Documentation/networking/qcacld-mgmt-tx-issue-ledger.md`). Do not
+flash this branch expecting working injection, and do not treat a
+successful build as validation. Monitor-mode RX and the rest of the
+NetHunter feature set are unaffected by this status.
+
 ## Build
 
 ```sh
@@ -44,8 +58,10 @@ git submodule update --init --depth=1 drivers/net/wireless/realtek/rtl88x2bu \
 # They are sourced unconditionally by Kconfig, so skipping them
 # breaks defconfig parsing.)
 make O=out ARCH=arm64 nethunter_surya_defconfig
-make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld AS=llvm-as AR=llvm-ar \
-  NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+export PATH="/usr/lib/llvm-23/bin:$PATH"
+make -j$(nproc) O=out ARCH=arm64 CC=clang-23 LD=ld.lld-23 AS=llvm-as-23 \
+  AR=llvm-ar-23 NM=llvm-nm-23 OBJCOPY=llvm-objcopy-23 \
+  OBJDUMP=llvm-objdump-23 STRIP=llvm-strip-23 \
   CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
   LLVM=1 LLVM_IAS=1 Image.gz dtb.img dtbo.img
 # package: copy Image.gz dtb.img dtbo.img into AnyKernel3/ and zip it
@@ -56,7 +72,15 @@ checks and in-tree AnyKernel3 packaging; it never clones, deletes or
 overwrites the defconfig).
 Toolchain: clang/LLD **23.1.8** (apt.llvm.org) is the pinned/expected
 compiler, matching CI and the 2026-12-31 boot-tested zip, with the
-fixes in (4). Host tools needed: bc, cpio (or equivalents).
+fixes in (4). `build.sh` refuses any other clang/LLD point release
+(no unversioned fallback) unless `ALLOW_TOOLCHAIN_MISMATCH=1`.
+Host tools needed: bc, bison, flex, cpio, libelf-dev, libssl-dev,
+gcc-aarch64-linux-gnu, gcc-arm-linux-gnueabi, zip, unzip.
+Toolchain point-release procedure: when apt.llvm.org moves clang-23
+to a new point release, update the 23.1.8 pin in `build.sh`,
+`.github/workflows/build.yml` and this README together, rebuild,
+and boot-test before tagging a release -- do not just relax the
+assertion.
 
 CI: `.github/workflows/build.yml` builds the flashable zip on GitHub
 Actions — run it manually from the Actions tab (zip is uploaded as a
