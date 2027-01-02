@@ -126,6 +126,10 @@ struct HIF_CE_pipe_info {
 	qdf_spinlock_t completion_freeq_lock;
 	/* Limit the number of outstanding send requests. */
 	int num_sends_allowed;
+	/* Capacity num_sends_allowed is initialised to (src_nentries - 1);
+	 * completion restore must never exceed it, so an unmatched or
+	 * post-reset completion cannot inflate the send budget. */
+	int max_sends_allowed;
 
 	/* adding three counts for debugging ring buffer errors */
 	uint32_t nbuf_alloc_err_count;
@@ -133,6 +137,23 @@ struct HIF_CE_pipe_info {
 	uint32_t nbuf_ce_enqueue_err_count;
 	struct hif_msg_callbacks pipe_callbacks;
 };
+
+/*
+ * hif_ce_restore_send_slot() - return one reserved send slot
+ * @pipe_info: per-pipe state
+ *
+ * Caller must hold completion_freeq_lock. Restore is capped at the
+ * pipe capacity: every legitimate restore corresponds to a prior
+ * reservation in hif_send_head(), so the count can never legitimately
+ * exceed max_sends_allowed. The cap makes an unmatched, duplicate, or
+ * post-reset completion harmless instead of inflating the budget.
+ */
+static inline void
+hif_ce_restore_send_slot(struct HIF_CE_pipe_info *pipe_info)
+{
+	if (pipe_info->num_sends_allowed < pipe_info->max_sends_allowed)
+		pipe_info->num_sends_allowed++;
+}
 
 /**
  * struct ce_tasklet_entry

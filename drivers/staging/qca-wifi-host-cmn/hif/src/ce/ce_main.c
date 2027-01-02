@@ -2132,6 +2132,9 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 
 	if (qdf_unlikely(!ce_hdl)) {
 		HIF_ERROR("%s: error CE handle is null", __func__);
+		qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
+		pipe_info->num_sends_allowed += nfrags;
+		qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
 		return QDF_STATUS_E_FAILURE;
 	}
 
@@ -2140,7 +2143,20 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 		QDF_TRACE_DEFAULT_PDEV_ID, qdf_nbuf_data_addr(nbuf),
 		sizeof(qdf_nbuf_data(nbuf)), QDF_TX));
 	status = ce_sendlist_send(ce_hdl, nbuf, &sendlist, transfer_id);
-	QDF_ASSERT(status == QDF_STATUS_SUCCESS);
+	if (status != QDF_STATUS_SUCCESS) {
+		/*
+		 * ce_sendlist_send is all-or-nothing in both variants
+		 * (legacy compiled for surya SNOC; SRNG likewise):
+		 * the ring-space pre-check in ce_sendlist_send_legacy()/
+		 * ce_sendlist_send_srng()
+		 * either queues every fragment or none, so a synchronous
+		 * failure means no completion will restore these slots.
+		 * Restore exactly the reservation made above.
+		 */
+		qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
+		pipe_info->num_sends_allowed += nfrags;
+		qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
+	}
 
 	return status;
 }
@@ -2215,7 +2231,7 @@ hif_pci_ce_send_done(struct CE_handle *copyeng, void *ce_context,
 				toeplitz_hash_result);
 
 		qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
-		pipe_info->num_sends_allowed++;
+		hif_ce_restore_send_slot(pipe_info);
 		qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
 	} while (ce_completed_send_next(copyeng,
 			&ce_context, &transfer_context,
@@ -2352,6 +2368,7 @@ static int hif_completion_thread_startup(struct HIF_CE_state *hif_state)
 					    hif_pci_ce_send_done, pipe_info,
 					    attr.flags & CE_ATTR_DISABLE_INTR);
 			pipe_info->num_sends_allowed = attr.src_nentries - 1;
+			pipe_info->max_sends_allowed = attr.src_nentries - 1;
 		}
 		if (attr.dest_nentries) {
 			/* pipe used to receive from target */

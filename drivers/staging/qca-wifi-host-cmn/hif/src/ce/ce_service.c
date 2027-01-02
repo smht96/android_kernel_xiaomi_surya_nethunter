@@ -907,7 +907,7 @@ void ce_per_engine_servicereap(struct hif_softc *scn, unsigned int ce_id)
 
 					qdf_spin_lock_bh(&pipe_info->
 						 completion_freeq_lock);
-					pipe_info->num_sends_allowed++;
+					hif_ce_restore_send_slot(pipe_info);
 					qdf_spin_unlock_bh(&pipe_info->
 						   completion_freeq_lock);
 				}
@@ -1021,7 +1021,7 @@ more_completions:
 
 				qdf_spin_lock_bh(&pipe_info->
 					      completion_freeq_lock);
-				pipe_info->num_sends_allowed++;
+				hif_ce_restore_send_slot(pipe_info);
 				qdf_spin_unlock_bh(&pipe_info->
 						completion_freeq_lock);
 			}
