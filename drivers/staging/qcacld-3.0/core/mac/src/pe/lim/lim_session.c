@@ -588,14 +588,23 @@ struct pe_session *pe_create_session(struct mac_context *mac,
 	}
 
 	session_ptr = &mac->lim.gpSession[i];
-	/* Preserve+bump generation across the memset (see lim_session.h). */
 	{
-		uint32_t generation =
-			session_ptr->hb_session_generation + 1;
+		/*
+		 * Global monotonic generation (see lim_session.h):
+		 * a per-slot counter resets when the session array
+		 * is reallocated / MAC re-initialised, so a queued
+		 * HB message from a previous epoch could match a
+		 * recreated session on the same slot/vdev. A
+		 * process-global atomic never repeats within the
+		 * module lifetime (24-bit bodyval encoding wraps
+		 * after ~16M session creations).
+		 */
+		static qdf_atomic_t hb_generation_counter;
 
 		qdf_mem_zero((void *)session_ptr,
 			     sizeof(struct pe_session));
-		session_ptr->hb_session_generation = generation;
+		session_ptr->hb_session_generation =
+			qdf_atomic_inc_return(&hb_generation_counter);
 	}
 	/* Allocate space for Station Table for this session. */
 	session_ptr->dph.dphHashTable.pHashTable =

@@ -4675,8 +4675,15 @@ void lim_handle_heart_beat_timeout_for_session(struct mac_context *mac_ctx,
 		MTRACE(mac_trace(mac_ctx, TRACE_CODE_TIMER_ACTIVATE, 0,
 			eLIM_PROBE_AFTER_HB_TIMER));
 		if (tx_timer_activate(&lim_timer->gLimProbeAfterHBTimer)
-					!= TX_SUCCESS)
+					!= TX_SUCCESS) {
 			pe_err("Fail to re-activate Probe-after-hb timer");
+			/*
+			 * No timer will ever evaluate this window:
+			 * clear the flag or every later HB trigger
+			 * is ignored as a duplicate forever.
+			 */
+			psession_entry->LimHBFailureStatus = false;
+		}
 	}
 }
 
@@ -4914,8 +4921,18 @@ void lim_handle_heart_beat_failure_timeout(struct mac_context *mac_ctx)
 		lim_deactivate_and_change_timer(mac_ctx,
 						eLIM_PROBE_AFTER_HB_TIMER);
 		if (tx_timer_activate(&lim_timer->gLimProbeAfterHBTimer)
-				!= TX_SUCCESS)
+				!= TX_SUCCESS) {
 			pe_err("Fail to re-activate Probe-after-hb timer");
+			/*
+			 * Rearm failed: sessions still in their
+			 * probe window would wedge with the flag
+			 * set and no timer. Clear them so a later
+			 * HB trigger re-opens a window.
+			 */
+			for (i = 0; i < mac_ctx->lim.maxBssId; i++)
+				mac_ctx->lim.gpSession[i].LimHBFailureStatus =
+					false;
+		}
 	}
 }
 

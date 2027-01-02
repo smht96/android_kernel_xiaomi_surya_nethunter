@@ -386,10 +386,11 @@ struct pe_session {
 	QDF_STATUS hb_probe_tx_status;
 	uint8_t hb_probe_retries;
 	/*
-	 * Session generation, preserved across the memset in
-	 * pe_create_session() and bumped on every reuse of the
-	 * slot, so a queued heartbeat message can tell a
-	 * recreated session (same slot/vdev) from its target.
+	 * Session generation from a process-global monotonic
+	 * counter in pe_create_session(), so a queued heartbeat
+	 * message can tell a recreated session (same slot/vdev,
+	 * even after MAC re-init reallocates the session array)
+	 * from its target.
 	 */
 	uint32_t hb_session_generation;
 	uint32_t gLimPhyMode;

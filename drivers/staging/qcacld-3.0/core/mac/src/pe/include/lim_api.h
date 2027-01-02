@@ -339,6 +339,24 @@ void lim_ps_offload_handle_missed_beacon_ind(struct mac_context *mac,
 void lim_send_heart_beat_timeout_ind(struct mac_context *mac, struct pe_session *pe_session);
 /* Monotonic milliseconds for heartbeat probe deadlines. */
 uint64_t lim_hb_now_ms(void);
+/*
+ * True if a heartbeat probe window is open but its deadline
+ * plus a full probe timeout has passed, i.e. the shared probe
+ * timer must have been lost (activation failure / cleanup
+ * deactivation) and duplicate HB triggers must re-trigger
+ * instead of being ignored forever.
+ */
+bool lim_hb_probe_window_expired(struct mac_context *mac,
+				 struct pe_session *pe_session);
+/*
+ * Re-arm the shared probe-after-HB timer if any session other
+ * than @exclude still has a probe window open (per-session
+ * cleanup deactivates the shared timer). On activation
+ * failure, clear those sessions' HB flags so a later HB
+ * trigger is not ignored as a duplicate forever.
+ */
+void lim_hb_rearm_probe_timer_if_needed(struct mac_context *mac,
+					struct pe_session *exclude);
 tMgmtFrmDropReason lim_is_pkt_candidate_for_drop(struct mac_context *mac,
 						 uint8_t *pRxPacketInfo,
 						 uint32_t subType);

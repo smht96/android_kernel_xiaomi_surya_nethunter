@@ -395,6 +395,15 @@ lim_cleanup_rx_path(struct mac_context *mac, tpDphHashNode sta,
 		pe_session->limMlmState = eLIM_MLM_WT_DEL_STA_RSP_STATE;
 		/* Deactivating probe after heart beat timer */
 		lim_deactivate_and_change_timer(mac, eLIM_PROBE_AFTER_HB_TIMER);
+		/*
+		 * The probe timer is shared: deactivating it for
+		 * this session must not strand another session's
+		 * open probe window with no timer (its HB flag
+		 * would wedge). This session's own window ends
+		 * with cleanup, so clear its flag too.
+		 */
+		pe_session->LimHBFailureStatus = false;
+		lim_hb_rearm_probe_timer_if_needed(mac, pe_session);
 		lim_deactivate_and_change_timer(mac, eLIM_JOIN_FAIL_TIMER);
 	}
 #ifdef WLAN_DEBUG

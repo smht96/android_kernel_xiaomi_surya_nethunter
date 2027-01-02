@@ -1944,6 +1944,18 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	if (0 != rc)
 		return rc;
 
+	/*
+	 * Already suspended: re-running the suspend sequence
+	 * would re-arm the completion and set the scheduler
+	 * suspend mask while the worker is parked in its resume
+	 * wait, timing out and then resuming the worker under a
+	 * still-suspended wiphy. Idempotent success instead.
+	 */
+	if (hdd_ctx->is_wiphy_suspended) {
+		hdd_debug("Wiphy already suspended");
+		return 0;
+	}
+
 	/* Wait for the stop module if already in progress */
 	hdd_psoc_idle_timer_stop(hdd_ctx);
 

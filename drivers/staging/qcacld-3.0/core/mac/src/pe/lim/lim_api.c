@@ -1841,6 +1841,50 @@ static QDF_STATUS lim_hb_msg_flush_noop(struct scheduler_msg *msg)
 	return QDF_STATUS_SUCCESS;
 }
 
+bool lim_hb_probe_window_expired(struct mac_context *mac,
+				 struct pe_session *pe_session)
+{
+	uint64_t timeout;
+
+	if (!pe_session->LimHBFailureStatus ||
+	    !pe_session->hb_probe_deadline_ms)
+		return false;
+	timeout = mac->mlme_cfg->timeouts.probe_after_hb_fail_timeout;
+	/*
+	 * The shared-timer rearm path may evaluate a session up
+	 * to one full window after its deadline, so only
+	 * deadline + timeout proves the timer was lost.
+	 */
+	return lim_hb_now_ms() >
+		pe_session->hb_probe_deadline_ms + timeout;
+}
+
+void lim_hb_rearm_probe_timer_if_needed(struct mac_context *mac,
+					struct pe_session *exclude)
+{
+	bool needed = false;
+	uint8_t i;
+
+	for (i = 0; i < mac->lim.maxBssId; i++) {
+		if (mac->lim.gpSession[i].valid &&
+		    &mac->lim.gpSession[i] != exclude &&
+		    mac->lim.gpSession[i].LimHBFailureStatus)
+			needed = true;
+	}
+	if (!needed)
+		return;
+	lim_deactivate_and_change_timer(mac, eLIM_PROBE_AFTER_HB_TIMER);
+	if (tx_timer_activate(&mac->lim.lim_timers.gLimProbeAfterHBTimer)
+				!= TX_SUCCESS) {
+		pe_err("Fail to re-activate Probe-after-hb timer");
+		for (i = 0; i < mac->lim.maxBssId; i++) {
+			if (&mac->lim.gpSession[i] != exclude)
+				mac->lim.gpSession[i].LimHBFailureStatus =
+					false;
+		}
+	}
+}
+
 void lim_send_heart_beat_timeout_ind(struct mac_context *mac,
 				     struct pe_session *pe_session)
 {
@@ -1857,9 +1901,20 @@ void lim_send_heart_beat_timeout_ind(struct mac_context *mac,
 	 * of a dead link (and erase resumed-beacon evidence).
 	 */
 	if (pe_session->LimHBFailureStatus) {
-		pe_debug("HB already in progress for vdev %d, ignore",
-			 pe_session->vdev_id);
-		return;
+		if (!lim_hb_probe_window_expired(mac, pe_session)) {
+			pe_debug("HB already in progress vdev %d, ignore",
+				 pe_session->vdev_id);
+			return;
+		}
+		/*
+		 * Probe window open far past its deadline: the
+		 * shared timer was lost. Clear the flag and
+		 * re-trigger instead of ignoring every future
+		 * heartbeat failure for this session.
+		 */
+		pe_err("HB probe window expired vdev %d, re-trigger",
+		       pe_session->vdev_id);
+		pe_session->LimHBFailureStatus = false;
 	}
 
 	/* Prepare and post message to LIM Message Queue */

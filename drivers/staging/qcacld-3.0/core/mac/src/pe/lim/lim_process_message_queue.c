@@ -1908,15 +1908,20 @@ static void lim_process_messages(struct mac_context *mac_ctx,
 			    (msg->bodyval >> 8)) {
 			pe_err("HB timeout for stale session vdev %d",
 			       msg->bodyval & 0xff);
-		} else if (session_entry->LimHBFailureStatus) {
+		} else if (session_entry->LimHBFailureStatus &&
+			   !lim_hb_probe_window_expired(mac_ctx,
+							session_entry)) {
 			/*
 			 * Duplicate queued trigger: a probe window
 			 * is already open; do not reset the beacon
-			 * count or re-arm the probe timer.
+			 * count or re-arm the probe timer. (An
+			 * expired window means the shared timer was
+			 * lost: fallthrough and re-trigger.)
 			 */
 			pe_debug("HB already in progress vdev %d, ignore",
 				 session_entry->vdev_id);
 		} else {
+			session_entry->LimHBFailureStatus = false;
 			pe_err("SIR_LIM_HEART_BEAT_TIMEOUT, Session %d",
 			       session_entry->peSessionId);
 			limResetHBPktCount(session_entry);
