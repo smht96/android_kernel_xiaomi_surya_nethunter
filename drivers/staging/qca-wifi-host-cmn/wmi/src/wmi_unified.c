@@ -1867,8 +1867,23 @@ qdf_export_symbol(wmi_unified_cmd_send_fl);
  *
  * Return: event handler's index
  */
-static int wmi_unified_get_event_handler_ix(wmi_unified_t wmi_handle,
-					    uint32_t event_id)
+/*
+ * The event table (event_id/event_handler/ctx/max_event_idx, shared
+ * by every pdev handle through soc) is protected by soc->ctx_lock.
+ * Register/unregister mutate it only under that lock, and RX paths
+ * snapshot handler+ctx under it and invoke the handler unlocked:
+ * ctx_lock is a leaf lock (no allocation, no callbacks while held),
+ * so this cannot invert against handler or scheduler locks. The
+ * snapshot closes torn reads across the unregister swap-with-last;
+ * it does not extend handler lifetime -- a handler unregistered
+ * concurrently may still run once from a snapshot taken before the
+ * unregister, so callers must still quiesce their handler context
+ * before freeing it (the pre-existing teardown contract).
+ * Caller must hold ctx_lock.
+ */
+static int wmi_unified_get_event_handler_ix_locked(
+					wmi_unified_t wmi_handle,
+					uint32_t event_id)
 {
 	uint32_t idx = 0;
 	int32_t invalid_idx = -1;
@@ -1883,6 +1898,35 @@ static int wmi_unified_get_event_handler_ix(wmi_unified_t wmi_handle,
 	}
 
 	return invalid_idx;
+}
+
+/**
+ * wmi_unified_snapshot_event_handler() - snapshot handler and ctx
+ * @wmi_handle: handle to wmi
+ * @event_id: wmi event id
+ * @handler: out, registered handler or NULL
+ * @exec_ctx: out, registered rx context (valid only if handler set)
+ *
+ * Return: handler index, or -1 if no handler is registered
+ */
+static int wmi_unified_snapshot_event_handler(wmi_unified_t wmi_handle,
+					uint32_t event_id,
+					wmi_unified_event_handler *handler,
+					enum wmi_rx_exec_ctx *exec_ctx)
+{
+	struct wmi_soc *soc = wmi_handle->soc;
+	int idx;
+
+	*handler = NULL;
+	qdf_spin_lock_bh(&soc->ctx_lock);
+	idx = wmi_unified_get_event_handler_ix_locked(wmi_handle, event_id);
+	if (idx >= 0) {
+		*handler = wmi_handle->event_handler[idx];
+		*exec_ctx = wmi_handle->ctx[idx];
+	}
+	qdf_spin_unlock_bh(&soc->ctx_lock);
+
+	return idx;
 }
 
 /**
@@ -1907,6 +1951,8 @@ int wmi_unified_register_event(wmi_unified_t wmi_handle,
 	}
 
 	soc = wmi_handle->soc;
+	if (!soc || !handler_func)
+		return QDF_STATUS_E_FAILURE;
 
 	if (event_id >= wmi_events_max ||
 		wmi_handle->wmi_events[event_id] == WMI_EVENT_ID_INVALID) {
@@ -1916,13 +1962,17 @@ int wmi_unified_register_event(wmi_unified_t wmi_handle,
 		return QDF_STATUS_E_FAILURE;
 	}
 	evt_id = wmi_handle->wmi_events[event_id];
-	if (wmi_unified_get_event_handler_ix(wmi_handle, evt_id) != -1) {
+	qdf_spin_lock_bh(&soc->ctx_lock);
+	if (wmi_unified_get_event_handler_ix_locked(wmi_handle,
+						    evt_id) != -1) {
+		qdf_spin_unlock_bh(&soc->ctx_lock);
 		QDF_TRACE(QDF_MODULE_ID_WMI, QDF_TRACE_LEVEL_INFO,
 			  "%s : event handler already registered 0x%x",
 				__func__, evt_id);
 		return QDF_STATUS_E_FAILURE;
 	}
-	if (soc->max_event_idx == WMI_UNIFIED_MAX_EVENT) {
+	if (soc->max_event_idx >= WMI_UNIFIED_MAX_EVENT) {
+		qdf_spin_unlock_bh(&soc->ctx_lock);
 		QDF_TRACE(QDF_MODULE_ID_WMI, QDF_TRACE_LEVEL_ERROR,
 			  "%s : no more event handlers 0x%x",
 					__func__, evt_id);
@@ -1931,10 +1981,9 @@ int wmi_unified_register_event(wmi_unified_t wmi_handle,
 	idx = soc->max_event_idx;
 	wmi_handle->event_handler[idx] = handler_func;
 	wmi_handle->event_id[idx] = evt_id;
-	qdf_spin_lock_bh(&soc->ctx_lock);
 	wmi_handle->ctx[idx] = WMI_RX_UMAC_CTX;
-	qdf_spin_unlock_bh(&soc->ctx_lock);
 	soc->max_event_idx++;
+	qdf_spin_unlock_bh(&soc->ctx_lock);
 
 	return 0;
 }
@@ -1964,6 +2013,8 @@ int wmi_unified_register_event_handler(wmi_unified_t wmi_handle,
 	}
 
 	soc = wmi_handle->soc;
+	if (!soc || !handler_func)
+		return QDF_STATUS_E_FAILURE;
 
 	if (event_id >= wmi_events_max ||
 		wmi_handle->wmi_events[event_id] == WMI_EVENT_ID_INVALID) {
@@ -1974,11 +2025,15 @@ int wmi_unified_register_event_handler(wmi_unified_t wmi_handle,
 	}
 	evt_id = wmi_handle->wmi_events[event_id];
 
-	if (wmi_unified_get_event_handler_ix(wmi_handle, evt_id) != -1) {
+	qdf_spin_lock_bh(&soc->ctx_lock);
+	if (wmi_unified_get_event_handler_ix_locked(wmi_handle,
+						    evt_id) != -1) {
+		qdf_spin_unlock_bh(&soc->ctx_lock);
 		wmi_info("event handler already registered 0x%x", evt_id);
 		return QDF_STATUS_E_FAILURE;
 	}
-	if (soc->max_event_idx == WMI_UNIFIED_MAX_EVENT) {
+	if (soc->max_event_idx >= WMI_UNIFIED_MAX_EVENT) {
+		qdf_spin_unlock_bh(&soc->ctx_lock);
 		WMI_LOGE("no more event handlers 0x%x",
 			  evt_id);
 		return QDF_STATUS_E_FAILURE;
@@ -1988,14 +2043,50 @@ int wmi_unified_register_event_handler(wmi_unified_t wmi_handle,
 	idx = soc->max_event_idx;
 	wmi_handle->event_handler[idx] = handler_func;
 	wmi_handle->event_id[idx] = evt_id;
-	qdf_spin_lock_bh(&soc->ctx_lock);
 	wmi_handle->ctx[idx] = rx_ctx;
-	qdf_spin_unlock_bh(&soc->ctx_lock);
 	soc->max_event_idx++;
+	qdf_spin_unlock_bh(&soc->ctx_lock);
 
 	return 0;
 }
 qdf_export_symbol(wmi_unified_register_event_handler);
+
+/*
+ * Swap-with-last removal of all three parallel arrays under
+ * ctx_lock. The old code moved event_handler/event_id but not
+ * ctx, so the handler moved into the hole inherited the removed
+ * handler's rx context (and a later register at the tail reused
+ * the moved handler's stale ctx). Clearing the tail slot keeps
+ * no stale handler/id/ctx beyond max_event_idx.
+ * Caller validates event_id and holds no lock.
+ */
+static int wmi_unified_unregister_event_common(wmi_unified_t wmi_handle,
+					       uint32_t evt_id)
+{
+	struct wmi_soc *soc = wmi_handle->soc;
+	uint32_t last;
+	int idx;
+
+	qdf_spin_lock_bh(&soc->ctx_lock);
+	idx = wmi_unified_get_event_handler_ix_locked(wmi_handle, evt_id);
+	if (idx < 0) {
+		qdf_spin_unlock_bh(&soc->ctx_lock);
+		return QDF_STATUS_E_FAILURE;
+	}
+	last = --soc->max_event_idx;
+	if ((uint32_t)idx != last) {
+		wmi_handle->event_handler[idx] =
+			wmi_handle->event_handler[last];
+		wmi_handle->event_id[idx] = wmi_handle->event_id[last];
+		wmi_handle->ctx[idx] = wmi_handle->ctx[last];
+	}
+	wmi_handle->event_handler[last] = NULL;
+	wmi_handle->event_id[last] = 0;
+	wmi_handle->ctx[last] = WMI_RX_WORK_CTX;
+	qdf_spin_unlock_bh(&soc->ctx_lock);
+
+	return 0;
+}
 
 /**
  * wmi_unified_unregister_event() - unregister wmi event handler
@@ -2007,9 +2098,12 @@ qdf_export_symbol(wmi_unified_register_event_handler);
 int wmi_unified_unregister_event(wmi_unified_t wmi_handle,
 					 uint32_t event_id)
 {
-	uint32_t idx = 0;
 	uint32_t evt_id;
-	struct wmi_soc *soc = wmi_handle->soc;
+
+	if (!wmi_handle || !wmi_handle->soc) {
+		WMI_LOGE("WMI handle is NULL");
+		return QDF_STATUS_E_FAILURE;
+	}
 
 	if (event_id >= wmi_events_max ||
 		wmi_handle->wmi_events[event_id] == WMI_EVENT_ID_INVALID) {
@@ -2020,19 +2114,11 @@ int wmi_unified_unregister_event(wmi_unified_t wmi_handle,
 	}
 	evt_id = wmi_handle->wmi_events[event_id];
 
-	idx = wmi_unified_get_event_handler_ix(wmi_handle, evt_id);
-	if (idx == -1) {
+	if (wmi_unified_unregister_event_common(wmi_handle, evt_id)) {
 		wmi_warn("event handler is not registered: evt id 0x%x",
 			 evt_id);
 		return QDF_STATUS_E_FAILURE;
 	}
-	wmi_handle->event_handler[idx] = NULL;
-	wmi_handle->event_id[idx] = 0;
-	--soc->max_event_idx;
-	wmi_handle->event_handler[idx] =
-		wmi_handle->event_handler[soc->max_event_idx];
-	wmi_handle->event_id[idx] =
-		wmi_handle->event_id[soc->max_event_idx];
 
 	return 0;
 }
@@ -2047,16 +2133,12 @@ int wmi_unified_unregister_event(wmi_unified_t wmi_handle,
 int wmi_unified_unregister_event_handler(wmi_unified_t wmi_handle,
 					 wmi_conv_event_id event_id)
 {
-	uint32_t idx = 0;
 	uint32_t evt_id;
-	struct wmi_soc *soc;
 
-	if (!wmi_handle) {
+	if (!wmi_handle || !wmi_handle->soc) {
 		WMI_LOGE("WMI handle is NULL");
 		return QDF_STATUS_E_FAILURE;
 	}
-
-	soc = wmi_handle->soc;
 
 	if (event_id >= wmi_events_max ||
 		wmi_handle->wmi_events[event_id] == WMI_EVENT_ID_INVALID) {
@@ -2065,19 +2147,11 @@ int wmi_unified_unregister_event_handler(wmi_unified_t wmi_handle,
 	}
 	evt_id = wmi_handle->wmi_events[event_id];
 
-	idx = wmi_unified_get_event_handler_ix(wmi_handle, evt_id);
-	if (idx == -1) {
+	if (wmi_unified_unregister_event_common(wmi_handle, evt_id)) {
 		wmi_err("event handler is not registered: evt id 0x%x",
 			 evt_id);
 		return QDF_STATUS_E_FAILURE;
 	}
-	wmi_handle->event_handler[idx] = NULL;
-	wmi_handle->event_id[idx] = 0;
-	--soc->max_event_idx;
-	wmi_handle->event_handler[idx] =
-		wmi_handle->event_handler[soc->max_event_idx];
-	wmi_handle->event_id[idx] =
-		wmi_handle->event_id[soc->max_event_idx];
 
 	return 0;
 }
@@ -2258,22 +2332,21 @@ static void wmi_mtrace_rx(uint32_t message_id, uint16_t vdev_id, uint32_t data)
 static void wmi_process_control_rx(struct wmi_unified *wmi_handle,
 				   wmi_buf_t evt_buf)
 {
-	struct wmi_soc *soc = wmi_handle->soc;
 	uint32_t id;
-	uint32_t idx;
-	enum wmi_rx_exec_ctx exec_ctx;
+	int idx;
+	wmi_unified_event_handler handler;
+	enum wmi_rx_exec_ctx exec_ctx = WMI_RX_WORK_CTX;
 
 	id = WMI_GET_FIELD(qdf_nbuf_data(evt_buf), WMI_CMD_HDR, COMMANDID);
-	idx = wmi_unified_get_event_handler_ix(wmi_handle, id);
-	if (qdf_unlikely(idx == A_ERROR)) {
+	/* Handler+ctx snapshot atomically vs unregister swap. */
+	idx = wmi_unified_snapshot_event_handler(wmi_handle, id,
+						 &handler, &exec_ctx);
+	if (qdf_unlikely(idx < 0 || !handler)) {
 		wmi_debug("no handler registered for event id 0x%x", id);
 		qdf_nbuf_free(evt_buf);
 		return;
 	}
 	wmi_mtrace_rx(id, 0xFF, idx);
-	qdf_spin_lock_bh(&soc->ctx_lock);
-	exec_ctx = wmi_handle->ctx[idx];
-	qdf_spin_unlock_bh(&soc->ctx_lock);
 
 #ifdef WMI_INTERFACE_EVENT_LOGGING
 	if (wmi_handle->log_info.wmi_logging_enable) {
@@ -2436,7 +2509,9 @@ void __wmi_control_rx(struct wmi_unified *wmi_handle, wmi_buf_t evt_buf)
 #ifndef WMI_NON_TLV_SUPPORT
 	int tlv_ok_status = 0;
 #endif
-	uint32_t idx = 0;
+	int idx = 0;
+	wmi_unified_event_handler handler = NULL;
+	enum wmi_rx_exec_ctx exec_ctx = WMI_RX_WORK_CTX;
 
 	id = WMI_GET_FIELD(qdf_nbuf_data(evt_buf), WMI_CMD_HDR, COMMANDID);
 
@@ -2465,8 +2540,9 @@ void __wmi_control_rx(struct wmi_unified *wmi_handle, wmi_buf_t evt_buf)
 	}
 #endif
 
-	idx = wmi_unified_get_event_handler_ix(wmi_handle, id);
-	if (idx == A_ERROR) {
+	idx = wmi_unified_snapshot_event_handler(wmi_handle, id,
+						 &handler, &exec_ctx);
+	if (idx < 0 || !handler) {
 		QDF_TRACE(QDF_MODULE_ID_WMI, QDF_TRACE_LEVEL_ERROR,
 		   "%s : event handler is not registered: event id 0x%x",
 			__func__, id);
@@ -2496,13 +2572,15 @@ void __wmi_control_rx(struct wmi_unified *wmi_handle, wmi_buf_t evt_buf)
 		qdf_spin_unlock_bh(&wmi_handle->log_info.wmi_record_lock);
 	}
 #endif
-	/* Call the WMI registered event handler */
+	/*
+	 * Call the snapshotted handler unlocked: re-reading
+	 * event_handler[idx] here could observe the unregister
+	 * swap (wrong handler) or the cleared tail (NULL call).
+	 */
 	if (wmi_handle->target_type == WMI_TLV_TARGET)
-		wmi_handle->event_handler[idx] (wmi_handle->scn_handle,
-			wmi_cmd_struct_ptr, len);
+		handler(wmi_handle->scn_handle, wmi_cmd_struct_ptr, len);
 	else
-		wmi_handle->event_handler[idx] (wmi_handle->scn_handle,
-			data, len);
+		handler(wmi_handle->scn_handle, data, len);
 
 end:
 	/* Free event buffer and allocated event tlv */
@@ -2960,7 +3038,7 @@ wmi_unified_remove_work(struct wmi_unified *wmi_handle)
 static void wmi_htc_tx_complete(void *ctx, HTC_PACKET *htc_pkt)
 {
 	struct wmi_soc *soc = (struct wmi_soc *) ctx;
-	wmi_buf_t wmi_cmd_buf = GET_HTC_PACKET_NET_BUF_CONTEXT(htc_pkt);
+	wmi_buf_t wmi_cmd_buf;
 	u_int8_t *buf_ptr;
 	u_int32_t len;
 	struct wmi_unified *wmi_handle;
@@ -2968,11 +3046,51 @@ static void wmi_htc_tx_complete(void *ctx, HTC_PACKET *htc_pkt)
 	uint32_t cmd_id;
 #endif
 
-	ASSERT(wmi_cmd_buf);
-	wmi_handle = wmi_get_pdev_ep(soc, htc_pkt->Endpoint);
+	if (!htc_pkt)
+		return;
+	wmi_cmd_buf = GET_HTC_PACKET_NET_BUF_CONTEXT(htc_pkt);
+	wmi_handle = soc ? wmi_get_pdev_ep(soc, htc_pkt->Endpoint) : NULL;
 	if (!wmi_handle) {
-		WMI_LOGE("%s: Unable to get wmi handle\n", __func__);
-		QDF_ASSERT(0);
+		struct wmi_unified *sole_owner = NULL;
+		uint32_t i, owners = 0;
+
+		/*
+		 * Endpoint no longer maps to a pdev handle. The old
+		 * early return leaked htc_pkt, the WMI buffer and
+		 * the pending_cmds increment. Free both buffers
+		 * exactly as the normal path does. Decrement
+		 * pending_cmds only when the owner is identifiable:
+		 * pdev handles are created once and removed only
+		 * together at detach, so if exactly one handle
+		 * exists in this soc it must be the sender that
+		 * incremented the counter. With zero/multiple
+		 * handles the increment is left (counter drift
+		 * until detach) rather than decrementing a
+		 * possibly-wrong handle below its true count.
+		 */
+		WMI_LOGE("%s: Unable to get wmi handle for ep %d\n",
+			 __func__, htc_pkt->Endpoint);
+		if (soc) {
+			for (i = 0; i < WMI_MAX_RADIOS; i++) {
+				if (soc->wmi_pdev[i]) {
+					sole_owner = soc->wmi_pdev[i];
+					owners++;
+				}
+			}
+		}
+		if (wmi_cmd_buf) {
+			qdf_mem_zero(wmi_buf_data(wmi_cmd_buf),
+				     qdf_nbuf_len(wmi_cmd_buf));
+			wmi_buf_free(wmi_cmd_buf);
+		}
+		qdf_mem_free(htc_pkt);
+		if (owners == 1)
+			qdf_atomic_dec(&sole_owner->pending_cmds);
+		return;
+	}
+	if (!wmi_cmd_buf) {
+		qdf_mem_free(htc_pkt);
+		qdf_atomic_dec(&wmi_handle->pending_cmds);
 		return;
 	}
 #ifdef WMI_INTERFACE_EVENT_LOGGING
