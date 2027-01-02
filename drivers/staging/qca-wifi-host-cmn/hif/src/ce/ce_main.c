@@ -1906,7 +1906,7 @@ void ce_h2t_tx_ce_cleanup(struct CE_handle *ce_hdl)
 		HIF_DBG("%s %d Fastpath mode ON, Cleaning up HTT Tx CE",
 			 __func__, __LINE__);
 		sw_index = src_ring->sw_index;
-		write_index = src_ring->sw_index;
+		write_index = src_ring->write_index;
 
 		/* At this point Tx CE should be clean */
 		qdf_assert_always(sw_index == write_index);
@@ -2010,15 +2010,23 @@ static inline bool ce_is_fastpath_enabled(struct hif_softc *scn)
 void ce_fini(struct CE_handle *copyeng)
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
-	unsigned int CE_id = CE_state->id;
-	struct hif_softc *scn = CE_state->scn;
+	unsigned int CE_id;
+	struct hif_softc *scn;
 	uint32_t desc_size;
+	bool inited;
 
-	bool inited = CE_state->timer_inited;
+	if (!CE_state)
+		return;
+	CE_id = CE_state->id;
+	scn = CE_state->scn;
+	inited = CE_state->timer_inited;
 	CE_state->state = CE_UNUSED;
 	scn->ce_id_to_state[CE_id] = NULL;
 	/* Set the flag to false first to stop processing in ce_poll_timeout */
 	ce_disable_polling(CE_state);
+	/* Poll timer must not service rings/CE_state being freed. */
+	if (inited)
+		qdf_timer_free(&CE_state->poll_timer);
 
 	qdf_lro_deinit(CE_state->lro_data);
 
@@ -2045,11 +2053,6 @@ void ce_fini(struct CE_handle *copyeng)
 					  CE_state->dest_ring,
 					  desc_size);
 		qdf_mem_free(CE_state->dest_ring);
-
-		/* epping */
-		if (inited) {
-			qdf_timer_free(&CE_state->poll_timer);
-		}
 	}
 	if ((ce_srng_based(CE_state->scn)) && (CE_state->status_ring)) {
 		/* Cleanup the datapath Tx ring */
@@ -2161,7 +2164,9 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 	if (qdf_unlikely(!ce_hdl)) {
 		HIF_ERROR("%s: error CE handle is null", __func__);
 		qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
-		pipe_info->num_sends_allowed += nfrags;
+		pipe_info->num_sends_allowed =
+			QDF_MIN(pipe_info->num_sends_allowed + nfrags,
+				pipe_info->max_sends_allowed);
 		qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
 		return QDF_STATUS_E_FAILURE;
 	}
@@ -2184,7 +2189,9 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 		 * and this accounting must be revisited there.)
 		 */
 		qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
-		pipe_info->num_sends_allowed += nfrags;
+		pipe_info->num_sends_allowed =
+			QDF_MIN(pipe_info->num_sends_allowed + nfrags,
+				pipe_info->max_sends_allowed);
 		qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
 	}
 

@@ -473,10 +473,22 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 		uint32_t transfer_id, u_int32_t len, uint32_t sendhead)
 {
 	struct CE_state *ce_state = (struct CE_state *)ce_tx_hdl;
-	struct hif_softc *scn = ce_state->scn;
-	struct CE_ring_state *src_ring = ce_state->src_ring;
-	u_int32_t ctrl_addr = ce_state->ctrl_addr;
+	struct hif_softc *scn;
+	struct CE_ring_state *src_ring;
+	u_int32_t ctrl_addr;
 	/*  A_target_id_t targid = TARGID(scn);*/
+
+	/*
+	 * Legacy descriptor format/doorbell only: writing it into
+	 * an SRNG ring corrupts hp/reap_hp accounting, and
+	 * ce_advance_sw_index_locked() is legacy-only (undefined
+	 * symbol in SRNG configs). Refuse, like ce_send_fast().
+	 */
+	if (!ce_state || !ce_state->src_ring || ce_srng_based(ce_state->scn))
+		return msdu;
+	scn = ce_state->scn;
+	src_ring = ce_state->src_ring;
+	ctrl_addr = ce_state->ctrl_addr;
 
 	uint32_t nentries_mask = src_ring->nentries_mask;
 	uint32_t sw_index, write_index;
@@ -591,8 +603,13 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 void ce_update_tx_ring(struct CE_handle *ce_tx_hdl, uint32_t num_htt_cmpls)
 {
 	struct CE_state *ce_state = (struct CE_state *)ce_tx_hdl;
-	struct CE_ring_state *src_ring = ce_state->src_ring;
-	uint32_t nentries_mask = src_ring->nentries_mask;
+	struct CE_ring_state *src_ring;
+	uint32_t nentries_mask;
+
+	if (!ce_state || !ce_state->src_ring || ce_srng_based(ce_state->scn))
+		return;
+	src_ring = ce_state->src_ring;
+	nentries_mask = src_ring->nentries_mask;
 	/*
 	 * Advance the s/w index:
 	 * This effectively simulates completing the CE ring descriptors.
@@ -642,10 +659,16 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 			  uint32_t transfer_id, u_int32_t len)
 {
 	struct CE_state *ce_state = (struct CE_state *)ce_tx_hdl;
-	struct hif_softc *scn = ce_state->scn;
-	struct CE_ring_state *src_ring = ce_state->src_ring;
-	uint32_t ctrl_addr = ce_state->ctrl_addr;
+	struct hif_softc *scn;
+	struct CE_ring_state *src_ring;
+	uint32_t ctrl_addr;
 	/*A_target_id_t targid = TARGID(scn);*/
+
+	if (!ce_state || !ce_state->src_ring || ce_srng_based(ce_state->scn))
+		return QDF_STATUS_E_NOSUPPORT;
+	scn = ce_state->scn;
+	src_ring = ce_state->src_ring;
+	ctrl_addr = ce_state->ctrl_addr;
 
 	uint32_t nentries_mask = src_ring->nentries_mask;
 	uint32_t sw_index, write_index;
@@ -764,15 +787,19 @@ ce_recv_watermarks_set(struct CE_handle *copyeng,
 unsigned int ce_send_entries_avail(struct CE_handle *copyeng)
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
-	struct CE_ring_state *src_ring = CE_state->src_ring;
-	unsigned int nentries_mask = src_ring->nentries_mask;
+	struct CE_ring_state *src_ring;
+	unsigned int nentries_mask;
 	unsigned int sw_index;
 	unsigned int write_index;
 
-	qdf_spin_lock(&CE_state->ce_index_lock);
+	if (!CE_state || !CE_state->src_ring)
+		return 0;
+	src_ring = CE_state->src_ring;
+	nentries_mask = src_ring->nentries_mask;
+	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	sw_index = src_ring->sw_index;
 	write_index = src_ring->write_index;
-	qdf_spin_unlock(&CE_state->ce_index_lock);
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 
 	return CE_RING_DELTA(nentries_mask, write_index, sw_index - 1);
 }
@@ -780,15 +807,19 @@ unsigned int ce_send_entries_avail(struct CE_handle *copyeng)
 unsigned int ce_recv_entries_avail(struct CE_handle *copyeng)
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
-	struct CE_ring_state *dest_ring = CE_state->dest_ring;
-	unsigned int nentries_mask = dest_ring->nentries_mask;
+	struct CE_ring_state *dest_ring;
+	unsigned int nentries_mask;
 	unsigned int sw_index;
 	unsigned int write_index;
 
-	qdf_spin_lock(&CE_state->ce_index_lock);
+	if (!CE_state || !CE_state->dest_ring)
+		return 0;
+	dest_ring = CE_state->dest_ring;
+	nentries_mask = dest_ring->nentries_mask;
+	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	sw_index = dest_ring->sw_index;
 	write_index = dest_ring->write_index;
-	qdf_spin_unlock(&CE_state->ce_index_lock);
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 
 	return CE_RING_DELTA(nentries_mask, write_index, sw_index - 1);
 }
@@ -1175,7 +1206,13 @@ more_watermarks:
  */
 int ce_per_engine_service(struct hif_softc *scn, unsigned int CE_id)
 {
-	struct CE_state *CE_state = scn->ce_id_to_state[CE_id];
+	struct CE_state *CE_state;
+
+	if (CE_id >= scn->ce_count)
+		return 0;
+	CE_state = scn->ce_id_to_state[CE_id];
+	if (!CE_state)
+		return 0;
 
 	if (hif_is_nss_wifi_enabled(scn) && (CE_state->htt_rx_data))
 		return CE_state->receive_count;
@@ -1194,11 +1231,18 @@ int ce_per_engine_service(struct hif_softc *scn, unsigned int CE_id)
 		hif_get_ce_service_max_yield_time(
 			(struct hif_opaque_softc *)scn);
 
-	qdf_spin_lock(&CE_state->ce_index_lock);
+	/*
+	 * BH outer lock: process-context callers (non-TXCOMPACT
+	 * hif_send_complete_check) must not deadlock against a
+	 * CE tasklet on the same CPU. Inner plain unlock/relock
+	 * around callbacks keeps BH disabled, as in tasklet
+	 * context today.
+	 */
+	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 
 	CE_state->service(scn, CE_id);
 
-	qdf_spin_unlock(&CE_state->ce_index_lock);
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 
 	if (Q_TARGET_ACCESS_END(scn) < 0)
 		HIF_ERROR("<--[premature rc=%d]", CE_state->receive_count);

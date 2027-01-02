@@ -142,7 +142,6 @@ static void ce_restore_reserved_slot_srng(struct CE_state *CE_state,
 
 	if (!src_ring->reserved_slot || !src_ring->reserved_slot[sw_index])
 		return;
-	src_ring->reserved_slot[sw_index] = 0;
 	pipe_info = (struct HIF_CE_pipe_info *)CE_state->send_context;
 	if (!pipe_info) {
 		HIF_ERROR("CE%d reserved slot %u with no pipe_info; credit lost",
@@ -152,6 +151,18 @@ static void ce_restore_reserved_slot_srng(struct CE_state *CE_state,
 	qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
 	hif_ce_restore_send_slot(pipe_info);
 	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
+}
+
+/*
+ * ce_advance_sw_index_locked() is legacy-ring only. Generic
+ * ce_service.c references it; provide this stub so SRNG
+ * configs link. It must never consume SRNG descriptors:
+ * batch/single/update callers refuse SRNG rings before
+ * reaching the advance call.
+ */
+void ce_advance_sw_index_locked(struct CE_state *CE_state,
+				unsigned int new_sw_index)
+{
 }
 
 static int

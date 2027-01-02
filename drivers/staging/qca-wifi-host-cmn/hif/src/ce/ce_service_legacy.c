@@ -116,13 +116,19 @@ static void ce_restore_reserved_slot(struct CE_state *CE_state,
 
 	if (!src_ring->reserved_slot || !src_ring->reserved_slot[sw_index])
 		return;
-	src_ring->reserved_slot[sw_index] = 0;
 	pipe_info = (struct HIF_CE_pipe_info *)CE_state->send_context;
 	if (!pipe_info) {
+		/*
+		 * Consumption before callback registration: keep
+		 * the flag set rather than clearing it and losing
+		 * the credit silently; budget reset at hif_start
+		 * re-pairs accounting before further sends.
+		 */
 		HIF_ERROR("CE%d reserved slot %u with no pipe_info; credit lost",
 			  CE_state->id, sw_index);
 		return;
 	}
+	src_ring->reserved_slot[sw_index] = 0;
 	qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
 	hif_ce_restore_send_slot(pipe_info);
 	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
@@ -760,6 +766,7 @@ ce_sendlist_send_legacy(struct CE_handle *copyeng,
 
 	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 
+#ifndef DATA_CE_SW_INDEX_NO_INLINE_UPDATE
 	if (CE_state->scn->fastpath_mode_on && CE_state->htt_tx_data &&
 	    Q_TARGET_ACCESS_BEGIN(scn) == 0) {
 		ce_advance_sw_index_locked(CE_state,
@@ -767,6 +774,7 @@ ce_sendlist_send_legacy(struct CE_handle *copyeng,
 					       scn, CE_state->ctrl_addr));
 		Q_TARGET_ACCESS_END(scn);
 	}
+#endif
 
 	sw_index = src_ring->sw_index;
 	write_index = src_ring->write_index;
@@ -933,6 +941,16 @@ ce_send_entries_done_nolock_legacy(struct hif_softc *scn,
 	sw_index = src_ring->sw_index;
 	read_index = CE_SRC_RING_READ_IDX_GET(scn, ctrl_addr);
 
+	/*
+	 * Reject sentinel/beyond-write HW indices: an unvalidated
+	 * delta stays nonzero forever against a bogus read index,
+	 * spinning the EPPING recheck loop under ce_index_lock.
+	 */
+	if ((read_index & ~nentries_mask) ||
+	    CE_RING_DELTA(nentries_mask, sw_index, read_index) >
+	    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index))
+		return 0;
+
 	return CE_RING_DELTA(nentries_mask, sw_index, read_index);
 }
 
@@ -948,6 +966,11 @@ ce_recv_entries_done_nolock_legacy(struct hif_softc *scn,
 
 	sw_index = dest_ring->sw_index;
 	read_index = CE_DEST_RING_READ_IDX_GET(scn, ctrl_addr);
+
+	if ((read_index & ~nentries_mask) ||
+	    CE_RING_DELTA(nentries_mask, sw_index, read_index) >
+	    CE_RING_DELTA(nentries_mask, sw_index, dest_ring->write_index))
+		return 0;
 
 	return CE_RING_DELTA(nentries_mask, sw_index, read_index);
 }
@@ -1036,12 +1059,15 @@ ce_revoke_recv_next_legacy(struct CE_handle *copyeng,
 	struct hif_softc *scn;
 
 	CE_state = (struct CE_state *)copyeng;
+	if (!CE_state)
+		return QDF_STATUS_E_FAILURE;
 	dest_ring = CE_state->dest_ring;
 	if (!dest_ring)
 		return QDF_STATUS_E_FAILURE;
 
 	scn = CE_state->scn;
-	qdf_spin_lock(&CE_state->ce_index_lock);
+	/* BH: cleanup runs in process context, tasklet may preempt. */
+	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	nentries_mask = dest_ring->nentries_mask;
 	sw_index = dest_ring->sw_index;
 	write_index = dest_ring->write_index;
@@ -1071,7 +1097,7 @@ ce_revoke_recv_next_legacy(struct CE_handle *copyeng,
 	} else {
 		status = QDF_STATUS_E_FAILURE;
 	}
-	qdf_spin_unlock(&CE_state->ce_index_lock);
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 
 	return status;
 }
@@ -1319,6 +1345,22 @@ static void ce_legacy_src_ring_setup(struct hif_softc *scn, uint32_t ce_id,
 	src_ring->sw_index = src_ring->hw_index;
 	src_ring->write_index =
 		CE_SRC_RING_WRITE_IDX_GET_FROM_REGISTER(scn, ctrl_addr);
+	/*
+	 * Dead-target sentinel indices (0xffffffff) must not be
+	 * trusted: first submit would index contexts/flags/
+	 * descriptors out of bounds. Reset to an empty ring and
+	 * program the HW write index to match.
+	 */
+	if (src_ring->hw_index >= src_ring->nentries ||
+	    src_ring->write_index >= src_ring->nentries) {
+		HIF_ERROR("CE%u bogus src ring indices hw %u write %u; resetting",
+			  ce_id, src_ring->hw_index,
+			  src_ring->write_index);
+		src_ring->hw_index = 0;
+		src_ring->sw_index = 0;
+		src_ring->write_index = 0;
+		CE_SRC_RING_WRITE_IDX_SET(scn, ctrl_addr, 0);
+	}
 	dma_addr = src_ring->base_addr_CE_space;
 	CE_SRC_RING_BASE_ADDR_SET(scn, ctrl_addr,
 				  (uint32_t)(dma_addr & 0xFFFFFFFF));
@@ -1357,6 +1399,15 @@ static void ce_legacy_dest_ring_setup(struct hif_softc *scn, uint32_t ce_id,
 		CE_DEST_RING_READ_IDX_GET_FROM_REGISTER(scn, ctrl_addr);
 	dest_ring->write_index =
 		CE_DEST_RING_WRITE_IDX_GET_FROM_REGISTER(scn, ctrl_addr);
+	if (dest_ring->sw_index >= dest_ring->nentries ||
+	    dest_ring->write_index >= dest_ring->nentries) {
+		HIF_ERROR("CE%u bogus dest ring indices sw %u write %u; resetting",
+			  ce_id, dest_ring->sw_index,
+			  dest_ring->write_index);
+		dest_ring->sw_index = 0;
+		dest_ring->write_index = 0;
+		CE_DEST_RING_WRITE_IDX_SET(scn, ctrl_addr, 0);
+	}
 	dma_addr = dest_ring->base_addr_CE_space;
 	CE_DEST_RING_BASE_ADDR_SET(scn, ctrl_addr,
 				   (uint32_t)(dma_addr & 0xFFFFFFFF));
