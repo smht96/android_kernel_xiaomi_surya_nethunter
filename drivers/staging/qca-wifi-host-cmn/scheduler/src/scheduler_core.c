@@ -159,8 +159,8 @@ QDF_STATUS scheduler_create_ctx(struct scheduler_ctx **sched_ctx)
 		 */
 		g_sched_ctx.queue_ctx.slot_state[i] =
 			SCHEDULER_SLOT_FREE;
-		g_sched_ctx.queue_ctx.flush_owner[i] = NULL;
-		g_sched_ctx.queue_ctx.flush_depth[i] = 0;
+		qdf_mem_zero(g_sched_ctx.queue_ctx.flush_owners[i],
+			     sizeof(g_sched_ctx.queue_ctx.flush_owners[i]));
 		/* slot_generation deliberately not reset (monotonic). */
 	}
 	for (i = 0; i < QDF_MODULE_ID_MAX; i++)
@@ -409,6 +409,11 @@ void scheduler_core_msg_free(struct scheduler_msg *msg)
 	qdf_atomic_dec(&__sched_queue_depth);
 }
 
+int scheduler_core_pool_occupancy(void)
+{
+	return qdf_atomic_read(&__sched_queue_depth);
+}
+
 static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 					    bool *shutdown)
 {
@@ -621,46 +626,107 @@ void scheduler_slot_active_dec(struct scheduler_ctx *sched_ctx, int qidx)
 
 /*
  * Claim a slot for flushing: count in slot_active and record
- * the flush owner, atomically under post_lock. With
- * @check_generation, claim only if the slot generation still
- * matches the snapshot (queues_flush): deregistration waits
- * for slot_active == 0 before the slot can be reused and
- * registration refuses a FREE slot with slot_active != 0, so a
- * claimed slot cannot be re-registered under the flush.
+ * the caller in the slot's flush-owner set, atomically under
+ * post_lock. Every concurrent claimant is recorded (with a
+ * per-task depth for nested flushes), so deregistration can
+ * reject any of them; recording only the first flusher left
+ * a second flusher's callback able to deregister the slot
+ * and wait on its own slot_active reference forever. If the
+ * owner set is full the claim waits (process context only:
+ * deregistration/disable/deinit/cds flush) for a claimant to
+ * release instead of flushing unrecorded; release wakes the
+ * slot waitqueue. With @check_generation, claim only if the
+ * slot generation still matches the snapshot (queues_flush),
+ * re-checked after any wait: deregistration waits for
+ * slot_active == 0 before the slot can be reused and
+ * registration refuses a FREE slot with slot_active != 0, so
+ * a claimed slot cannot be re-registered under the flush.
  */
+static bool scheduler_flush_claimable(struct scheduler_ctx *sched_ctx,
+				      int qidx, bool check_generation,
+				      uint32_t generation)
+{
+	bool claimable;
+	int i;
+
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	claimable = check_generation &&
+		sched_ctx->queue_ctx.slot_generation[qidx] != generation;
+	for (i = 0; !claimable && i < SCHEDULER_FLUSH_OWNERS_MAX; i++) {
+		if (!sched_ctx->queue_ctx.flush_owners[qidx][i].owner ||
+		    sched_ctx->queue_ctx.flush_owners[qidx][i].owner ==
+						(void *)current)
+			claimable = true;
+	}
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	return claimable;
+}
+
 static bool scheduler_flush_claim(struct scheduler_ctx *sched_ctx,
 				  int qidx, bool check_generation,
 				  uint32_t generation)
 {
-	bool claimed = false;
+	for (;;) {
+		int empty = -1;
+		int i;
 
-	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
-	if (!check_generation ||
-	    sched_ctx->queue_ctx.slot_generation[qidx] == generation) {
-		qdf_atomic_inc(&sched_ctx->queue_ctx.slot_active[qidx]);
-		if (sched_ctx->queue_ctx.flush_owner[qidx] ==
-					(void *)current)
-			sched_ctx->queue_ctx.flush_depth[qidx]++;
-		else if (!sched_ctx->queue_ctx.flush_owner[qidx]) {
-			sched_ctx->queue_ctx.flush_owner[qidx] =
-						(void *)current;
-			sched_ctx->queue_ctx.flush_depth[qidx] = 1;
+		qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+		if (check_generation &&
+		    sched_ctx->queue_ctx.slot_generation[qidx] !=
+						generation) {
+			qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+			return false;
 		}
-		claimed = true;
+		for (i = 0; i < SCHEDULER_FLUSH_OWNERS_MAX; i++) {
+			if (sched_ctx->queue_ctx.flush_owners[qidx][i].owner ==
+						(void *)current) {
+				sched_ctx->queue_ctx
+					.flush_owners[qidx][i].depth++;
+				qdf_atomic_inc(&sched_ctx->queue_ctx
+							.slot_active[qidx]);
+				qdf_spin_unlock_irqrestore(&sched_ctx
+								->post_lock);
+				return true;
+			}
+			if (empty < 0 &&
+			    !sched_ctx->queue_ctx.flush_owners[qidx][i].owner)
+				empty = i;
+		}
+		if (empty >= 0) {
+			sched_ctx->queue_ctx.flush_owners[qidx][empty].owner =
+							(void *)current;
+			sched_ctx->queue_ctx.flush_owners[qidx][empty].depth =
+									1;
+			qdf_atomic_inc(&sched_ctx->queue_ctx.slot_active[qidx]);
+			qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+			return true;
+		}
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		/* Owner set full: serialize behind a claimant. */
+		wait_event(sched_ctx->queue_ctx.slot_drained_wq[qidx],
+			   scheduler_flush_claimable(sched_ctx, qidx,
+						     check_generation,
+						     generation));
 	}
-	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
-	return claimed;
 }
 
 static void scheduler_flush_release(struct scheduler_ctx *sched_ctx,
 				    int qidx)
 {
+	int i;
+
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
-	if (sched_ctx->queue_ctx.flush_owner[qidx] == (void *)current &&
-	    sched_ctx->queue_ctx.flush_depth[qidx] &&
-	    --sched_ctx->queue_ctx.flush_depth[qidx] == 0)
-		sched_ctx->queue_ctx.flush_owner[qidx] = NULL;
+	for (i = 0; i < SCHEDULER_FLUSH_OWNERS_MAX; i++) {
+		if (sched_ctx->queue_ctx.flush_owners[qidx][i].owner ==
+						(void *)current &&
+		    sched_ctx->queue_ctx.flush_owners[qidx][i].depth &&
+		    --sched_ctx->queue_ctx.flush_owners[qidx][i].depth == 0)
+			sched_ctx->queue_ctx.flush_owners[qidx][i].owner =
+								NULL;
+	}
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	/* Wake owner-set waiters as well as slot_active waiters. */
+	wake_up_all(&sched_ctx->queue_ctx.slot_drained_wq[qidx]);
 	scheduler_slot_active_dec(sched_ctx, qidx);
 }
 

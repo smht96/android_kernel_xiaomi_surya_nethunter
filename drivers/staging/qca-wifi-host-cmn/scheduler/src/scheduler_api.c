@@ -434,9 +434,26 @@ QDF_STATUS scheduler_disable(void)
  *   OS_IF and SCAN (lowest, deferrable): 500 each.
  * Non-critical sum (TARGET_IF+SME+OS_IF+SCAN) = 3000, so at
  * least 1000 pool slots always remain for SYS+PE no matter how
- * hard the non-critical queues flood. Rejection leaves bodyptr
- * ownership with the producer, like every post error.
+ * hard the non-critical queues flood. Per-queue caps alone do
+ * not reserve anything for SYS, though: PE (3500) plus any
+ * other queue can still fill the whole 4000 pool. The global
+ * reserve below closes that: a non-SYS post is rejected once
+ * total pool occupancy reaches MAX - RESERVE, so the last
+ * RESERVE slots are SYS-only. RESERVE = 256 (6.4% of the
+ * pool): the SYS queue carries timer expiries (LIM probe/
+ * HB and friends, dozens of distinct timers at most, each
+ * re-arming only after dispatch), so 256 concurrent SYS
+ * messages is far beyond any legitimate burst, while taking
+ * only 256 slots from the non-SYS flood budget. Occupancy is
+ * the dup-pool counter, which counts queued messages and
+ * in-flight dups alike, so concurrent producers cannot race
+ * past the reserve between the check and the dup. Rejection
+ * leaves bodyptr ownership with the producer, like every
+ * post error.
  */
+#define SCHEDULER_SYS_RESERVE_MESSAGES 256
+#define SCHEDULER_NON_SYS_OCCUPANCY_MAX \
+	(SCHEDULER_CORE_MAX_MESSAGES - SCHEDULER_SYS_RESERVE_MESSAGES)
 static uint32_t scheduler_queue_depth_cap(QDF_MODULE_ID qid)
 {
 	switch (qid) {
@@ -464,6 +481,28 @@ static uint32_t scheduler_queue_depth_locked(struct scheduler_ctx *sched_ctx,
 	depth = qdf_list_size(&mq->mq_list);
 	qdf_spin_unlock_irqrestore(&mq->mq_lock);
 	return depth;
+}
+
+/*
+ * Global SYS reserve: true if a non-SYS post must be rejected
+ * to keep the last SCHEDULER_SYS_RESERVE_MESSAGES pool slots
+ * for SYS. @self_counted: the caller's own dup is already in
+ * the occupancy (authoritative enqueue recheck), so it may
+ * occupy up to the limit inclusive; before the dup, occupancy
+ * at the limit already means this post would enter the
+ * reserve.
+ */
+static bool scheduler_sys_reserve_exceeded(QDF_MODULE_ID qid,
+					   bool self_counted)
+{
+	int occupancy;
+
+	if (qid == QDF_MODULE_ID_SYS)
+		return false;
+	occupancy = scheduler_core_pool_occupancy();
+	if (self_counted)
+		return occupancy > SCHEDULER_NON_SYS_OCCUPANCY_MAX;
+	return occupancy >= SCHEDULER_NON_SYS_OCCUPANCY_MAX;
 }
 
 QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
@@ -565,7 +604,8 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	 * dup/free churn under flood.
 	 */
 	if (scheduler_queue_depth_locked(sched_ctx, qidx) >=
-	    scheduler_queue_depth_cap(que_id)) {
+	    scheduler_queue_depth_cap(que_id) ||
+	    scheduler_sys_reserve_exceeded(que_id, false)) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		sched_err("Scheduler queue qid[%d] at depth cap %u",
 			  que_id, scheduler_queue_depth_cap(que_id));
@@ -610,7 +650,8 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	 * exact, not racy, here.
 	 */
 	if (scheduler_queue_depth_locked(sched_ctx, qidx) >=
-	    scheduler_queue_depth_cap(que_id)) {
+	    scheduler_queue_depth_cap(que_id) ||
+	    scheduler_sys_reserve_exceeded(que_id, true)) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		scheduler_core_msg_free(queue_msg);
 		sched_err("Scheduler queue qid[%d] at depth cap %u",
@@ -753,17 +794,29 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 	 * A flush callback deregistering the slot being flushed
 	 * would mark it DRAINING, flush nested, then wait for
 	 * slot_active == 0 -- which includes its own outer flush
-	 * reference: self-deadlock. Reject it; the module must
-	 * deregister from a non-flush context. (Deregistering a
-	 * different slot from a flush callback remains allowed.)
+	 * reference: self-deadlock. Reject it for every recorded
+	 * flush claimant, not just the first flusher; the module
+	 * must deregister from a non-flush context.
+	 * (Deregistering a different slot from a flush callback
+	 * remains allowed.)
 	 */
-	if (ctx->flush_owner[qidx] == (void *)current) {
-		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
-		sched_err("qid[%d] self-deregistration from flush cb",
-			  qid);
-		scheduler_ctx_exit(sched_ctx);
-		sched_exit();
-		return QDF_STATUS_E_FAILURE;
+	{
+		int i;
+		bool flush_claimant = false;
+
+		for (i = 0; i < SCHEDULER_FLUSH_OWNERS_MAX; i++) {
+			if (ctx->flush_owners[qidx][i].owner ==
+						(void *)current)
+				flush_claimant = true;
+		}
+		if (flush_claimant) {
+			qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+			sched_err("qid[%d] self-deregistration from flush cb",
+				  qid);
+			scheduler_ctx_exit(sched_ctx);
+			sched_exit();
+			return QDF_STATUS_E_FAILURE;
+		}
 	}
 	/*
 	 * Clear mapping/handler/qid and mark DRAINING atomically

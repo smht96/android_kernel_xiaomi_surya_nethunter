@@ -31,6 +31,14 @@
 #define WLAN_SCHED_REDUCTION_LIMIT 32
 #endif
 #define SCHEDULER_NUMBER_OF_MSG_QUEUE 6
+/*
+ * Distinct tasks that may flush one slot concurrently and be
+ * recorded as flush owners (see struct scheduler_mq_ctx). The
+ * known concurrent flushers are deregistration, disable,
+ * deinit and cds_post_disable; a further flusher waits for an
+ * owner slot instead of flushing unrecorded.
+ */
+#define SCHEDULER_FLUSH_OWNERS_MAX 8
 #define SCHEDULER_WRAPPER_MAX_FAIL_COUNT (SCHEDULER_CORE_MAX_MESSAGES * 3)
 #define SCHEDULER_WATCHDOG_TIMEOUT (10 * 1000) /* 10s */
 
@@ -108,10 +116,13 @@ enum scheduler_slot_state {
  *	snapshots it and claims a slot only if it still matches,
  *	so a stale flush can never retire a re-registered
  *	module's messages
- * @flush_owner: task currently flushing the slot (NULL if
- *	none), with @flush_depth for nested flushes by the same
- *	task; deregistration from the flush owner is rejected
- *	instead of deadlocking on its own slot_active reference
+ * @flush_owners: set of tasks currently flushing the slot,
+ *	each with a depth for nested flushes by the same task;
+ *	deregistration by any recorded flush claimant is
+ *	rejected instead of deadlocking on its own slot_active
+ *	reference. Recording only the first flusher left a
+ *	concurrent second flusher's callback free to deregister
+ *	(and wait on itself) unrecorded.
  */
 struct scheduler_mq_ctx {
 	struct scheduler_mq_type sch_msg_q[SCHEDULER_NUMBER_OF_MSG_QUEUE];
@@ -122,8 +133,11 @@ struct scheduler_mq_ctx {
 	qdf_atomic_t slot_active[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 	qdf_wait_queue_head_t slot_drained_wq[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 	uint32_t slot_generation[SCHEDULER_NUMBER_OF_MSG_QUEUE];
-	void *flush_owner[SCHEDULER_NUMBER_OF_MSG_QUEUE];
-	uint32_t flush_depth[SCHEDULER_NUMBER_OF_MSG_QUEUE];
+	struct {
+		void *owner;
+		uint32_t depth;
+	} flush_owners[SCHEDULER_NUMBER_OF_MSG_QUEUE]
+			[SCHEDULER_FLUSH_OWNERS_MAX];
 };
 
 /**
@@ -198,6 +212,19 @@ struct scheduler_ctx {
  * Return: pointer to the duplicated message
  */
 struct scheduler_msg *scheduler_core_msg_dup(struct scheduler_msg *msg);
+
+/**
+ * scheduler_core_pool_occupancy() - dup-pool slots in use
+ *
+ * Counts every duplicated message not yet freed: queued,
+ * being dispatched/flushed, and in-flight dups a producer has
+ * allocated but not yet enqueued. This is the exact occupancy
+ * the SCHEDULER_CORE_MAX_MESSAGES cap binds, so reserve checks
+ * based on it cannot be raced by concurrent producers.
+ *
+ * Return: current pool occupancy
+ */
+int scheduler_core_pool_occupancy(void);
 
 /**
  * scheduler_core_msg_free() - free the given scheduler message
@@ -338,8 +365,9 @@ void scheduler_queues_flush(struct scheduler_ctx *sched_ctx);
  * while flush callbacks are still retiring its messages.
  * Flush callbacks run unlocked; deregistering the slot being
  * flushed from its own flush callback is detected via the
- * per-slot flush owner and rejected (it would otherwise wait
- * on its own slot_active reference forever).
+ * per-slot flush-owner set (every concurrent claimant is
+ * recorded) and rejected (it would otherwise wait on its own
+ * slot_active reference forever).
  *
  * Return: none
  */
