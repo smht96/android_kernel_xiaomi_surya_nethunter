@@ -866,6 +866,11 @@ static bool hdd_mgmt_inject_adapter_valid_locked(struct hdd_adapter *adapter,
 
 static bool hdd_mgmt_inject_pending_valid_locked(void)
 {
+	/* Drop a pending ensure stranded on a stale channel. */
+	if (hdd_mgmt_inject.pending_adapter &&
+	    hdd_mgmt_inject.pending_freq !=
+		    hdd_mgmt_inject.pending_adapter->mon_chan_freq)
+		return false;
 	return hdd_mgmt_inject_adapter_valid_locked(
 					hdd_mgmt_inject.pending_adapter,
 					hdd_mgmt_inject.pending_dev);
