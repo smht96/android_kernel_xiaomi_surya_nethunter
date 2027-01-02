@@ -4680,9 +4680,16 @@ void lim_handle_heart_beat_timeout_for_session(struct mac_context *mac_ctx,
 			/*
 			 * No timer will ever evaluate this window:
 			 * clear the flag or every later HB trigger
-			 * is ignored as a duplicate forever.
+			 * is ignored as a duplicate forever. The
+			 * timer is shared and was deactivated above,
+			 * so other sessions' open windows are
+			 * stranded too: rearm for them (which
+			 * clears their flags if activation fails
+			 * again) instead of leaving them wedged.
 			 */
 			psession_entry->LimHBFailureStatus = false;
+			lim_hb_rearm_probe_timer_if_needed(mac_ctx,
+							   psession_entry);
 		}
 	}
 }
