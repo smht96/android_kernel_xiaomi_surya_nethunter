@@ -97,6 +97,34 @@ ce_buffer_addr_hi_set(struct CE_src_desc *shadow_src_desc,
 
 #define SLOTS_PER_DATAPATH_TX 2
 
+/*
+ * Restore one send slot iff the descriptor being consumed at
+ * @sw_index carried a reservation. Caller holds ce_index_lock;
+ * capture-and-clear here makes completion vs cancel vs duplicate
+ * consumption mutually exclusive for accounting: only the path that
+ * consumes the slot can restore it, and only if hif_send_head()
+ * actually debited it. Unreserved descriptors (fastpath, batch,
+ * single, direct ce_send) have the flag clear and restore nothing.
+ * Lock order ce_index_lock -> completion_freeq_lock, as in the CE4
+ * reap paths this replaces.
+ */
+static void ce_restore_reserved_slot(struct CE_state *CE_state,
+				     struct CE_ring_state *src_ring,
+				     unsigned int sw_index)
+{
+	struct HIF_CE_pipe_info *pipe_info;
+
+	if (!src_ring->reserved_slot || !src_ring->reserved_slot[sw_index])
+		return;
+	src_ring->reserved_slot[sw_index] = 0;
+	pipe_info = (struct HIF_CE_pipe_info *)CE_state->send_context;
+	if (!pipe_info)
+		return;
+	qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
+	hif_ce_restore_send_slot(pipe_info);
+	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
+}
+
 /**
  * ce_send_fast() CE layer Tx buffer posting function
  * @copyeng: copy engine handle
@@ -222,6 +250,8 @@ int ce_send_fast(struct CE_handle *copyeng, qdf_nbuf_t msdu,
 		 */
 		src_ring->per_transfer_context[write_index] =
 			CE_SENDLIST_ITEM_CTXT;
+		if (src_ring->reserved_slot)
+			src_ring->reserved_slot[write_index] = 0;
 		write_index = CE_RING_IDX_INCR(nentries_mask, write_index);
 
 		src_desc = CE_SRC_RING_TO_DESC(src_ring_base, write_index);
@@ -255,6 +285,8 @@ int ce_send_fast(struct CE_handle *copyeng, qdf_nbuf_t msdu,
 		shadow_src_desc->gather    = 0;
 		*src_desc = *shadow_src_desc;
 		src_ring->per_transfer_context[write_index] = msdu;
+		if (src_ring->reserved_slot)
+			src_ring->reserved_slot[write_index] = 0;
 
 		hif_record_ce_desc_event(scn, ce_state->id, type,
 					 (union ce_desc *)src_desc,
@@ -592,6 +624,8 @@ ce_send_nolock_legacy(struct CE_handle *copyeng,
 
 		src_ring->per_transfer_context[write_index] =
 			per_transfer_context;
+		if (src_ring->reserved_slot)
+			src_ring->reserved_slot[write_index] = 0;
 
 		/* Update Source Ring Write Index */
 		write_index = CE_RING_IDX_INCR(nentries_mask, write_index);
@@ -654,31 +688,52 @@ ce_sendlist_send_legacy(struct CE_handle *copyeng,
 	if (CE_RING_DELTA(nentries_mask, write_index, sw_index - 1) >=
 	    num_items) {
 		struct ce_sendlist_item *item;
-		int i;
+		unsigned int first_slot = write_index;
+		unsigned int i, queued = 0;
 
-		/* handle all but the last item uniformly */
-		for (i = 0; i < num_items - 1; i++) {
+		/*
+		 * Reserved path: hif_send_head() debited num_items
+		 * slots. Mark each queued fragment so its consumption
+		 * (completion or cancel) restores exactly one slot.
+		 * Per-fragment failure is unreachable on SNOC once all
+		 * submitters hold ce_index_lock (dummy target access,
+		 * delta pre-check above); if it ever happens, stop,
+		 * unmark queued fragments, and return failure so the
+		 * caller's synchronous restore of the full reservation
+		 * remains the single credit for this send.
+		 */
+		for (i = 0; i < num_items; i++) {
+			unsigned int slot = src_ring->write_index;
+
 			item = &sl->item[i];
-			/* TBDXXX: Support extensible sendlist_types? */
 			QDF_ASSERT(item->send_type == CE_SIMPLE_BUFFER_TYPE);
 			status = ce_send_nolock_legacy(copyeng,
-				CE_SENDLIST_ITEM_CTXT,
+				i < num_items - 1 ?
+					CE_SENDLIST_ITEM_CTXT :
+					per_transfer_context,
 				(qdf_dma_addr_t)item->data,
 				item->u.nbytes, transfer_id,
-				item->flags | CE_SEND_FLAG_GATHER,
+				i < num_items - 1 ?
+					item->flags | CE_SEND_FLAG_GATHER :
+					item->flags,
 				item->user_flags);
-			QDF_ASSERT(status == QDF_STATUS_SUCCESS);
+			if (status != QDF_STATUS_SUCCESS)
+				break;
+			if (src_ring->reserved_slot)
+				src_ring->reserved_slot[slot] = 1;
+			queued++;
 		}
-		/* provide valid context pointer for final item */
-		item = &sl->item[i];
-		/* TBDXXX: Support extensible sendlist_types? */
-		QDF_ASSERT(item->send_type == CE_SIMPLE_BUFFER_TYPE);
-		status = ce_send_nolock_legacy(copyeng, per_transfer_context,
-					       (qdf_dma_addr_t) item->data,
-					       item->u.nbytes,
-					       transfer_id, item->flags,
-					       item->user_flags);
-		QDF_ASSERT(status == QDF_STATUS_SUCCESS);
+		if (status != QDF_STATUS_SUCCESS) {
+			if (src_ring->reserved_slot) {
+				for (i = 0; i < queued; i++)
+					src_ring->reserved_slot[
+						CE_RING_IDX_ADD(nentries_mask,
+								first_slot,
+								i)] = 0;
+			}
+			qdf_spin_unlock_bh(&CE_state->ce_index_lock);
+			return status;
+		}
 		QDF_NBUF_UPDATE_TX_PKT_COUNT((qdf_nbuf_t)per_transfer_context,
 					     QDF_NBUF_TX_PKT_CE);
 		DPTRACE(qdf_dp_trace((qdf_nbuf_t)per_transfer_context,
@@ -1006,6 +1061,7 @@ ce_completed_send_next_nolock_legacy(struct CE_state *CE_state,
 				src_ring->per_transfer_context[sw_index];
 		}
 		src_ring->per_transfer_context[sw_index] = 0;   /* sanity */
+		ce_restore_reserved_slot(CE_state, src_ring, sw_index);
 
 		/* Update sw_index */
 		sw_index = CE_RING_IDX_INCR(nentries_mask, sw_index);
@@ -1068,6 +1124,7 @@ ce_cancel_send_next_legacy(struct CE_handle *copyeng,
 				src_ring->per_transfer_context[sw_index];
 		}
 		src_ring->per_transfer_context[sw_index] = 0;   /* sanity */
+		ce_restore_reserved_slot(CE_state, src_ring, sw_index);
 
 		/* Update sw_index */
 		sw_index = CE_RING_IDX_INCR(nentries_mask, sw_index);
@@ -1128,6 +1185,8 @@ static void ce_legacy_src_ring_setup(struct hif_softc *scn, uint32_t ce_id,
 	QDF_ASSERT(ce_id < scn->ce_count);
 	ctrl_addr = CE_BASE_ADDRESS(ce_id);
 
+	if (src_ring->reserved_slot)
+		qdf_mem_zero(src_ring->reserved_slot, src_ring->nentries);
 	src_ring->hw_index =
 		CE_SRC_RING_READ_IDX_GET_FROM_REGISTER(scn, ctrl_addr);
 	src_ring->sw_index = src_ring->hw_index;

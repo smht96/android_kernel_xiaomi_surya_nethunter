@@ -1192,7 +1192,7 @@ static struct CE_ring_state *ce_alloc_ring_state(struct CE_state *CE_state,
 	struct hif_softc *scn = CE_state->scn;
 
 	ce_nbytes = sizeof(struct CE_ring_state)
-		+ (nentries * sizeof(void *));
+		+ (nentries * sizeof(void *)) + nentries;
 	ptr = qdf_mem_malloc(ce_nbytes);
 	if (!ptr)
 		return NULL;
@@ -1205,6 +1205,9 @@ static struct CE_ring_state *ce_alloc_ring_state(struct CE_state *CE_state,
 	ce_ring->low_water_mark_nentries = 0;
 	ce_ring->high_water_mark_nentries = nentries;
 	ce_ring->per_transfer_context = (void **)ptr;
+	ptr += nentries * sizeof(void *);
+	ce_ring->reserved_slot = (uint8_t *)ptr;
+	qdf_mem_zero(ce_ring->reserved_slot, nentries);
 	ce_ring->hal_ring_type = ce_ring_type_to_hal_ring_type(ring_type);
 
 	desc_size = ce_get_desc_size(scn, ring_type);
@@ -2145,13 +2148,15 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 	status = ce_sendlist_send(ce_hdl, nbuf, &sendlist, transfer_id);
 	if (status != QDF_STATUS_SUCCESS) {
 		/*
-		 * ce_sendlist_send is all-or-nothing in both variants
-		 * (legacy compiled for surya SNOC; SRNG likewise):
-		 * the ring-space pre-check in ce_sendlist_send_legacy()/
-		 * ce_sendlist_send_srng()
-		 * either queues every fragment or none, so a synchronous
-		 * failure means no completion will restore these slots.
-		 * Restore exactly the reservation made above.
+		 * On the compiled legacy SNOC path ce_sendlist_send is
+		 * all-or-nothing: ring-space pre-check under
+		 * ce_index_lock (all submitters now hold it), dummy
+		 * target access, and per-fragment delta arithmetic make
+		 * a synchronous failure mean zero fragments queued, so
+		 * no completion will restore these slots. Restore
+		 * exactly the reservation made above. (SRNG has extra
+		 * per-fragment failure modes; not compiled for surya,
+		 * and this accounting must be revisited there.)
 		 */
 		qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
 		pipe_info->num_sends_allowed += nfrags;
@@ -2230,9 +2235,13 @@ hif_pci_ce_send_done(struct CE_handle *copyeng, void *ce_context,
 				transfer_context, transfer_id,
 				toeplitz_hash_result);
 
-		qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
-		hif_ce_restore_send_slot(pipe_info);
-		qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
+		/*
+		 * No restore here: ce_completed_send_next() already
+		 * restored this descriptor's slot iff it carried a
+		 * reservation flag, captured at consumption under
+		 * ce_index_lock. Restoring again (or for an unreserved
+		 * descriptor) would mint phantom credit.
+		 */
 	} while (ce_completed_send_next(copyeng,
 			&ce_context, &transfer_context,
 			&CE_data, &nbytes, &transfer_id,

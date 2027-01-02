@@ -143,11 +143,12 @@ struct HIF_CE_pipe_info {
  * hif_ce_restore_send_slot() - return one reserved send slot
  * @pipe_info: per-pipe state
  *
- * Caller must hold completion_freeq_lock. Restore is capped at the
- * pipe capacity: every legitimate restore corresponds to a prior
- * reservation in hif_send_head(), so the count can never legitimately
- * exceed max_sends_allowed. The cap makes an unmatched, duplicate, or
- * post-reset completion harmless instead of inflating the budget.
+ * Caller must hold completion_freeq_lock. Callers must only restore
+ * a slot whose per-descriptor reservation flag was captured at
+ * consumption (see reserved_slot in ce_internal.h); the capacity
+ * cap alone cannot distinguish an unmatched or duplicate completion
+ * from a legitimate one while transmissions are outstanding, and is
+ * retained only as containment against exceeding pipe capacity.
  */
 static inline void
 hif_ce_restore_send_slot(struct HIF_CE_pipe_info *pipe_info)

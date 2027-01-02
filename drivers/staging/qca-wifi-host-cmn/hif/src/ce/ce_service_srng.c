@@ -133,6 +133,24 @@ void hif_record_ce_srng_desc_event(struct hif_softc *scn, int ce_id,
 }
 #endif /* HIF_CONFIG_SLUB_DEBUG_ON || HIF_CE_DEBUG_DATA_BUF */
 
+/* See ce_restore_reserved_slot() in ce_service_legacy.c. */
+static void ce_restore_reserved_slot_srng(struct CE_state *CE_state,
+					  struct CE_ring_state *src_ring,
+					  unsigned int sw_index)
+{
+	struct HIF_CE_pipe_info *pipe_info;
+
+	if (!src_ring->reserved_slot || !src_ring->reserved_slot[sw_index])
+		return;
+	src_ring->reserved_slot[sw_index] = 0;
+	pipe_info = (struct HIF_CE_pipe_info *)CE_state->send_context;
+	if (!pipe_info)
+		return;
+	qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
+	hif_ce_restore_send_slot(pipe_info);
+	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
+}
+
 static int
 ce_send_nolock_srng(struct CE_handle *copyeng,
 			   void *per_transfer_context,
@@ -196,6 +214,8 @@ ce_send_nolock_srng(struct CE_handle *copyeng,
 
 		src_ring->per_transfer_context[write_index] =
 			per_transfer_context;
+		if (src_ring->reserved_slot)
+			src_ring->reserved_slot[write_index] = 0;
 		write_index = CE_RING_IDX_INCR(nentries_mask, write_index);
 
 		hal_srng_access_end(scn->hal_soc, src_ring->srng_ctx);
@@ -239,31 +259,45 @@ ce_sendlist_send_srng(struct CE_handle *copyeng,
 	if (hal_srng_src_num_avail(scn->hal_soc, src_ring->srng_ctx, false) >=
 	    num_items) {
 		struct ce_sendlist_item *item;
-		int i;
+		unsigned int first_slot = write_index;
+		unsigned int i, queued = 0;
 
-		/* handle all but the last item uniformly */
-		for (i = 0; i < num_items - 1; i++) {
+		/* Reserved path: mark queued fragments; on partial
+		 * failure unmark them so the caller's synchronous
+		 * restore is the single credit (see legacy variant).
+		 */
+		for (i = 0; i < num_items; i++) {
+			unsigned int slot = src_ring->write_index;
+
 			item = &sl->item[i];
-			/* TBDXXX: Support extensible sendlist_types? */
 			QDF_ASSERT(item->send_type == CE_SIMPLE_BUFFER_TYPE);
 			status = ce_send_nolock_srng(copyeng,
-					CE_SENDLIST_ITEM_CTXT,
+				i < num_items - 1 ?
+					CE_SENDLIST_ITEM_CTXT :
+					per_transfer_context,
 				(qdf_dma_addr_t) item->data,
 				item->u.nbytes, transfer_id,
-				item->flags | CE_SEND_FLAG_GATHER,
+				i < num_items - 1 ?
+					item->flags | CE_SEND_FLAG_GATHER :
+					item->flags,
 				item->user_flags);
-			QDF_ASSERT(status == QDF_STATUS_SUCCESS);
+			if (status != QDF_STATUS_SUCCESS)
+				break;
+			if (src_ring->reserved_slot)
+				src_ring->reserved_slot[slot] = 1;
+			queued++;
 		}
-		/* provide valid context pointer for final item */
-		item = &sl->item[i];
-		/* TBDXXX: Support extensible sendlist_types? */
-		QDF_ASSERT(item->send_type == CE_SIMPLE_BUFFER_TYPE);
-		status = ce_send_nolock_srng(copyeng, per_transfer_context,
-					(qdf_dma_addr_t) item->data,
-					item->u.nbytes,
-					transfer_id, item->flags,
-					item->user_flags);
-		QDF_ASSERT(status == QDF_STATUS_SUCCESS);
+		if (status != QDF_STATUS_SUCCESS) {
+			if (src_ring->reserved_slot) {
+				for (i = 0; i < queued; i++)
+					src_ring->reserved_slot[
+						CE_RING_IDX_ADD(
+							src_ring->nentries_mask,
+							first_slot, i)] = 0;
+			}
+			qdf_spin_unlock_bh(&CE_state->ce_index_lock);
+			return status;
+		}
 		QDF_NBUF_UPDATE_TX_PKT_COUNT((qdf_nbuf_t)per_transfer_context,
 					QDF_NBUF_TX_PKT_CE);
 		DPTRACE(qdf_dp_trace((qdf_nbuf_t)per_transfer_context,
@@ -600,6 +634,7 @@ ce_completed_send_next_nolock_srng(struct CE_state *CE_state,
 				src_ring->per_transfer_context[sw_index];
 
 		src_ring->per_transfer_context[sw_index] = 0;   /* sanity */
+		ce_restore_reserved_slot_srng(CE_state, src_ring, sw_index);
 
 		/* Update sw_index */
 		sw_index = CE_RING_IDX_INCR(nentries_mask, sw_index);
@@ -664,6 +699,7 @@ ce_cancel_send_next_srng(struct CE_handle *copyeng,
 				src_ring->per_transfer_context[sw_index];
 
 		src_ring->per_transfer_context[sw_index] = 0;   /* sanity */
+		ce_restore_reserved_slot_srng(CE_state, src_ring, sw_index);
 
 		/* Update sw_index */
 		sw_index = CE_RING_IDX_INCR(nentries_mask, sw_index);

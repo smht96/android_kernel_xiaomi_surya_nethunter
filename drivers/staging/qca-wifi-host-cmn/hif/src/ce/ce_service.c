@@ -489,6 +489,13 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 	int deltacount = 0;
 	qdf_nbuf_t freelist = NULL, hfreelist = NULL, tempnext;
 
+	/*
+	 * Unreserved submitter: must hold ce_index_lock like every
+	 * other src-ring writer, otherwise it can consume ring slots
+	 * between the reserved sendlist's delta pre-check and its
+	 * per-fragment queueing, breaking all-or-nothing accounting.
+	 */
+	qdf_spin_lock_bh(&ce_state->ce_index_lock);
 	DATA_CE_UPDATE_SWINDEX(src_ring->sw_index, scn, ctrl_addr);
 	sw_index = src_ring->sw_index;
 	write_index = src_ring->write_index;
@@ -499,8 +506,13 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 		tempnext = qdf_nbuf_next(msdu);
 
 		if (deltacount < 2) {
-			if (sendhead)
+			if (sendhead) {
+				src_ring->write_index = write_index;
+				war_ce_src_ring_write_idx_set(scn, ctrl_addr,
+							     write_index);
+				qdf_spin_unlock_bh(&ce_state->ce_index_lock);
 				return msdu;
+			}
 			HIF_ERROR("%s: Out of descriptors", __func__);
 			src_ring->write_index = write_index;
 			war_ce_src_ring_write_idx_set(scn, ctrl_addr,
@@ -540,7 +552,10 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 
 
 		src_ring->per_transfer_context[write_index] = msdu;
+		if (src_ring->reserved_slot)
+			src_ring->reserved_slot[write_index] = 0;
 		write_index = CE_RING_IDX_INCR(nentries_mask, write_index);
+		deltacount--;
 
 		if (sendhead)
 			break;
@@ -552,6 +567,7 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 
 	src_ring->write_index = write_index;
 	war_ce_src_ring_write_idx_set(scn, ctrl_addr, write_index);
+	qdf_spin_unlock_bh(&ce_state->ce_index_lock);
 
 	return hfreelist;
 }
@@ -619,6 +635,8 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 	struct CE_src_desc lsrc_desc = {0};
 	enum hif_ce_event_type event_type;
 
+	/* Unreserved submitter: serialise with reserved sendlist. */
+	qdf_spin_lock_bh(&ce_state->ce_index_lock);
 	DATA_CE_UPDATE_SWINDEX(src_ring->sw_index, scn, ctrl_addr);
 	sw_index = src_ring->sw_index;
 	write_index = src_ring->write_index;
@@ -628,6 +646,7 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 		/* ol_tx_stats_inc_ring_error(sc->scn->pdev_txrx_handle, 1); */
 		HIF_ERROR("%s: ce send fail %d %d %d", __func__, nentries_mask,
 			  write_index, sw_index);
+		qdf_spin_unlock_bh(&ce_state->ce_index_lock);
 		return QDF_STATUS_E_RESOURCES;
 	}
 
@@ -645,6 +664,8 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 
 
 	src_ring->per_transfer_context[write_index] = msdu;
+	if (src_ring->reserved_slot)
+		src_ring->reserved_slot[write_index] = 0;
 
 	if (((struct CE_src_desc *)src_desc)->gather)
 		event_type = HIF_TX_GATHER_DESC_POST;
@@ -662,6 +683,7 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 	src_ring->write_index = write_index;
 
 	war_ce_src_ring_write_idx_set(scn, ctrl_addr, write_index);
+	qdf_spin_unlock_bh(&ce_state->ce_index_lock);
 
 	return QDF_STATUS_SUCCESS;
 }
@@ -901,15 +923,12 @@ void ce_per_engine_servicereap(struct hif_softc *scn, unsigned int ce_id)
 					qdf_spin_lock_bh(
 						&CE_state->ce_index_lock);
 				} else {
-					struct HIF_CE_pipe_info *pipe_info =
-						(struct HIF_CE_pipe_info *)
-						CE_context;
-
-					qdf_spin_lock_bh(&pipe_info->
-						 completion_freeq_lock);
-					hif_ce_restore_send_slot(pipe_info);
-					qdf_spin_unlock_bh(&pipe_info->
-						   completion_freeq_lock);
+					/*
+					 * Slot already restored at consumption
+					 * iff the descriptor carried a
+					 * reservation flag; unreserved CE4
+					 * descriptors restore nothing.
+					 */
 				}
 			}
 		}
@@ -1016,14 +1035,7 @@ more_completions:
 						  hw_idx, toeplitz_hash_result);
 				qdf_spin_lock(&CE_state->ce_index_lock);
 			} else {
-				struct HIF_CE_pipe_info *pipe_info =
-					(struct HIF_CE_pipe_info *)CE_context;
-
-				qdf_spin_lock_bh(&pipe_info->
-					      completion_freeq_lock);
-				hif_ce_restore_send_slot(pipe_info);
-				qdf_spin_unlock_bh(&pipe_info->
-						completion_freeq_lock);
+				/* Slot restored at consumption iff reserved. */
 			}
 		}
 #else                           /*ATH_11AC_TXCOMPACT */

@@ -89,6 +89,17 @@ struct CE_ring_state {
 	unsigned int high_water_mark_nentries;
 	void *srng_ctx;
 	void **per_transfer_context;
+	/*
+	 * Per-slot send-slot reservation ownership (src ring only).
+	 * Set under ce_index_lock when a descriptor is queued by the
+	 * reserved sendlist path (hif_send_head debit); captured and
+	 * cleared under ce_index_lock when that slot is consumed by
+	 * completion or cancel, which is the only point a slot may be
+	 * restored. Unreserved submitters (fastpath, batch, single,
+	 * direct ce_send) leave it clear, so their completions can
+	 * never restore a reservation they do not own.
+	 */
+	uint8_t *reserved_slot;
 
 	/* HAL CE ring type */
 	uint32_t hal_ring_type;
