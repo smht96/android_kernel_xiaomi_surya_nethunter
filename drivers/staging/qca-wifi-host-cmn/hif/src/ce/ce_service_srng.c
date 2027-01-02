@@ -148,6 +148,13 @@ static void ce_restore_reserved_slot_srng(struct CE_state *CE_state,
 			  CE_state->id, sw_index);
 		return;
 	}
+	/*
+	 * Capture-and-clear like legacy ce_restore_reserved_slot():
+	 * without clearing, a duplicate consumption of this slot
+	 * (or its reuse without a new reservation) restored the
+	 * credit again, inflating the send budget.
+	 */
+	src_ring->reserved_slot[sw_index] = 0;
 	qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
 	hif_ce_restore_send_slot(pipe_info);
 	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
@@ -616,11 +623,12 @@ ce_revoke_recv_next_srng(struct CE_handle *copyeng,
 		    void **per_transfer_contextp, qdf_dma_addr_t *bufferp)
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
-	struct CE_ring_state *dest_ring = CE_state->dest_ring;
+	struct CE_ring_state *dest_ring;
 	unsigned int sw_index;
 
-	if (!dest_ring)
+	if (!CE_state || !CE_state->dest_ring)
 		return QDF_STATUS_E_FAILURE;
+	dest_ring = CE_state->dest_ring;
 
 	/* Serialise with submitters/reap like legacy revoke. */
 	qdf_spin_lock_bh(&CE_state->ce_index_lock);
@@ -739,9 +747,9 @@ ce_cancel_send_next_srng(struct CE_handle *copyeng,
 	struct ce_srng_src_desc *src_desc;
 
 	CE_state = (struct CE_state *)copyeng;
-	src_ring = CE_state->src_ring;
-	if (!src_ring)
+	if (!CE_state || !CE_state->src_ring || !CE_state->scn)
 		return QDF_STATUS_E_FAILURE;
+	src_ring = CE_state->src_ring;
 
 	/*
 	 * ce_index_lock like every submitter and the legacy cancel:
@@ -844,7 +852,7 @@ static void ce_srng_msi_ring_params_setup(struct hif_softc *scn, uint32_t ce_id,
 					  &msi_irq_start);
 
 	/* msi config not found */
-	if (ret)
+	if (ret || !msi_data_count)
 		return;
 
 	pld_get_msi_address(scn->qdf_dev->dev, &addr_low, &addr_high);

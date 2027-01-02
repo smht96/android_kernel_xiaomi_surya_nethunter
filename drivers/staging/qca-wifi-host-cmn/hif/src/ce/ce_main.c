@@ -1577,11 +1577,14 @@ struct CE_handle *ce_init(struct hif_softc *scn,
 	bool malloc_src_ring = false;
 	int status;
 
-	QDF_ASSERT(CE_id < scn->ce_count);
+	if (!scn || CE_id >= scn->ce_count || CE_id >= CE_COUNT_MAX)
+		return NULL;
 	ctrl_addr = CE_BASE_ADDRESS(CE_id);
 	CE_state = scn->ce_id_to_state[CE_id];
 
 	if (!CE_state) {
+		if (!attr)
+			return NULL;
 		CE_state =
 		    (struct CE_state *)qdf_mem_malloc(sizeof(*CE_state));
 		if (!CE_state)
@@ -2096,18 +2099,29 @@ hif_send_head(struct hif_opaque_softc *hif_ctx,
 {
 	struct hif_softc *scn = HIF_GET_SOFTC(hif_ctx);
 	struct HIF_CE_state *hif_state = HIF_GET_CE_STATE(hif_ctx);
-	struct HIF_CE_pipe_info *pipe_info = &(hif_state->pipe_info[pipe]);
-	struct CE_handle *ce_hdl = pipe_info->ce_hdl;
+	struct HIF_CE_pipe_info *pipe_info;
+	struct CE_handle *ce_hdl;
 	int bytes = nbytes, nfrags = 0;
 	struct ce_sendlist sendlist;
 	int status, i = 0;
 	unsigned int mux_id = 0;
 
-	if (nbytes > qdf_nbuf_len(nbuf)) {
-		HIF_ERROR("%s: nbytes:%d nbuf_len:%d", __func__, nbytes,
-			  (uint32_t)qdf_nbuf_len(nbuf));
-		QDF_ASSERT(0);
+	/*
+	 * Validate before indexing pipe_info[pipe] or walking
+	 * fragments: an out-of-range pipe read/wrote past the
+	 * array, and nbytes beyond the nbuf length made the
+	 * fragment loop read past the last fragment. Returning
+	 * failure lets HTC requeue the packet intact; the old
+	 * code only asserted and continued into both.
+	 */
+	if (!hif_ctx || !nbuf || pipe >= CE_COUNT_MAX || !nbytes ||
+	    nbytes > qdf_nbuf_len(nbuf)) {
+		HIF_ERROR("%s: invalid pipe %u nbytes %u nbuf %pK",
+			  __func__, pipe, nbytes, nbuf);
+		return QDF_STATUS_E_FAILURE;
 	}
+	pipe_info = &(hif_state->pipe_info[pipe]);
+	ce_hdl = pipe_info->ce_hdl;
 
 	transfer_id =
 		(mux_id & MUX_ID_MASK) |
@@ -3489,7 +3503,7 @@ static void hif_post_static_buf_to_target(struct hif_softc *scn)
 	ret = pld_get_user_msi_assignment(scn->qdf_dev->dev, "CE",
 					  &msi_data_count, &msi_data_start,
 					  &msi_irq_start);
-	if (ret) {
+	if (ret || !msi_data_count) {
 		hif_err("Failed to get CE msi config");
 		return;
 	}

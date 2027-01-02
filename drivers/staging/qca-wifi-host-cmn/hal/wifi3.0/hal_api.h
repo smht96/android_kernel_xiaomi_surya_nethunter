@@ -1673,8 +1673,13 @@ static inline uint32_t
 hal_srng_src_num_reaped(void *hal_soc, hal_ring_handle_t hal_ring_hdl)
 {
 	struct hal_srng *srng = (struct hal_srng *)hal_ring_hdl;
-	uint32_t hp = srng->u.src_ring.hp;
-	uint32_t reap_hp = srng->u.src_ring.reap_hp;
+	uint32_t hp;
+	uint32_t reap_hp;
+
+	if (!srng || !srng->entry_size)
+		return 0;
+	hp = srng->u.src_ring.hp;
+	reap_hp = srng->u.src_ring.reap_hp;
 
 	if (reap_hp >= hp)
 		return (reap_hp - hp) / srng->entry_size;

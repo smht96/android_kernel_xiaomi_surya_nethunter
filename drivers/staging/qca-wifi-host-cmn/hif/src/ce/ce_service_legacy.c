@@ -1232,9 +1232,9 @@ ce_cancel_send_next_legacy(struct CE_handle *copyeng,
 	struct hif_softc *scn;
 
 	CE_state = (struct CE_state *)copyeng;
-	src_ring = CE_state->src_ring;
-	if (!src_ring)
+	if (!CE_state || !CE_state->src_ring)
 		return QDF_STATUS_E_FAILURE;
+	src_ring = CE_state->src_ring;
 
 	scn = CE_state->scn;
 	/* lock_bh like every submitter/reap path: a plain-lock

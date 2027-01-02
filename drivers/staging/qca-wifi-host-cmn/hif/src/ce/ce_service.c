@@ -838,11 +838,17 @@ ce_completed_recv_next(struct CE_handle *copyeng,
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
 	int status;
-	struct hif_softc *scn = CE_state->scn;
-	struct HIF_CE_state *hif_state = HIF_GET_CE_STATE(scn);
+	struct hif_softc *scn;
+	struct HIF_CE_state *hif_state;
 	struct ce_ops *ce_services;
 
+	if (!CE_state || !CE_state->scn || !CE_state->dest_ring)
+		return QDF_STATUS_E_FAILURE;
+	scn = CE_state->scn;
+	hif_state = HIF_GET_CE_STATE(scn);
 	ce_services = hif_state->ce_services;
+	if (!ce_services || !ce_services->ce_completed_recv_next_nolock)
+		return QDF_STATUS_E_FAILURE;
 	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	status =
 		ce_services->ce_completed_recv_next_nolock(CE_state,
@@ -859,7 +865,14 @@ ce_revoke_recv_next(struct CE_handle *copyeng,
 		    void **per_transfer_contextp, qdf_dma_addr_t *bufferp)
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
-	struct HIF_CE_state *hif_state = HIF_GET_CE_STATE(CE_state->scn);
+	struct HIF_CE_state *hif_state;
+
+	if (!CE_state || !CE_state->scn)
+		return QDF_STATUS_E_FAILURE;
+	hif_state = HIF_GET_CE_STATE(CE_state->scn);
+	if (!hif_state->ce_services ||
+	    !hif_state->ce_services->ce_revoke_recv_next)
+		return QDF_STATUS_E_FAILURE;
 
 	return hif_state->ce_services->ce_revoke_recv_next(copyeng,
 			per_CE_contextp, per_transfer_contextp, bufferp);
@@ -875,7 +888,14 @@ ce_cancel_send_next(struct CE_handle *copyeng,
 		uint32_t *toeplitz_hash_result)
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
-	struct HIF_CE_state *hif_state = HIF_GET_CE_STATE(CE_state->scn);
+	struct HIF_CE_state *hif_state;
+
+	if (!CE_state || !CE_state->scn)
+		return QDF_STATUS_E_FAILURE;
+	hif_state = HIF_GET_CE_STATE(CE_state->scn);
+	if (!hif_state->ce_services ||
+	    !hif_state->ce_services->ce_cancel_send_next)
+		return QDF_STATUS_E_FAILURE;
 
 	return hif_state->ce_services->ce_cancel_send_next
 		(copyeng, per_CE_contextp, per_transfer_contextp,
@@ -895,12 +915,18 @@ ce_completed_send_next(struct CE_handle *copyeng,
 		       unsigned int *toeplitz_hash_result)
 {
 	struct CE_state *CE_state = (struct CE_state *)copyeng;
-	struct hif_softc *scn = CE_state->scn;
-	struct HIF_CE_state *hif_state = HIF_GET_CE_STATE(scn);
+	struct hif_softc *scn;
+	struct HIF_CE_state *hif_state;
 	struct ce_ops *ce_services;
 	int status;
 
+	if (!CE_state || !CE_state->scn || !CE_state->src_ring)
+		return QDF_STATUS_E_FAILURE;
+	scn = CE_state->scn;
+	hif_state = HIF_GET_CE_STATE(scn);
 	ce_services = hif_state->ce_services;
+	if (!ce_services || !ce_services->ce_completed_send_next_nolock)
+		return QDF_STATUS_E_FAILURE;
 	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	status =
 		ce_services->ce_completed_send_next_nolock(CE_state,

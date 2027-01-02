@@ -93,10 +93,13 @@ static void hal_reg_write_fail_history_init(struct hal_soc *hal)
 static int hal_get_srng_ring_id(struct hal_soc *hal, int ring_type,
 				int ring_num, int mac_id)
 {
-	struct hal_hw_srng_config *ring_config =
-		HAL_SRNG_CONFIG(hal, ring_type);
+	struct hal_hw_srng_config *ring_config;
 	int ring_id;
 
+	if (!hal || !hal->hw_srng_table || ring_type < 0 ||
+	    ring_type >= MAX_RING_TYPES || ring_num < 0)
+		return -EINVAL;
+	ring_config = HAL_SRNG_CONFIG(hal, ring_type);
 	if (ring_num >= ring_config->max_rings) {
 		QDF_TRACE(QDF_MODULE_ID_TXRX, QDF_TRACE_LEVEL_INFO,
 			  "%s: ring_num exceeded maximum no. of supported rings",
@@ -1199,11 +1202,17 @@ void *hal_srng_setup(void *hal_soc, int ring_type, int ring_num,
 	int ring_id;
 	struct hal_soc *hal = (struct hal_soc *)hal_soc;
 	struct hal_srng *srng;
-	struct hal_hw_srng_config *ring_config =
-		HAL_SRNG_CONFIG(hal, ring_type);
+	struct hal_hw_srng_config *ring_config;
 	void *dev_base_addr;
 	int i;
 
+	if (!hal || !ring_params || !hal->hw_srng_table ||
+	    ring_type < 0 || ring_type >= MAX_RING_TYPES ||
+	    !ring_params->num_entries || !ring_params->ring_base_vaddr)
+		return NULL;
+	ring_config = HAL_SRNG_CONFIG(hal, ring_type);
+	if (!ring_config->entry_size)
+		return NULL;
 	ring_id = hal_get_srng_ring_id(hal_soc, ring_type, ring_num, mac_id);
 	if (ring_id < 0)
 		return NULL;
@@ -1363,8 +1372,12 @@ qdf_export_symbol(hal_srng_cleanup);
 uint32_t hal_srng_get_entrysize(void *hal_soc, int ring_type)
 {
 	struct hal_soc *hal = (struct hal_soc *)hal_soc;
-	struct hal_hw_srng_config *ring_config =
-		HAL_SRNG_CONFIG(hal, ring_type);
+	struct hal_hw_srng_config *ring_config;
+
+	if (!hal || !hal->hw_srng_table || ring_type < 0 ||
+	    ring_type >= MAX_RING_TYPES)
+		return 0;
+	ring_config = HAL_SRNG_CONFIG(hal, ring_type);
 	return ring_config->entry_size << 2;
 }
 qdf_export_symbol(hal_srng_get_entrysize);
@@ -1379,8 +1392,14 @@ qdf_export_symbol(hal_srng_get_entrysize);
 uint32_t hal_srng_max_entries(void *hal_soc, int ring_type)
 {
 	struct hal_soc *hal = (struct hal_soc *)hal_soc;
-	struct hal_hw_srng_config *ring_config =
-		HAL_SRNG_CONFIG(hal, ring_type);
+	struct hal_hw_srng_config *ring_config;
+
+	if (!hal || !hal->hw_srng_table || ring_type < 0 ||
+	    ring_type >= MAX_RING_TYPES)
+		return 0;
+	ring_config = HAL_SRNG_CONFIG(hal, ring_type);
+	if (!ring_config->entry_size)
+		return 0;
 
 	return ring_config->max_size / ring_config->entry_size;
 }
