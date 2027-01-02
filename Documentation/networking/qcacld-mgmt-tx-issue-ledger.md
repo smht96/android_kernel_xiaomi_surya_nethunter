@@ -435,3 +435,53 @@ hardening2.zip sha256
 30f8b34903c7c1f8a73d48155b4620e338791081c9353713f0e882aa13a64acd
 (not a flashing clearance). Entries fixed in this pass are
 fixed+build-verified; runtime still unvalidated. No flash/TX.
+
+## HB-4/HB-5 + residual audit pass (2027-01-02, no build authorised)
+
+- HB-4 WMI critical-event counter leaks: fixed-source
+  (d42c01c85->d4ceecf82). Criticality stored in event params at
+  increment; exactly one decrement in handler, discard/flush, or
+  scheduler-post-failure terminal path. Scheduler dequeue under
+  mq_lock makes handler/flush mutually exclusive; post failure never
+  queues. Scheduler dequeue-without-handler (deregistered queue) now
+  runs flush_callback instead of dropping the message. Validation:
+  source trace + git diff --check + checkpatch 0 errors; build and
+  runtime unvalidated this pass.
+- HB-5 CE num_sends_allowed: fixed-source (a67f7a61b->881efdb00).
+  Compiled surya variant is legacy (no LITHIUM for ICNSS/SNOC);
+  legacy and SRNG sendlist are both all-or-nothing by ring-space
+  pre-check, so restoring nfrags on synchronous failure cannot
+  double-restore. Completion restore capped at pipe capacity
+  (max_sends_allowed = src_nentries-1) so unmatched/post-reset/CE4
+  completions cannot inflate the budget. Validation: source trace,
+  diff --check, checkpatch; build/runtime unvalidated.
+- Monitor channel change stranded helper on old freq (unintended
+  MCC) and self-peer delete failure masked as delete success:
+  fixed-source (9668f0f40->a2225bd86). Channel-change paths destroy
+  mismatched helper (admission stays open, recreate on next TX);
+  peer-remove error recorded in del params and preserved by delete
+  response callback so SME quarantines.
+- C2 blocked: no DMA-stop ack in SNOC/ICNSS/CE/HTC chain; ordering
+  frees generic buffers before FW-off; cancel is bookkeeping only
+  (ce_api.h precondition unestablished). Dependency: PLD/ICNSS
+  reset+CE-drain ack sequenced before cleanup, documented CE stop
+  sequence, or FW flush ack. Orphan+quarantine retained.
+- H9 blocked: completion carries desc_id+status only, no host nonce;
+  generation token in desc_id structurally feasible but FW echo/
+  range acceptance unproven on surya; needs authorised device TX
+  test or FW exactly-once guarantee. FIFO mitigation stands.
+- H13 blocked/mitigated: delete-rollback feasible post-obj_create
+  only after guard fixes; obj_create-internal failures have no
+  SME-visible ID, generic ID/MAC reuse unprotected, delete ack
+  ID-only and timeout-synthesised. Quarantine retained.
+- M11 blocked: TxQueue flush case is host bookkeeping gap fixable
+  with WMI->WMA layering + lock deferral (not implemented);
+  CE-issued cancel masquerades as success, needs status plumbing.
+  Pdev-close synthetic retire remains exactly-one backstop.
+- Heartbeat: 70ms window starts after probe-send return, single
+  global timer, probe TX/response unproven by logging, weak RF
+  alone insufficient; no timeout/config change without timestamp
+  evidence (HB entry, probe submit/completion, timer, response
+  processing, MCC/PS/scan overlap, drop counters).
+- No build, flash, or TX test this pass (not authorised).
+  Injection not ready while C2/H9/H13/M11 remain blocked.
