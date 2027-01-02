@@ -1,6 +1,7 @@
-Welcome to Nethunter
-Device: 		Poco X3 NFX (surya/karna)
-ROM:			Android 15/16 (LineageOS 22.x, crDroid 12.x)
-Maintainer:		Akabulous
-Source:			https://www.github.com/akabul0us/android_kernel_xiaomi_surya_16_nethunter
-Contact:		https://t.me/akabulous
+========================================
+  NetHunter kernel for POCO X3 NFC (surya)
+  also POCO X3 (karna)
+  ROM: crDroid 12.11 (Android 16)
+  Kernel: 4.14.357-Nethunter, KernelSU-Next
+  Source: https://github.com/smht96/android_kernel_xiaomi_surya_nethunter
+========================================

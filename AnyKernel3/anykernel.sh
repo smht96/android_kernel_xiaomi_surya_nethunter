@@ -4,7 +4,7 @@
 ### AnyKernel setup
 # global properties
 properties() { '
-kernel.string=Nethunter Kernel | POCO X3/NFC
+kernel.string=NetHunter Kernel 4.14.357-Nethunter | POCO X3 NFC (surya) / POCO X3 (karna) | crDroid 12.11 Android 16
 do.devicecheck=1
 do.modules=0
 do.systemless=1

@@ -140,3 +140,11 @@ tc/
 out/
 log.txt
 
+
+# AnyKernel3 boot images are build outputs copied in at packaging time.
+# dtb.img/dtbo.img are still tracked from an old build; removing them
+# from the index needs a manual `git rm --cached` (snapshot pushes
+# cannot delete files). CI overwrites all three and asserts freshness.
+AnyKernel3/Image.gz
+AnyKernel3/dtb.img
+AnyKernel3/dtbo.img
