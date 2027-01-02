@@ -445,8 +445,24 @@ static inline void wma_send_vdev_del_resp(struct del_vdev_params *param)
 					QDF_MODULE_ID_SME,
 					QDF_MODULE_ID_SME, &sme_msg);
 	if (!QDF_IS_STATUS_SUCCESS(status)) {
-		qdf_mem_free(param);
 		wma_err("Fail to send vdev del resp");
+		/*
+		 * Helper-scoped synthesis: sme_callback_ctx is set
+		 * only by the hidden mgmt-TX helper delete, whose
+		 * waiter blocks on this response and whose pending
+		 * state blocks recreation. Dropping the response
+		 * would strand both until SSR. Deliver an error
+		 * callback directly instead; the callback only
+		 * records status/quarantine and completes the
+		 * waiter, which performs CSR session cleanup and
+		 * objmgr deletion. Generic deletes keep the old
+		 * drop behaviour.
+		 */
+		if (param->sme_callback_ctx)
+			param->sme_callback_ctx(param->vdev_id,
+						QDF_STATUS_E_FAILURE,
+						param->sme_ctx);
+		qdf_mem_free(param);
 	}
 }
 
@@ -560,6 +576,15 @@ static void wma_handle_monitor_mode_vdev_detach(tp_wma_handle wma,
 	struct wma_txrx_node *iface;
 
 	iface = &wma->interfaces[vdev_id];
+	/*
+	 * Global-monitor detach DOWN is for the monitor vdev only.
+	 * The hidden mgmt-TX helper is a STA vdev that happens to
+	 * exist in global monitor mode; driving it DOWN here would
+	 * bypass its stop/delete lifecycle. Its own delete chain
+	 * stops it before detach.
+	 */
+	if (!iface->vdev || wlan_vdev_is_mgmt_tx_helper(iface->vdev))
+		return;
 	wlan_vdev_mlme_sm_deliver_evt(iface->vdev,
 				      WLAN_VDEV_SM_EV_DOWN,
 				      0, NULL);
@@ -2131,6 +2156,14 @@ QDF_STATUS wma_create_peer(tp_wma_handle wma,
 	mac_addr_raw = cdp_get_vdev_mac_addr(dp_soc, vdev_id);
 	if (!mac_addr_raw) {
 		WMA_LOGE("%s: peer mac addr is NULL", __func__);
+		/*
+		 * FW peer, CDP peer and objmgr peer already exist
+		 * and peer_count was incremented: unwind all of
+		 * them (wma_remove_peer does FW/CDP/objmgr delete
+		 * and the peer_count decrement) instead of
+		 * leaking a peer the caller believes failed.
+		 */
+		wma_remove_peer(wma, peer_addr, vdev_id, false);
 		return QDF_STATUS_E_FAULT;
 	}
 
@@ -2141,6 +2174,7 @@ QDF_STATUS wma_create_peer(tp_wma_handle wma,
 
 		key_info = qdf_mem_malloc(sizeof(*key_info));
 		if (!key_info) {
+			wma_remove_peer(wma, peer_addr, vdev_id, false);
 			return QDF_STATUS_E_NOMEM;
 		}
 		WMA_LOGD("%s: remote ibss peer "QDF_MAC_ADDR_FMT" key clearing\n",
@@ -2150,6 +2184,7 @@ QDF_STATUS wma_create_peer(tp_wma_handle wma,
 		qdf_mem_copy(key_info->peer_macaddr.bytes, peer_addr,
 				QDF_MAC_ADDR_SIZE);
 		key_info->sendRsp = false;
+		qdf_mem_free(key_info);
 	}
 
 	return QDF_STATUS_SUCCESS;
