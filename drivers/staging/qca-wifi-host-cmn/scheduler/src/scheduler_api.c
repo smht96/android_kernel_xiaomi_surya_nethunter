@@ -22,6 +22,7 @@
 #include <qdf_module.h>
 #include <qdf_platform.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/wait.h>
 
 /*
@@ -501,6 +502,8 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	qdf_atomic_inc(&sched_ctx->post_inflight);
 	qidx = sched_ctx->queue_ctx.scheduler_msg_qid_to_qidx[que_id];
 	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    sched_ctx->queue_ctx.slot_state[qidx] !=
+		    SCHEDULER_SLOT_REGISTERED ||
 	    sched_ctx->queue_ctx.sch_msg_q[qidx].qid != que_id ||
 	    !sched_ctx->queue_ctx.scheduler_msg_process_fn[qidx]) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
@@ -531,6 +534,8 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	if (!sched_ctx->accepting ||
 	    generation != sched_ctx->post_generation ||
 	    qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    sched_ctx->queue_ctx.slot_state[qidx] !=
+		    SCHEDULER_SLOT_REGISTERED ||
 	    sched_ctx->queue_ctx.sch_msg_q[qidx].qid != que_id ||
 	    !sched_ctx->queue_ctx.scheduler_msg_process_fn[qidx]) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
@@ -568,41 +573,56 @@ QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
 	    qid >= QDF_MODULE_ID_MAX)
 		return QDF_STATUS_E_FAILURE;
 
+	/*
+	 * Count in post_inflight (not the lifecycle mutex, which
+	 * callbacks/producers must never need) so deinit cannot
+	 * destroy queues while registration is in progress.
+	 * scheduler_ctx_enter() succeeds only while initialized.
+	 */
+	if (!scheduler_ctx_enter(sched_ctx))
+		return QDF_STATUS_E_FAILURE;
+
 	ctx = &sched_ctx->queue_ctx;
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
-	if (!sched_ctx->initialized ||
-	    ctx->scheduler_msg_qid_to_qidx[qid] <
+	if (ctx->scheduler_msg_qid_to_qidx[qid] <
 		    SCHEDULER_NUMBER_OF_MSG_QUEUE) {
-		/* Not initialised, or duplicate registration. */
+		/* Duplicate registration. */
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
-		sched_err("Scheduler not initialised or qid[%d] registered",
-			  qid);
+		sched_err("qid[%d] already registered", qid);
+		scheduler_ctx_exit(sched_ctx);
 		return QDF_STATUS_E_FAILURE;
 	}
 	/*
-	 * Allocate the first free slot, not sch_last_qidx:
-	 * deregistration can free any slot, and appending would
-	 * overwrite a still-registered module's queue/handler.
-	 * sch_last_qidx is only the registered-module count.
-	 * Handler is published before the mapping so a snapshot
-	 * under post_lock never sees a mapping without a handler
-	 * (both writes are under the lock regardless).
+	 * Allocate the first FREE slot with no dispatch/flush
+	 * still active, not sch_last_qidx: deregistration can
+	 * free any slot, and appending would overwrite a
+	 * still-registered module's queue/handler. A DRAINING
+	 * slot (or a FREE slot a teardown flush still holds)
+	 * must not be reused: its old messages/flush callbacks
+	 * are still being retired. sch_last_qidx is only the
+	 * registered-module count. State is published last,
+	 * all under post_lock, so a snapshot never sees a
+	 * REGISTERED slot without mapping/handler/qid.
 	 */
 	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++) {
-		if (!ctx->scheduler_msg_process_fn[i])
+		if (ctx->slot_state[i] == SCHEDULER_SLOT_FREE &&
+		    !qdf_atomic_read(&ctx->slot_active[i]))
 			break;
 	}
 	if (i >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		sched_err("Already registered max %d no of message queues",
 			  SCHEDULER_NUMBER_OF_MSG_QUEUE);
+		scheduler_ctx_exit(sched_ctx);
 		return QDF_STATUS_E_FAILURE;
 	}
 	ctx->sch_msg_q[i].qid = qid;
 	ctx->scheduler_msg_process_fn[i] = callback;
 	ctx->scheduler_msg_qid_to_qidx[qid] = i;
+	ctx->slot_state[i] = SCHEDULER_SLOT_REGISTERED;
 	sched_ctx->sch_last_qidx++;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	scheduler_ctx_exit(sched_ctx);
 
 	sched_exit();
 
@@ -620,23 +640,76 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 	if (!sched_ctx || (int)qid < 0 || qid >= QDF_MODULE_ID_MAX)
 		return QDF_STATUS_E_FAILURE;
 
+	/*
+	 * A handler deregistering its own queue from the worker
+	 * thread would wait for its own slot_active reference:
+	 * detectable (current == sch_thread) and rejected.
+	 * Flush callbacks likewise must not deregister the slot
+	 * being flushed (documented contract); a re-entrant
+	 * deregister of a DRAINING slot is rejected below
+	 * because its mapping is already cleared.
+	 */
+	if (sched_ctx->sch_thread == current) {
+		sched_err("qid[%d] self-deregistration from callback", qid);
+		return QDF_STATUS_E_FAILURE;
+	}
+
+	/*
+	 * post_inflight accounting, not the lifecycle mutex:
+	 * deinit (which clears initialized, then drains
+	 * post_inflight) cannot destroy queues/pool/waitqueues
+	 * while deregistration flushes and waits below.
+	 */
+	if (!scheduler_ctx_enter(sched_ctx))
+		return QDF_STATUS_E_FAILURE;
+
 	ctx = &sched_ctx->queue_ctx;
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	qidx = ctx->scheduler_msg_qid_to_qidx[qid];
-	if (!sched_ctx->initialized ||
-	    qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    ctx->slot_state[qidx] != SCHEDULER_SLOT_REGISTERED ||
 	    ctx->sch_msg_q[qidx].qid != qid) {
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		scheduler_ctx_exit(sched_ctx);
 		sched_exit();
 		return QDF_STATUS_E_FAILURE;
 	}
+	/*
+	 * Clear mapping/handler/qid and mark DRAINING atomically
+	 * under post_lock: producers reject from here on, and
+	 * the worker skips the queue leaving queued messages
+	 * for the flush below instead of dispatching them to
+	 * the departing (or a future re-registered) handler.
+	 */
 	ctx->scheduler_msg_qid_to_qidx[qid] =
 		SCHEDULER_NUMBER_OF_MSG_QUEUE;
 	ctx->scheduler_msg_process_fn[qidx] = NULL;
 	ctx->sch_msg_q[qidx].qid = QDF_MODULE_ID_MAX;
+	ctx->slot_state[qidx] = SCHEDULER_SLOT_DRAINING;
 	if (sched_ctx->sch_last_qidx)
 		sched_ctx->sch_last_qidx--;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+
+	/*
+	 * Flush queued messages (flush callbacks unlocked, the
+	 * flush itself counted in slot_active), then wait for
+	 * any worker dispatch / concurrent teardown flush of
+	 * this slot to finish. Only then may the slot be
+	 * reused, so no old message or handler invocation can
+	 * outlive deregistration. Uninterruptible: abandoning
+	 * the wait would let the caller tear down handler
+	 * context under a running dispatch; every active
+	 * reference is dropped on all paths and wakes this
+	 * queue on the transition to zero.
+	 */
+	scheduler_flush_single_queue(sched_ctx, qidx);
+	wait_event(ctx->slot_drained_wq[qidx],
+		   qdf_atomic_read(&ctx->slot_active[qidx]) == 0);
+
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	ctx->slot_state[qidx] = SCHEDULER_SLOT_FREE;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	scheduler_ctx_exit(sched_ctx);
 
 	sched_exit();
 

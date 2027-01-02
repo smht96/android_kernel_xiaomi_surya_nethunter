@@ -72,16 +72,46 @@ struct scheduler_mq_type {
 };
 
 /**
+ * enum scheduler_slot_state - registration state of a queue slot
+ * @SCHEDULER_SLOT_FREE: no module registered; slot may be reused
+ * @SCHEDULER_SLOT_REGISTERED: worker may dispatch to the handler
+ * @SCHEDULER_SLOT_DRAINING: deregistration in progress; worker
+ *	skips the queue (messages stay for the deregister flush)
+ *	and the slot must not be reused until active reaches zero
+ *
+ * State, mapping, handler and qid are mutated only under
+ * post_lock. slot_active counts worker dispatches and queue
+ * flushes in progress for the slot; deregistration clears the
+ * mapping/handler, marks DRAINING, flushes the queue, then
+ * waits for slot_active == 0 before marking FREE, so a handler
+ * (or a flush callback retiring its messages) can never run
+ * after deregistration returns, and old messages can never be
+ * dispatched to a re-registered module's handler.
+ */
+enum scheduler_slot_state {
+	SCHEDULER_SLOT_FREE = 0,
+	SCHEDULER_SLOT_REGISTERED,
+	SCHEDULER_SLOT_DRAINING,
+};
+
+/**
  * struct scheduler_mq_ctx - scheduler message queue context
  * @sch_msg_q: scheduler message queue
  * @scheduler_msg_qid_to_qidx: message qid to qidx mapping
  * @scheduler_msg_process_fn: array of message queue handler function pointers
+ * @slot_state: per-slot registration state (see enum above)
+ * @slot_active: per-slot in-progress dispatch/flush count
+ * @slot_drained_wq: per-slot waitqueue for slot_active == 0;
+ *	initialised once with post_lock, never destroyed
  */
 struct scheduler_mq_ctx {
 	struct scheduler_mq_type sch_msg_q[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 	uint8_t scheduler_msg_qid_to_qidx[QDF_MODULE_ID_MAX];
 	QDF_STATUS (*scheduler_msg_process_fn[SCHEDULER_NUMBER_OF_MSG_QUEUE])
 					(struct scheduler_msg *msg);
+	enum scheduler_slot_state slot_state[SCHEDULER_NUMBER_OF_MSG_QUEUE];
+	qdf_atomic_t slot_active[SCHEDULER_NUMBER_OF_MSG_QUEUE];
+	qdf_wait_queue_head_t slot_drained_wq[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 };
 
 /**
@@ -285,4 +315,30 @@ QDF_STATUS scheduler_queues_deinit(struct scheduler_ctx *gp_sch_ctx);
  * Return: none
  */
 void scheduler_queues_flush(struct scheduler_ctx *sched_ctx);
+
+/**
+ * scheduler_flush_single_queue() - flush one slot's queue
+ * @sched_ctx: scheduler context
+ * @qidx: slot index
+ *
+ * Counts in slot_active for the whole flush so deregistration
+ * of the slot cannot complete (and the slot cannot be reused)
+ * while flush callbacks are still retiring its messages.
+ * Flush callbacks run unlocked; they must not deregister the
+ * slot being flushed.
+ *
+ * Return: none
+ */
+void scheduler_flush_single_queue(struct scheduler_ctx *sched_ctx, int qidx);
+
+/**
+ * scheduler_slot_active_dec() - drop a slot_active reference
+ * @sched_ctx: scheduler context
+ * @qidx: slot index
+ *
+ * Wakes deregistration waiters on the transition to zero.
+ *
+ * Return: none
+ */
+void scheduler_slot_active_dec(struct scheduler_ctx *sched_ctx, int qidx);
 #endif

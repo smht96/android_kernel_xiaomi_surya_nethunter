@@ -18,6 +18,7 @@
 
 #include <scheduler_core.h>
 #include <linux/barrier.h>
+#include <linux/wait.h>
 #include <qdf_atomic.h>
 #include "qdf_flex_mem.h"
 
@@ -128,6 +129,9 @@ QDF_STATUS scheduler_create_ctx(struct scheduler_ctx **sched_ctx)
 	if (!post_gate_inited) {
 		qdf_spinlock_create(&g_sched_ctx.post_lock);
 		qdf_init_waitqueue_head(&g_sched_ctx.post_drained_wq);
+		for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++)
+			qdf_init_waitqueue_head(
+				&g_sched_ctx.queue_ctx.slot_drained_wq[i]);
 		post_gate_inited = true;
 	}
 	qdf_spin_lock_irqsave(&g_sched_ctx.post_lock);
@@ -145,6 +149,16 @@ QDF_STATUS scheduler_create_ctx(struct scheduler_ctx **sched_ctx)
 		g_sched_ctx.queue_ctx.scheduler_msg_process_fn[i] = NULL;
 		g_sched_ctx.queue_ctx.sch_msg_q[i].qid =
 			QDF_MODULE_ID_MAX;
+		/*
+		 * slot_active is deliberately not reset: it must
+		 * already be zero (deinit drains post_inflight,
+		 * which deregistration/flush accounting holds, and
+		 * lifecycle serialisation excludes a concurrent
+		 * disable/deinit flush), and resetting it would
+		 * mask a leaked dispatch/flush reference.
+		 */
+		g_sched_ctx.queue_ctx.slot_state[i] =
+			SCHEDULER_SLOT_FREE;
 	}
 	for (i = 0; i < QDF_MODULE_ID_MAX; i++)
 		g_sched_ctx.queue_ctx.scheduler_msg_qid_to_qidx[i] =
@@ -280,6 +294,8 @@ static QDF_STATUS scheduler_all_queues_deinit(struct scheduler_ctx *sched_ctx)
 		sched_ctx->queue_ctx.scheduler_msg_process_fn[i] = NULL;
 		sched_ctx->queue_ctx.sch_msg_q[i].qid =
 			QDF_MODULE_ID_MAX;
+		sched_ctx->queue_ctx.slot_state[i] =
+			SCHEDULER_SLOT_FREE;
 	}
 	sched_ctx->sch_last_qidx = 0;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
@@ -401,6 +417,7 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 	struct scheduler_msg *msg;
 	scheduler_msg_process_fn_t process_fn;
 	hdd_suspend_callback hdd_callback;
+	QDF_MODULE_ID qid;
 
 	if (!sch_ctx) {
 		QDF_DEBUG_PANIC("sch_ctx is null");
@@ -431,53 +448,55 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 			break;
 		}
 
+		/*
+		 * Snapshot handler/qid and take a slot_active
+		 * reference under post_lock, only while REGISTERED.
+		 * Deregistration marks the slot DRAINING under the
+		 * same lock before flushing and waiting for
+		 * slot_active == 0, so either this dispatch is
+		 * counted (deregistration waits for it, handler
+		 * context stays alive) or the slot is already
+		 * DRAINING/FREE and the queue is skipped with its
+		 * messages left for the deregister flush. The
+		 * handler itself runs unlocked below; no callback
+		 * ever runs under post_lock.
+		 */
+		qdf_spin_lock_irqsave(&sch_ctx->post_lock);
+		if (sch_ctx->queue_ctx.slot_state[i] !=
+		    SCHEDULER_SLOT_REGISTERED ||
+		    !sch_ctx->queue_ctx.scheduler_msg_process_fn[i]) {
+			qdf_spin_unlock_irqrestore(&sch_ctx->post_lock);
+			i++;
+			continue;
+		}
+		process_fn = sch_ctx->queue_ctx.scheduler_msg_process_fn[i];
+		qid = sch_ctx->queue_ctx.sch_msg_q[i].qid;
+		qdf_atomic_inc(&sch_ctx->queue_ctx.slot_active[i]);
+		qdf_spin_unlock_irqrestore(&sch_ctx->post_lock);
+
 		msg = scheduler_mq_get(&sch_ctx->queue_ctx.sch_msg_q[i]);
 		if (!msg) {
+			scheduler_slot_active_dec(sch_ctx, i);
 			/* check next queue */
 			i++;
 			continue;
 		}
 
-		/*
-		 * Snapshot the handler once: deregistration is not
-		 * synchronised with this thread, and re-reading the
-		 * pointer for the call could observe NULL (or a
-		 * re-registered handler) after the test.
-		 */
-		process_fn = sch_ctx->queue_ctx.scheduler_msg_process_fn[i];
-		if (process_fn) {
-			sch_ctx->watchdog_msg_type = msg->type;
-			sch_ctx->watchdog_callback = msg->callback;
+		sch_ctx->watchdog_msg_type = msg->type;
+		sch_ctx->watchdog_callback = msg->callback;
 
-			sched_history_start(msg);
-			qdf_timer_start(&sch_ctx->watchdog_timer,
-					SCHEDULER_WATCHDOG_TIMEOUT);
-			status = process_fn(msg);
-			qdf_timer_stop(&sch_ctx->watchdog_timer);
-			sched_history_stop();
+		sched_history_start(msg);
+		qdf_timer_start(&sch_ctx->watchdog_timer,
+				SCHEDULER_WATCHDOG_TIMEOUT);
+		status = process_fn(msg);
+		qdf_timer_stop(&sch_ctx->watchdog_timer);
+		sched_history_stop();
 
-			if (QDF_IS_STATUS_ERROR(status))
-				sched_err("Failed processing Qid[%d] message",
-					  sch_ctx->queue_ctx.sch_msg_q[i].qid);
+		if (QDF_IS_STATUS_ERROR(status))
+			sched_err("Failed processing Qid[%d] message", qid);
 
-			scheduler_core_msg_free(msg);
-		} else {
-			/*
-			 * Queue handler deregistered while message was
-			 * queued. The message was already dequeued, so
-			 * this is its only terminal path: run the flush
-			 * callback (or free bodyptr) exactly as
-			 * scheduler_flush_single_queue() would, instead
-			 * of dropping the message and any ownership
-			 * accounting its body carries.
-			 */
-			if (msg->flush_callback)
-				((QDF_STATUS (*)(struct scheduler_msg *))
-				 msg->flush_callback)(msg);
-			else if (msg->bodyptr)
-				qdf_mem_free(msg->bodyptr);
-			scheduler_core_msg_free(msg);
-		}
+		scheduler_core_msg_free(msg);
+		scheduler_slot_active_dec(sch_ctx, i);
 
 		/* start again with highest priority queue at index 0 */
 		i = 0;
@@ -545,11 +564,28 @@ int scheduler_thread(void *arg)
 	return 0;
 }
 
-static void scheduler_flush_single_queue(struct scheduler_mq_type *mq)
+void scheduler_slot_active_dec(struct scheduler_ctx *sched_ctx, int qidx)
 {
+	if (qdf_atomic_dec_and_test(
+		    &sched_ctx->queue_ctx.slot_active[qidx]))
+		wake_up_all(&sched_ctx->queue_ctx.slot_drained_wq[qidx]);
+}
+
+void scheduler_flush_single_queue(struct scheduler_ctx *sched_ctx, int qidx)
+{
+	struct scheduler_mq_type *mq = &sched_ctx->queue_ctx.sch_msg_q[qidx];
 	struct scheduler_msg *msg;
 	QDF_STATUS (*flush_cb)(struct scheduler_msg *);
 
+	/*
+	 * Count the whole flush in slot_active: deregistration
+	 * waits for zero before freeing the slot for reuse, so
+	 * this flush can never retire a re-registered module's
+	 * messages, and concurrent flushes of the same slot
+	 * (deregister vs disable/deinit) each retire only the
+	 * messages they dequeued. Flush callbacks run unlocked.
+	 */
+	qdf_atomic_inc(&sched_ctx->queue_ctx.slot_active[qidx]);
 	while ((msg = scheduler_mq_get(mq))) {
 		if (msg->flush_callback) {
 			sched_debug("Calling flush callback; type: %x",
@@ -564,18 +600,16 @@ static void scheduler_flush_single_queue(struct scheduler_mq_type *mq)
 
 		scheduler_core_msg_free(msg);
 	}
+	scheduler_slot_active_dec(sched_ctx, qidx);
 }
 
 void scheduler_queues_flush(struct scheduler_ctx *sched_ctx)
 {
-	struct scheduler_mq_type *mq;
 	int i;
 
 	sched_debug("Flushing scheduler message queues");
 
-	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++) {
-		mq = &sched_ctx->queue_ctx.sch_msg_q[i];
-		scheduler_flush_single_queue(mq);
-	}
+	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++)
+		scheduler_flush_single_queue(sched_ctx, i);
 }
 
