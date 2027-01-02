@@ -562,7 +562,7 @@ struct vdev_mlme_obj {
 	bool mgmt_tx_helper_initialized;
 	bool mgmt_tx_helper_closing;
 	/* Guarded by mgmt_tx_helper_lock; see tx_begin/is_ready. */
-	bool mgmt_tx_helper_ready;
+	bool mgmt_tx_helper_ready_flag;
 };
 
 /**

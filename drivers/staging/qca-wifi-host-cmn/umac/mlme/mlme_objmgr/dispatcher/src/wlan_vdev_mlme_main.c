@@ -59,7 +59,7 @@ static QDF_STATUS mlme_mgmt_tx_helper_state_init(
 	qdf_atomic_init(&vdev_mlme->mgmt_tx_helper_inflight);
 	qdf_atomic_set(&vdev_mlme->mgmt_tx_helper_inflight, 0);
 	vdev_mlme->mgmt_tx_helper_closing = false;
-	vdev_mlme->mgmt_tx_helper_ready = false;
+	vdev_mlme->mgmt_tx_helper_ready_flag = false;
 	vdev_mlme->mgmt_tx_helper_initialized = true;
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_idle);
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_stopped);
@@ -111,7 +111,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_tx_begin(struct wlan_objmgr_vdev *vdev)
 	 * predicate inside the lock.
 	 */
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
-	if (!vdev_mlme->mgmt_tx_helper_ready ||
+	if (!vdev_mlme->mgmt_tx_helper_ready_flag ||
 	    vdev->vdev_mlme.mlme_state != WLAN_VDEV_S_START ||
 	    vdev->vdev_mlme.mlme_substate !=
 					WLAN_VDEV_SS_START_CONN_PROGRESS) {
@@ -150,7 +150,7 @@ bool wlan_vdev_mgmt_tx_helper_is_ready(struct wlan_objmgr_vdev *vdev)
 	 * dead helper and never recreate it.
 	 */
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
-	ready = vdev_mlme->mgmt_tx_helper_ready &&
+	ready = vdev_mlme->mgmt_tx_helper_ready_flag &&
 		!vdev_mlme->mgmt_tx_helper_closing &&
 		vdev->vdev_mlme.mlme_state == WLAN_VDEV_S_START &&
 		vdev->vdev_mlme.mlme_substate ==
@@ -209,7 +209,7 @@ void wlan_vdev_mgmt_tx_helper_mark_ready(struct wlan_objmgr_vdev *vdev)
 	 */
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	if (!vdev_mlme->mgmt_tx_helper_closing)
-		vdev_mlme->mgmt_tx_helper_ready = true;
+		vdev_mlme->mgmt_tx_helper_ready_flag = true;
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_ready);
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 }
@@ -226,7 +226,7 @@ void wlan_vdev_mgmt_tx_helper_mark_stopped(struct wlan_objmgr_vdev *vdev)
 		return;
 
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
-	vdev_mlme->mgmt_tx_helper_ready = false;
+	vdev_mlme->mgmt_tx_helper_ready_flag = false;
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_ready);
 	qdf_event_set(&vdev_mlme->mgmt_tx_helper_stopped);
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
@@ -280,7 +280,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_start_and_wait(
 		qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 		return QDF_STATUS_E_CANCELED;
 	}
-	vdev_mlme->mgmt_tx_helper_ready = false;
+	vdev_mlme->mgmt_tx_helper_ready_flag = false;
 	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_ready);
 	qdf_event_reset(&vdev_mlme->mgmt_tx_helper_stopped);
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
@@ -486,7 +486,7 @@ QDF_STATUS wlan_vdev_mgmt_tx_helper_close_admission(
 
 	qdf_spin_lock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 	vdev_mlme->mgmt_tx_helper_closing = true;
-	vdev_mlme->mgmt_tx_helper_ready = false;
+	vdev_mlme->mgmt_tx_helper_ready_flag = false;
 	qdf_spin_unlock_bh(&vdev_mlme->mgmt_tx_helper_lock);
 
 	return QDF_STATUS_SUCCESS;
