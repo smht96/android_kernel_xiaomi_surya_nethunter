@@ -640,6 +640,16 @@ static void pmo_core_set_resume_dtim(struct wlan_objmgr_psoc *psoc)
 		if (QDF_IS_STATUS_ERROR(status))
 			continue;
 
+		/*
+		 * Mirror suspend: the hidden mgmt-TX helper is not a
+		 * power-save STA; resume DTIM/listen-interval and
+		 * vdev resume params must not be applied to it.
+		 */
+		if (wlan_vdev_is_mgmt_tx_helper(vdev)) {
+			pmo_vdev_put_ref(vdev);
+			continue;
+		}
+
 		vdev_ctx = pmo_vdev_get_priv(vdev);
 		if (!pmo_is_listen_interval_user_set(vdev_ctx)
 		    && !li_offload_support)
