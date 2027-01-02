@@ -127,6 +127,16 @@ struct scheduler_ctx {
 	qdf_spinlock_t post_lock;
 	bool accepting;
 	uint32_t post_generation;
+	/*
+	 * Producers between gate entry and post return. Deinit
+	 * closes the gate then waits for this to reach zero
+	 * before destroying queues/pool/waitqueue, so a producer
+	 * stalled in validation/dup/enqueue-wake never touches
+	 * destroyed state. post_drained_wq is initialised once
+	 * with post_lock and never destroyed (static context).
+	 */
+	qdf_atomic_t post_inflight;
+	qdf_wait_queue_head_t post_drained_wq;
 };
 
 /**

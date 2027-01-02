@@ -98,19 +98,39 @@ static inline void sched_history_stop(void) { }
 
 QDF_STATUS scheduler_create_ctx(void)
 {
+	static bool post_gate_inited;
+	int i;
+
 	/*
-	 * Create the posting gate before publishing the context so a
-	 * producer racing init rejects on accepting == false instead
-	 * of touching queues that do not exist yet. The context is
-	 * static and post_generation is monotonic across init cycles,
-	 * so a producer that captured a generation before deinit is
-	 * rejected after re-init instead of delivering a stale message
-	 * into the new epoch.
+	 * post_lock and post_drained_wq are initialised exactly
+	 * once for the life of the static context: a late
+	 * producer may still hold or wait on post_lock across a
+	 * deinit/reinit cycle to discover the closed gate, and
+	 * re-initialising a spinlock another CPU holds breaks
+	 * mutual exclusion. Field updates below take the lock
+	 * for the same reason. post_generation is monotonic
+	 * across init cycles, so a producer that captured a
+	 * generation before deinit is rejected after re-init
+	 * instead of delivering a stale message into the new
+	 * epoch. Publication happens last: producers racing
+	 * init either see no context or accepting == false.
 	 */
-	qdf_spinlock_create(&g_sched_ctx.post_lock);
+	if (!post_gate_inited) {
+		qdf_spinlock_create(&g_sched_ctx.post_lock);
+		qdf_init_waitqueue_head(&g_sched_ctx.post_drained_wq);
+		post_gate_inited = true;
+	}
+	qdf_spin_lock_irqsave(&g_sched_ctx.post_lock);
 	g_sched_ctx.accepting = false;
 	g_sched_ctx.post_generation++;
 	g_sched_ctx.sch_thread = NULL;
+	g_sched_ctx.sch_last_qidx = 0;
+	g_sched_ctx.hdd_callback = NULL;
+	g_sched_ctx.legacy_wma_handler = NULL;
+	g_sched_ctx.legacy_sys_handler = NULL;
+	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++)
+		g_sched_ctx.queue_ctx.scheduler_msg_process_fn[i] = NULL;
+	qdf_spin_unlock_irqrestore(&g_sched_ctx.post_lock);
 	qdf_flex_mem_init(&sched_pool);
 	gp_sched_ctx = &g_sched_ctx;
 

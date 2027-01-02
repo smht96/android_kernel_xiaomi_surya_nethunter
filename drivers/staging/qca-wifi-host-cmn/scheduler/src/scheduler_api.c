@@ -21,8 +21,22 @@
 #include <qdf_atomic.h>
 #include <qdf_module.h>
 #include <qdf_platform.h>
+#include <linux/mutex.h>
 
-QDF_STATUS scheduler_disable(void)
+/*
+ * Serialises scheduler lifecycle transitions (init, enable,
+ * disable, deinit) against each other. Without it, concurrent
+ * lifecycle calls can double-create the worker, flush a new
+ * epoch's messages, wait twice on the single-consumer shutdown
+ * completion, or destroy queues under a starting worker.
+ * Producers and callbacks never take this mutex; posting is
+ * gated by post_lock/accepting/generation instead. Lifecycle
+ * callbacks must not call enable/disable/deinit re-entrantly.
+ */
+static DEFINE_MUTEX(scheduler_lifecycle_lock);
+static bool scheduler_lifecycle_inited;
+
+static QDF_STATUS scheduler_disable_locked(void)
 {
 	struct scheduler_ctx *sched_ctx;
 
@@ -109,7 +123,7 @@ static void scheduler_watchdog_timeout(void *arg)
 	QDF_DEBUG_PANIC("Going down for Scheduler Watchdog Bite!");
 }
 
-QDF_STATUS scheduler_enable(void)
+static QDF_STATUS scheduler_enable_locked(void)
 {
 	struct scheduler_ctx *sched_ctx;
 
@@ -162,7 +176,7 @@ QDF_STATUS scheduler_enable(void)
 	return QDF_STATUS_SUCCESS;
 }
 
-QDF_STATUS scheduler_init(void)
+static QDF_STATUS scheduler_init_locked(void)
 {
 	QDF_STATUS status;
 	struct scheduler_ctx *sched_ctx;
@@ -235,7 +249,7 @@ ctx_destroy:
 	return status;
 }
 
-QDF_STATUS scheduler_deinit(void)
+static QDF_STATUS scheduler_deinit_locked(void)
 {
 	QDF_STATUS status;
 	struct scheduler_ctx *sched_ctx;
@@ -256,12 +270,25 @@ QDF_STATUS scheduler_deinit(void)
 	 * covers deinit without a preceding enable.
 	 */
 	if (sched_ctx->sch_thread)
-		scheduler_disable();
+		scheduler_disable_locked();
 
 	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	sched_ctx->accepting = false;
 	sched_ctx->post_generation++;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+
+	/*
+	 * Wait for producers that passed the gate before it
+	 * closed: they may still be validating, duplicating
+	 * from the message pool, or waking the waitqueue, and
+	 * none of that state may be destroyed under them.
+	 * They reject at the enqueue recheck (gate closed /
+	 * generation bumped) and drop the in-flight count on
+	 * every exit path.
+	 */
+	qdf_wait_queue_interruptible(&sched_ctx->post_drained_wq,
+				     qdf_atomic_read(
+					     &sched_ctx->post_inflight) == 0);
 
 	/* Retire any residue before destroying the queues. */
 	scheduler_queues_flush(sched_ctx);
@@ -283,6 +310,66 @@ QDF_STATUS scheduler_deinit(void)
 	return QDF_STATUS_SUCCESS;
 }
 
+
+QDF_STATUS scheduler_init(void)
+{
+	QDF_STATUS status;
+
+	mutex_lock(&scheduler_lifecycle_lock);
+	if (scheduler_lifecycle_inited) {
+		mutex_unlock(&scheduler_lifecycle_lock);
+		return QDF_STATUS_E_ALREADY;
+	}
+	status = scheduler_init_locked();
+	if (QDF_IS_STATUS_SUCCESS(status))
+		scheduler_lifecycle_inited = true;
+	mutex_unlock(&scheduler_lifecycle_lock);
+	return status;
+}
+
+QDF_STATUS scheduler_deinit(void)
+{
+	QDF_STATUS status;
+
+	mutex_lock(&scheduler_lifecycle_lock);
+	if (!scheduler_lifecycle_inited) {
+		mutex_unlock(&scheduler_lifecycle_lock);
+		return QDF_STATUS_E_INVAL;
+	}
+	status = scheduler_deinit_locked();
+	scheduler_lifecycle_inited = false;
+	mutex_unlock(&scheduler_lifecycle_lock);
+	return status;
+}
+
+QDF_STATUS scheduler_enable(void)
+{
+	QDF_STATUS status;
+
+	mutex_lock(&scheduler_lifecycle_lock);
+	if (!scheduler_lifecycle_inited) {
+		mutex_unlock(&scheduler_lifecycle_lock);
+		return QDF_STATUS_E_INVAL;
+	}
+	status = scheduler_enable_locked();
+	mutex_unlock(&scheduler_lifecycle_lock);
+	return status;
+}
+
+QDF_STATUS scheduler_disable(void)
+{
+	QDF_STATUS status;
+
+	mutex_lock(&scheduler_lifecycle_lock);
+	if (!scheduler_lifecycle_inited) {
+		mutex_unlock(&scheduler_lifecycle_lock);
+		return QDF_STATUS_E_INVAL;
+	}
+	status = scheduler_disable_locked();
+	mutex_unlock(&scheduler_lifecycle_lock);
+	return status;
+}
+
 QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 					  struct scheduler_msg *msg,
 					  bool is_high_priority)
@@ -295,6 +382,7 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	uint16_t dest_id;
 	uint16_t que_id;
 	uint32_t generation;
+	QDF_STATUS status;
 
 	QDF_BUG(msg);
 	if (!msg)
@@ -323,11 +411,13 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 		return QDF_STATUS_E_FAILURE;
 	}
 	generation = sched_ctx->post_generation;
+	qdf_atomic_inc(&sched_ctx->post_inflight);
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	if (msg->reserved != 0 && msg->reserved != SYS_MSG_COOKIE) {
 		QDF_DEBUG_PANIC("Scheduler messages must be initialized");
-		return QDF_STATUS_E_FAILURE;
+		status = QDF_STATUS_E_FAILURE;
+		goto post_done;
 	}
 
 	dest_id = scheduler_get_dest_id(qid);
@@ -337,7 +427,8 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	if (que_id >= QDF_MODULE_ID_MAX || src_id >= QDF_MODULE_ID_MAX ||
 	    dest_id >= QDF_MODULE_ID_MAX) {
 		sched_err("Src_id/Dest_id invalid, cannot post message");
-		return QDF_STATUS_E_FAILURE;
+		status = QDF_STATUS_E_FAILURE;
+		goto post_done;
 	}
 	/* Target_If is a special message queue in phase 3 convergence beacause
 	 * its used by both legacy WMA and as well as new UMAC components which
@@ -360,19 +451,22 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	qidx = sched_ctx->queue_ctx.scheduler_msg_qid_to_qidx[que_id];
 	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
 		sched_err("Scheduler is deinitialized ignore msg");
-		return QDF_STATUS_E_FAILURE;
+		status = QDF_STATUS_E_FAILURE;
+		goto post_done;
 	}
 
 	if (!sched_ctx->queue_ctx.scheduler_msg_process_fn[qidx]) {
 		QDF_DEBUG_PANIC("callback not registered for qid[%d]", que_id);
-		return QDF_STATUS_E_FAILURE;
+		status = QDF_STATUS_E_FAILURE;
+		goto post_done;
 	}
 
 	target_mq = &(sched_ctx->queue_ctx.sch_msg_q[qidx]);
 
 	queue_msg = scheduler_core_msg_dup(msg);
 	if (!queue_msg)
-		return QDF_STATUS_E_NOMEM;
+		status = QDF_STATUS_E_NOMEM;
+		goto post_done;
 
 	/*
 	 * Authoritative gate recheck, atomic with enqueue. Lock
@@ -392,7 +486,8 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		scheduler_core_msg_free(queue_msg);
 		sched_err("Cannot post message; scheduler is stopping");
-		return QDF_STATUS_E_FAILURE;
+		status = QDF_STATUS_E_FAILURE;
+		goto post_done;
 	}
 	target_mq = &(sched_ctx->queue_ctx.sch_msg_q[qidx]);
 	if (is_high_priority)
@@ -404,7 +499,11 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	qdf_atomic_set_bit(MC_POST_EVENT_MASK, &sched_ctx->sch_event_flag);
 	qdf_wake_up_interruptible(&sched_ctx->sch_wait_queue);
 
-	return QDF_STATUS_SUCCESS;
+	status = QDF_STATUS_SUCCESS;
+post_done:
+	if (qdf_atomic_dec_and_test(&sched_ctx->post_inflight))
+		qdf_wake_up_interruptible(&sched_ctx->post_drained_wq);
+	return status;
 }
 
 QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
@@ -419,14 +518,14 @@ QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
 	if (!sched_ctx || qid >= QDF_MODULE_ID_MAX)
 		return QDF_STATUS_E_FAILURE;
 
+	ctx = &sched_ctx->queue_ctx;
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	if (sched_ctx->sch_last_qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		sched_err("Already registered max %d no of message queues",
 			  SCHEDULER_NUMBER_OF_MSG_QUEUE);
 		return QDF_STATUS_E_FAILURE;
 	}
-
-	ctx = &sched_ctx->queue_ctx;
-	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	ctx->scheduler_msg_qid_to_qidx[qid] = sched_ctx->sch_last_qidx;
 	ctx->sch_msg_q[sched_ctx->sch_last_qidx].qid = qid;
 	ctx->scheduler_msg_process_fn[sched_ctx->sch_last_qidx] = callback;
