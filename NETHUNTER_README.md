@@ -20,10 +20,14 @@ crDroid `16.0` @ `95cfd2e0`), with these changes on top:
    files' Big5-encoded comments transcoded to UTF-8) and `nethunter/` from
    [cyberknight777/android_kernel_nethunter](https://github.com/cyberknight777/android_kernel_nethunter)
    @ `964eca25`.
-3. **No Docker, ROM-aligned memory config** — `CONFIG_DOCKER*`, `MEMCG`,
-   `CGROUP_NET_PRIO/CLASSID` off; `PSI_DEFAULT_DISABLED` and
-   `ANDROID_SIMPLE_LMK` on, matching crDroid `surya_defconfig`.
-   Docker containers will not work; NetHunter chroot/USB/HID/wireless do.
+3. **No Docker, ROM-aligned memory config** — there is no `CONFIG_DOCKER*`
+   in this tree's Kconfig at all (the dead defconfig lines were removed);
+   `MEMCG`, `CGROUP_NET_PRIO` and `DEBUG_FS` off, `PSI_DEFAULT_DISABLED`
+   and `ANDROID_SIMPLE_LMK` on, matching crDroid `surya_defconfig`.
+   Note `CGROUP_NET_CLASSID` is **on** in the final config despite the
+   defconfig's "not set" line: `NET_CLS_CGROUP=y` selects it
+   (`net/sched/Kconfig`). Docker containers will not work; NetHunter
+   chroot/USB/HID/wireless do.
 4. Small build fixes (smack `isp`→`shp`, qcacld `A_ERROR`→
    `QDF_STATUS_E_FAILURE` for newer clang).
 
@@ -33,8 +37,12 @@ Kernel version: `4.14.357-Nethunter` (same sublevel as crDroid 12.11's
 ## Build
 
 ```sh
-git submodule update --init drivers/net/wireless/realtek/rtl88x2bu \
-  drivers/net/wireless/realtek/rtl8812au drivers/net/wireless/mediatek/mt76 docker
+git submodule update --init --depth=1 drivers/net/wireless/realtek/rtl88x2bu \
+  drivers/net/wireless/realtek/rtl8812au drivers/net/wireless/mediatek/mt76
+# (only these three driver submodules are needed; the
+# kali-nethunter-kernel-builder submodule is not used by this build.
+# They are sourced unconditionally by Kconfig, so skipping them
+# breaks defconfig parsing.)
 make O=out ARCH=arm64 nethunter_surya_defconfig
 make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld AS=llvm-as AR=llvm-ar \
   NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
@@ -43,18 +51,24 @@ make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld AS=llvm-as AR=llvm-ar \
 # package: copy Image.gz dtb.img dtbo.img into AnyKernel3/ and zip it
 ```
 
-Do **not** use the in-tree `build.sh` for a NetHunter build: it builds
-`surya_defconfig` and deletes the in-tree `AnyKernel3/`.
-Toolchain: AOSP clang 17 (r498229) is the pinned/expected compiler;
-the 2026-12-31 release zip was built with system clang/LLD 23.1.8 and the
+Or simply `bash build.sh`, which mirrors CI (same defconfig, config
+checks and in-tree AnyKernel3 packaging; it never clones, deletes or
+overwrites the defconfig).
+Toolchain: clang/LLD **23.1.8** (apt.llvm.org) is the pinned/expected
+compiler, matching CI and the 2026-12-31 boot-tested zip, with the
 fixes in (4). Host tools needed: bc, cpio (or equivalents).
 
 CI: `.github/workflows/build.yml` builds the flashable zip on GitHub
 Actions — run it manually from the Actions tab (zip is uploaded as a
 workflow artifact), or push a `v*` tag to attach the zip to that tag's
-release. It checks out submodules, builds
-with clang/LLD 23, and fails if KSU/RTL8188EU/SLCAN/Simple LMK are not
-`=y` or any `=m` module symbols appear.
+release. It fetches only the three driver submodules, builds with
+clang/LLD 23.1.8 (version asserted), and fails unless the final
+config has KSU, KSU_SUSFS, KSU_MANUAL_HOOK, THREAD_INFO_IN_TASK,
+RTL8188EU, CAN_SLCAN, CAN_EMS_USB, CAN_KVASER_USB, Simple LMK,
+QCA_CLD_WLAN (default profile, monitor-mode flag on) and LTO_NONE
+`=y`, MEMCG and DEBUG_FS unset, `LOCALVERSION="-Nethunter"` on
+4.14.357, and zero `=m` module symbols. Packaging asserts the boot
+images are fresh from that run and checks the zip contents.
 
 ## Flash
 
