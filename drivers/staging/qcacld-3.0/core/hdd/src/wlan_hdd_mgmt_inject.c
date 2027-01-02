@@ -1620,15 +1620,35 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 	 * retry work may have been cancelled by an earlier full
 	 * teardown) so the closing helper is not left stranded.
 	 */
+	/*
+	 * Hold the lifecycle mutex across the owner check AND the
+	 * admission close below: helper publication and pending
+	 * recording both happen under this mutex (ensure/TX work),
+	 * so no other adapter can become owner in between. The
+	 * previous check-unlock-close sequence let a racing adapter
+	 * create/record ownership after the check, after which this
+	 * stop closed admission, purged its frames and cancelled
+	 * its works -- a cross-adapter injection kill. The close
+	 * itself never sleeps and is already called under this
+	 * mutex by the TX worker's target-down path; only the work
+	 * cancellation must stay outside it.
+	 */
 	mutex_lock(&hdd_mgmt_inject.lock);
 	other_owner = (hdd_mgmt_inject.helper_vdev &&
 		       hdd_mgmt_inject.adapter != adapter) ||
 		      (hdd_mgmt_inject.pending_adapter &&
 		       hdd_mgmt_inject.pending_adapter != adapter);
+	if (!other_owner) {
+		adapter->mon_chan_freq = 0;
+		adapter->mon_bandwidth = 0;
+		hdd_mgmt_inject_close_and_purge(
+				HDD_MGMT_INJECT_ADMISSION_CLOSED_TEARDOWN,
+				false, false);
+	}
 	mutex_unlock(&hdd_mgmt_inject.lock);
-	adapter->mon_chan_freq = 0;
-	adapter->mon_bandwidth = 0;
 	if (other_owner) {
+		adapter->mon_chan_freq = 0;
+		adapter->mon_bandwidth = 0;
 		hdd_mgmt_inject_purge_adapter_frames(adapter);
 		mutex_lock(&hdd_mgmt_inject.lock);
 		if (hdd_mgmt_inject.teardown_pending &&
@@ -1645,31 +1665,60 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 	}
 
 	/*
-	 * Close admission and purge the queue first (single global
-	 * helper and queue; monitor open reopens admission), then
-	 * cancel both works WITHOUT holding the lifecycle mutex: the
-	 * TX worker and ensure work take that mutex, so cancelling
-	 * under it would deadlock. cancel_work_sync() also waits out
-	 * a worker that rescheduled itself, and the close above
-	 * prevents any new schedule after the cancel. The stopping
-	 * adapter's channel was cleared above; admission is closed
-	 * here before any new frame can snapshot a stale channel
-	 * and queue (xmit drops on zero frequency regardless).
+	 * Admission was closed and the queue purged under the
+	 * lifecycle mutex above (single global helper and queue;
+	 * monitor open reopens admission). Cancel both works
+	 * WITHOUT holding the mutex: the TX worker and ensure work
+	 * take it, so cancelling under it would deadlock.
+	 * cancel_work_sync() also waits out a worker that
+	 * rescheduled itself, and the close above prevents any new
+	 * schedule after the cancel (stale-epoch batch frames drop
+	 * without scheduling). The stopping adapter's channel was
+	 * cleared before the close, so no new frame can snapshot a
+	 * stale channel and queue (xmit drops on zero frequency
+	 * regardless).
 	 */
-	hdd_mgmt_inject_close_and_purge(
-				HDD_MGMT_INJECT_ADMISSION_CLOSED_TEARDOWN,
-				false, false);
 	cancel_delayed_work_sync(&hdd_mgmt_inject.ensure_work);
 	cancel_work_sync(&hdd_mgmt_inject.tx_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
 	/*
-	 * Admission is closed and both works are cancelled, so a
-	 * pending ensure for any adapter is stranded: drop it
-	 * (a later frame after reopen re-records it) instead of
-	 * leaving it to fire against a closed admission.
+	 * A different adapter may have reopened admission and
+	 * become owner while the works were being cancelled
+	 * (monitor open is not serialised with this stop). Its
+	 * pending ensure is legitimate, not stranded: keep it and
+	 * reschedule the works the cancels may have dropped,
+	 * instead of killing the new owner's injection. A pending
+	 * ensure for the stopping adapter (or none) is stranded
+	 * against the closed admission: drop it; a later frame
+	 * after reopen re-records it.
 	 */
-	hdd_mgmt_inject_clear_pending_locked();
-	if (!cds_is_target_ready()) {
+	{
+		unsigned long flags;
+		bool admission_open;
+
+		spin_lock_irqsave(&hdd_mgmt_inject.queue_lock, flags);
+		admission_open = hdd_mgmt_inject.admission ==
+				 HDD_MGMT_INJECT_ADMISSION_OPEN;
+		spin_unlock_irqrestore(&hdd_mgmt_inject.queue_lock,
+				       flags);
+		/*
+		 * Frames queued by a reopening owner may have had
+		 * their TX schedule cancelled above; an empty or
+		 * stale-epoch run drops harmlessly.
+		 */
+		if (admission_open)
+			schedule_work(&hdd_mgmt_inject.tx_work);
+		if (admission_open &&
+		    hdd_mgmt_inject.pending_adapter &&
+		    hdd_mgmt_inject.pending_adapter != adapter)
+			schedule_delayed_work(
+					&hdd_mgmt_inject.ensure_work, 0);
+		else
+			hdd_mgmt_inject_clear_pending_locked();
+	}
+	if (!cds_is_target_ready() &&
+	    !(hdd_mgmt_inject.helper_vdev &&
+	      hdd_mgmt_inject.adapter != adapter)) {
 		/*
 		 * Firmware is down (SSR/unload): STOP/DELETE responses may
 		 * never arrive and recovery shutdown deletes host vdevs.
