@@ -159,6 +159,9 @@ QDF_STATUS scheduler_create_ctx(struct scheduler_ctx **sched_ctx)
 		 */
 		g_sched_ctx.queue_ctx.slot_state[i] =
 			SCHEDULER_SLOT_FREE;
+		g_sched_ctx.queue_ctx.flush_owner[i] = NULL;
+		g_sched_ctx.queue_ctx.flush_depth[i] = 0;
+		/* slot_generation deliberately not reset (monotonic). */
 	}
 	for (i = 0; i < QDF_MODULE_ID_MAX; i++)
 		g_sched_ctx.queue_ctx.scheduler_msg_qid_to_qidx[i] =
@@ -512,7 +515,26 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
 		scheduler_core_msg_free(msg);
 		scheduler_slot_active_dec(sch_ctx, i);
 
-		/* start again with highest priority queue at index 0 */
+		/*
+		 * Start again with the highest priority queue
+		 * (index 0 = SYS timer queue; registration order
+		 * in cds_api.c gives SYS > TARGET_IF > PE > SME >
+		 * OS_IF > SCAN). This strict-priority restart is
+		 * the existing ordering contract: timer expiries
+		 * (including the heartbeat probe timer) and PE
+		 * control messages are never delayed behind a
+		 * quantum of lower-queue work. A per-pass quantum
+		 * to bound SCAN/OS_IF starvation would change
+		 * that contract (a handler may post to a higher
+		 * queue expecting it to run before the next
+		 * lower-queue message), and no queue-depth /
+		 * dispatch-latency instrumentation exists yet to
+		 * prove a quantum safe or size it. Instrument
+		 * first (per-queue depth, wait and run time under
+		 * flood), then revisit; do not drive-by a quantum.
+		 * The SC-D per-queue depth caps bound how much
+		 * lower-queue work can accumulate meanwhile.
+		 */
 		i = 0;
 	}
 
@@ -597,21 +619,59 @@ void scheduler_slot_active_dec(struct scheduler_ctx *sched_ctx, int qidx)
 		wake_up_all(&sched_ctx->queue_ctx.slot_drained_wq[qidx]);
 }
 
-void scheduler_flush_single_queue(struct scheduler_ctx *sched_ctx, int qidx)
+/*
+ * Claim a slot for flushing: count in slot_active and record
+ * the flush owner, atomically under post_lock. With
+ * @check_generation, claim only if the slot generation still
+ * matches the snapshot (queues_flush): deregistration waits
+ * for slot_active == 0 before the slot can be reused and
+ * registration refuses a FREE slot with slot_active != 0, so a
+ * claimed slot cannot be re-registered under the flush.
+ */
+static bool scheduler_flush_claim(struct scheduler_ctx *sched_ctx,
+				  int qidx, bool check_generation,
+				  uint32_t generation)
+{
+	bool claimed = false;
+
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (!check_generation ||
+	    sched_ctx->queue_ctx.slot_generation[qidx] == generation) {
+		qdf_atomic_inc(&sched_ctx->queue_ctx.slot_active[qidx]);
+		if (sched_ctx->queue_ctx.flush_owner[qidx] ==
+					(void *)current)
+			sched_ctx->queue_ctx.flush_depth[qidx]++;
+		else if (!sched_ctx->queue_ctx.flush_owner[qidx]) {
+			sched_ctx->queue_ctx.flush_owner[qidx] =
+						(void *)current;
+			sched_ctx->queue_ctx.flush_depth[qidx] = 1;
+		}
+		claimed = true;
+	}
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	return claimed;
+}
+
+static void scheduler_flush_release(struct scheduler_ctx *sched_ctx,
+				    int qidx)
+{
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (sched_ctx->queue_ctx.flush_owner[qidx] == (void *)current &&
+	    sched_ctx->queue_ctx.flush_depth[qidx] &&
+	    --sched_ctx->queue_ctx.flush_depth[qidx] == 0)
+		sched_ctx->queue_ctx.flush_owner[qidx] = NULL;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+	scheduler_slot_active_dec(sched_ctx, qidx);
+}
+
+/* Flush a claimed slot; callbacks run unlocked. */
+static void scheduler_flush_claimed_queue(struct scheduler_ctx *sched_ctx,
+					 int qidx)
 {
 	struct scheduler_mq_type *mq = &sched_ctx->queue_ctx.sch_msg_q[qidx];
 	struct scheduler_msg *msg;
 	QDF_STATUS (*flush_cb)(struct scheduler_msg *);
 
-	/*
-	 * Count the whole flush in slot_active: deregistration
-	 * waits for zero before freeing the slot for reuse, so
-	 * this flush can never retire a re-registered module's
-	 * messages, and concurrent flushes of the same slot
-	 * (deregister vs disable/deinit) each retire only the
-	 * messages they dequeued. Flush callbacks run unlocked.
-	 */
-	qdf_atomic_inc(&sched_ctx->queue_ctx.slot_active[qidx]);
 	while ((msg = scheduler_mq_get(mq))) {
 		if (msg->flush_callback) {
 			sched_debug("Calling flush callback; type: %x",
@@ -626,16 +686,48 @@ void scheduler_flush_single_queue(struct scheduler_ctx *sched_ctx, int qidx)
 
 		scheduler_core_msg_free(msg);
 	}
-	scheduler_slot_active_dec(sched_ctx, qidx);
+	scheduler_flush_release(sched_ctx, qidx);
+}
+
+void scheduler_flush_single_queue(struct scheduler_ctx *sched_ctx, int qidx)
+{
+	/*
+	 * Count the whole flush in slot_active: deregistration
+	 * waits for zero before freeing the slot for reuse, so
+	 * this flush can never retire a re-registered module's
+	 * messages, and concurrent flushes of the same slot
+	 * (deregister vs disable/deinit) each retire only the
+	 * messages they dequeued. Flush callbacks run unlocked.
+	 */
+	scheduler_flush_claim(sched_ctx, qidx, false, 0);
+	scheduler_flush_claimed_queue(sched_ctx, qidx);
 }
 
 void scheduler_queues_flush(struct scheduler_ctx *sched_ctx)
 {
+	uint32_t generation[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 	int i;
 
 	sched_debug("Flushing scheduler message queues");
 
+	/*
+	 * Snapshot every slot generation first, then claim each
+	 * slot only if its generation is unchanged: a slot that
+	 * was deregistered and re-registered (new module) since
+	 * the snapshot must not have its messages retired by
+	 * this stale flush. The claim's slot_active reference
+	 * prevents reuse while the flush runs.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++)
-		scheduler_flush_single_queue(sched_ctx, i);
-}
+		generation[i] = sched_ctx->queue_ctx.slot_generation[i];
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
+	for (i = 0; i < SCHEDULER_NUMBER_OF_MSG_QUEUE; i++) {
+		if (scheduler_flush_claim(sched_ctx, i, true,
+					  generation[i]))
+			scheduler_flush_claimed_queue(sched_ctx, i);
+		else
+			sched_err("queues_flush slot %d stale, skip", i);
+	}
+}

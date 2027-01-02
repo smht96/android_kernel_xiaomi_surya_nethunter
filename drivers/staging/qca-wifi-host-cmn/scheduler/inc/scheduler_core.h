@@ -103,6 +103,15 @@ enum scheduler_slot_state {
  * @slot_active: per-slot in-progress dispatch/flush count
  * @slot_drained_wq: per-slot waitqueue for slot_active == 0;
  *	initialised once with post_lock, never destroyed
+ * @slot_generation: bumped on every register/deregister under
+ *	post_lock (monotonic across init cycles); a queues_flush
+ *	snapshots it and claims a slot only if it still matches,
+ *	so a stale flush can never retire a re-registered
+ *	module's messages
+ * @flush_owner: task currently flushing the slot (NULL if
+ *	none), with @flush_depth for nested flushes by the same
+ *	task; deregistration from the flush owner is rejected
+ *	instead of deadlocking on its own slot_active reference
  */
 struct scheduler_mq_ctx {
 	struct scheduler_mq_type sch_msg_q[SCHEDULER_NUMBER_OF_MSG_QUEUE];
@@ -112,6 +121,9 @@ struct scheduler_mq_ctx {
 	enum scheduler_slot_state slot_state[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 	qdf_atomic_t slot_active[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 	qdf_wait_queue_head_t slot_drained_wq[SCHEDULER_NUMBER_OF_MSG_QUEUE];
+	uint32_t slot_generation[SCHEDULER_NUMBER_OF_MSG_QUEUE];
+	void *flush_owner[SCHEDULER_NUMBER_OF_MSG_QUEUE];
+	uint32_t flush_depth[SCHEDULER_NUMBER_OF_MSG_QUEUE];
 };
 
 /**
@@ -324,8 +336,10 @@ void scheduler_queues_flush(struct scheduler_ctx *sched_ctx);
  * Counts in slot_active for the whole flush so deregistration
  * of the slot cannot complete (and the slot cannot be reused)
  * while flush callbacks are still retiring its messages.
- * Flush callbacks run unlocked; they must not deregister the
- * slot being flushed.
+ * Flush callbacks run unlocked; deregistering the slot being
+ * flushed from its own flush callback is detected via the
+ * per-slot flush owner and rejected (it would otherwise wait
+ * on its own slot_active reference forever).
  *
  * Return: none
  */

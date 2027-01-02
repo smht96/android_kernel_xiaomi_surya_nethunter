@@ -417,6 +417,55 @@ QDF_STATUS scheduler_disable(void)
 	return status;
 }
 
+/*
+ * Per-queue depth caps (SC-D reserve headroom). The global
+ * pool is SCHEDULER_CORE_MAX_MESSAGES (4000) shared by all six
+ * queues, so one flooding queue could previously consume the
+ * whole pool and starve SYS timer expiries (heartbeat probe
+ * timer) and PE control messages of even a dup slot. Caps by
+ * queue role, sized so the non-critical queues together can
+ * never take the reserve:
+ *   SYS (timer expiries, highest priority): uncapped -- it is
+ *     what the reserve protects; only the global pool binds.
+ *   PE (legacy control/HB, third): 3500 -- even a PE flood
+ *     leaves 500 pool slots for SYS timers.
+ *   TARGET_IF (FW events) and SME (control): 1000 each --
+ *     deep enough for event bursts, bounded against flood.
+ *   OS_IF and SCAN (lowest, deferrable): 500 each.
+ * Non-critical sum (TARGET_IF+SME+OS_IF+SCAN) = 3000, so at
+ * least 1000 pool slots always remain for SYS+PE no matter how
+ * hard the non-critical queues flood. Rejection leaves bodyptr
+ * ownership with the producer, like every post error.
+ */
+static uint32_t scheduler_queue_depth_cap(QDF_MODULE_ID qid)
+{
+	switch (qid) {
+	case QDF_MODULE_ID_SYS:
+		return SCHEDULER_CORE_MAX_MESSAGES;
+	case QDF_MODULE_ID_PE:
+		return 3500;
+	case QDF_MODULE_ID_TARGET_IF:
+	case QDF_MODULE_ID_SME:
+		return 1000;
+	default: /* OS_IF, SCAN, anything else */
+		return 500;
+	}
+}
+
+/* Depth of @qidx's list; caller holds post_lock. */
+static uint32_t scheduler_queue_depth_locked(struct scheduler_ctx *sched_ctx,
+					     uint8_t qidx)
+{
+	struct scheduler_mq_type *mq =
+		&sched_ctx->queue_ctx.sch_msg_q[qidx];
+	uint32_t depth;
+
+	qdf_spin_lock_irqsave(&mq->mq_lock);
+	depth = qdf_list_size(&mq->mq_list);
+	qdf_spin_unlock_irqrestore(&mq->mq_lock);
+	return depth;
+}
+
 QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 					  struct scheduler_msg *msg,
 					  bool is_high_priority)
@@ -508,6 +557,21 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 		status = QDF_STATUS_E_FAILURE;
 		goto post_done;
 	}
+	/*
+	 * SC-D pre-dup depth check: reject before allocating a
+	 * pool slot when this queue is already at its cap. The
+	 * authoritative recheck is at enqueue below (producers
+	 * race between here and there); this one just avoids
+	 * dup/free churn under flood.
+	 */
+	if (scheduler_queue_depth_locked(sched_ctx, qidx) >=
+	    scheduler_queue_depth_cap(que_id)) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		sched_err("Scheduler queue qid[%d] at depth cap %u",
+			  que_id, scheduler_queue_depth_cap(que_id));
+		status = QDF_STATUS_E_RESOURCES;
+		goto post_done;
+	}
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	queue_msg = scheduler_core_msg_dup(msg);
@@ -538,6 +602,20 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 		scheduler_core_msg_free(queue_msg);
 		sched_err("Cannot post message; scheduler is stopping");
 		status = QDF_STATUS_E_FAILURE;
+		goto post_done;
+	}
+	/*
+	 * SC-D authoritative depth recheck, atomic with enqueue
+	 * under post_lock (which serialises inserts): the cap is
+	 * exact, not racy, here.
+	 */
+	if (scheduler_queue_depth_locked(sched_ctx, qidx) >=
+	    scheduler_queue_depth_cap(que_id)) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		scheduler_core_msg_free(queue_msg);
+		sched_err("Scheduler queue qid[%d] at depth cap %u",
+			  que_id, scheduler_queue_depth_cap(que_id));
+		status = QDF_STATUS_E_RESOURCES;
 		goto post_done;
 	}
 	target_mq = &(sched_ctx->queue_ctx.sch_msg_q[qidx]);
@@ -615,6 +693,7 @@ QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
 	ctx->sch_msg_q[i].qid = qid;
 	ctx->scheduler_msg_process_fn[i] = callback;
 	ctx->scheduler_msg_qid_to_qidx[qid] = i;
+	ctx->slot_generation[i]++;
 	ctx->slot_state[i] = SCHEDULER_SLOT_REGISTERED;
 	sched_ctx->sch_last_qidx++;
 	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
@@ -640,10 +719,10 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 	 * A handler deregistering its own queue from the worker
 	 * thread would wait for its own slot_active reference:
 	 * detectable (current == sch_thread) and rejected.
-	 * Flush callbacks likewise must not deregister the slot
-	 * being flushed (documented contract); a re-entrant
-	 * deregister of a DRAINING slot is rejected below
-	 * because its mapping is already cleared.
+	 * Flush callbacks deregistering the slot being flushed
+	 * are detected via the per-slot flush owner and rejected
+	 * below; a re-entrant deregister of a DRAINING slot is
+	 * rejected because its mapping is already cleared.
 	 */
 	if (sched_ctx->sch_thread == current) {
 		sched_err("qid[%d] self-deregistration from callback", qid);
@@ -671,6 +750,22 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 		return QDF_STATUS_E_FAILURE;
 	}
 	/*
+	 * A flush callback deregistering the slot being flushed
+	 * would mark it DRAINING, flush nested, then wait for
+	 * slot_active == 0 -- which includes its own outer flush
+	 * reference: self-deadlock. Reject it; the module must
+	 * deregister from a non-flush context. (Deregistering a
+	 * different slot from a flush callback remains allowed.)
+	 */
+	if (ctx->flush_owner[qidx] == (void *)current) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		sched_err("qid[%d] self-deregistration from flush cb",
+			  qid);
+		scheduler_ctx_exit(sched_ctx);
+		sched_exit();
+		return QDF_STATUS_E_FAILURE;
+	}
+	/*
 	 * Clear mapping/handler/qid and mark DRAINING atomically
 	 * under post_lock: producers reject from here on, and
 	 * the worker skips the queue leaving queued messages
@@ -681,6 +776,7 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 		SCHEDULER_NUMBER_OF_MSG_QUEUE;
 	ctx->scheduler_msg_process_fn[qidx] = NULL;
 	ctx->sch_msg_q[qidx].qid = QDF_MODULE_ID_MAX;
+	ctx->slot_generation[qidx]++;
 	ctx->slot_state[qidx] = SCHEDULER_SLOT_DRAINING;
 	if (sched_ctx->sch_last_qidx)
 		sched_ctx->sch_last_qidx--;
@@ -786,7 +882,9 @@ void scheduler_clear_event_mask(uint32_t event_mask)
  * cleared so no later path can retire the body twice. See
  * the ownership contract at scheduler_msg_process_fn_t: a
  * handler that did run owns the body even on error, so this
- * is only for NULL-handler exits.
+ * is only for NULL-handler exits. Callers must not QDF_BUG
+ * on the NULL handler first: in PANIC_ON_BUG builds that
+ * panics before this clean retire can run.
  */
 static void scheduler_msg_flush_body(struct scheduler_msg *msg)
 {
@@ -853,7 +951,6 @@ QDF_STATUS scheduler_os_if_mq_handler(struct scheduler_msg *msg)
 
 	os_if_msg_handler = msg->callback;
 
-	QDF_BUG(os_if_msg_handler);
 	if (!os_if_msg_handler) {
 		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
@@ -892,7 +989,6 @@ QDF_STATUS scheduler_timer_q_mq_handler(struct scheduler_msg *msg)
 	}
 
 	timer_callback = msg->callback;
-	QDF_BUG(timer_callback);
 	if (!timer_callback) {
 		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
@@ -913,7 +1009,6 @@ QDF_STATUS scheduler_mlme_mq_handler(struct scheduler_msg *msg)
 
 	mlme_msg_handler = msg->callback;
 
-	QDF_BUG(mlme_msg_handler);
 	if (!mlme_msg_handler) {
 		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
@@ -934,7 +1029,6 @@ QDF_STATUS scheduler_scan_mq_handler(struct scheduler_msg *msg)
 
 	scan_q_msg_handler = msg->callback;
 
-	QDF_BUG(scan_q_msg_handler);
 	if (!scan_q_msg_handler) {
 		scheduler_msg_flush_body(msg);
 		return QDF_STATUS_E_FAILURE;
