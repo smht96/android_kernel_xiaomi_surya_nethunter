@@ -118,11 +118,68 @@ static void ce_restore_reserved_slot(struct CE_state *CE_state,
 		return;
 	src_ring->reserved_slot[sw_index] = 0;
 	pipe_info = (struct HIF_CE_pipe_info *)CE_state->send_context;
-	if (!pipe_info)
+	if (!pipe_info) {
+		HIF_ERROR("CE%d reserved slot %u with no pipe_info; credit lost",
+			  CE_state->id, sw_index);
 		return;
+	}
 	qdf_spin_lock_bh(&pipe_info->completion_freeq_lock);
 	hif_ce_restore_send_slot(pipe_info);
 	qdf_spin_unlock_bh(&pipe_info->completion_freeq_lock);
+}
+
+/*
+ * ce_advance_sw_index_locked() - consume descriptors up to a new
+ * HW read index without invoking send callbacks.
+ *
+ * The inline DATA_CE_UPDATE_SWINDEX fast-forward this replaces
+ * assigned sw_index directly: HW-completed but unreaped
+ * descriptors were skipped without consumption, stranding their
+ * per_transfer_context and reserved_slot flag (credit never
+ * restored; a later slot reuse then overwrote the flag, one
+ * restore for two debits), and left hw_index stale so the next
+ * ce_completed_send_next_nolock_legacy() consumed uncompleted
+ * slots. CE4 mixes unreserved fastpath descriptors with reserved
+ * HTT H2T descriptors, so the stranded flag was a real credit
+ * leak on surya.
+ *
+ * Consuming here matches ce_per_engine_servicereap() semantics
+ * for CE_HTT_H2T_MSG (callback suppressed, context dropped --
+ * buffer lifetime is owned by HTT completion, not CE reap):
+ * clear the context, restore the slot iff it was reserved, and
+ * keep hw_index == sw_index so completed-next refreshes from
+ * DDR before consuming anything further.
+ *
+ * Caller holds ce_index_lock. A new index beyond write_index
+ * (bogus HW value or reset race) is refused rather than
+ * consuming descriptors that were never submitted.
+ */
+void ce_advance_sw_index_locked(struct CE_state *CE_state,
+				unsigned int new_sw_index)
+{
+	struct CE_ring_state *src_ring = CE_state->src_ring;
+	unsigned int nentries_mask = src_ring->nentries_mask;
+	unsigned int sw_index = src_ring->sw_index;
+	unsigned int write_index = src_ring->write_index;
+
+	if (!src_ring)
+		return;
+
+	new_sw_index &= nentries_mask;
+	if (CE_RING_DELTA(nentries_mask, sw_index, new_sw_index) >
+	    CE_RING_DELTA(nentries_mask, sw_index, write_index)) {
+		HIF_ERROR("CE%d bogus HW read index %u (sw %u write %u)",
+			  CE_state->id, new_sw_index, sw_index, write_index);
+		return;
+	}
+
+	while (sw_index != new_sw_index) {
+		src_ring->per_transfer_context[sw_index] = 0;
+		ce_restore_reserved_slot(CE_state, src_ring, sw_index);
+		sw_index = CE_RING_IDX_INCR(nentries_mask, sw_index);
+	}
+	src_ring->sw_index = sw_index;
+	src_ring->hw_index = sw_index;
 }
 
 /**
@@ -181,7 +238,10 @@ int ce_send_fast(struct CE_handle *copyeng, qdf_nbuf_t msdu,
 
 	if (ok_to_send) {
 		Q_TARGET_ACCESS_BEGIN(scn);
-		DATA_CE_UPDATE_SWINDEX(src_ring->sw_index, scn, ctrl_addr);
+#ifndef DATA_CE_SW_INDEX_NO_INLINE_UPDATE
+		ce_advance_sw_index_locked(ce_state,
+			CE_SRC_RING_READ_IDX_GET_FROM_DDR(scn, ctrl_addr));
+#endif
 	}
 
 	write_index = src_ring->write_index;
@@ -677,8 +737,9 @@ ce_sendlist_send_legacy(struct CE_handle *copyeng,
 
 	if (CE_state->scn->fastpath_mode_on && CE_state->htt_tx_data &&
 	    Q_TARGET_ACCESS_BEGIN(scn) == 0) {
-		src_ring->sw_index = CE_SRC_RING_READ_IDX_GET_FROM_DDR(
-					       scn, CE_state->ctrl_addr);
+		ce_advance_sw_index_locked(CE_state,
+			CE_SRC_RING_READ_IDX_GET_FROM_DDR(
+					       scn, CE_state->ctrl_addr));
 		Q_TARGET_ACCESS_END(scn);
 	}
 
@@ -1004,7 +1065,9 @@ ce_completed_send_next_nolock_legacy(struct CE_state *CE_state,
 	unsigned int read_index;
 	struct hif_softc *scn = CE_state->scn;
 
-	if (src_ring->hw_index == sw_index) {
+	if (src_ring->hw_index == sw_index ||
+	    CE_RING_DELTA(nentries_mask, sw_index, src_ring->hw_index) >
+	    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index)) {
 		/*
 		 * The SW completion index has caught up with the cached
 		 * version of the HW completion index.
@@ -1095,7 +1158,11 @@ ce_cancel_send_next_legacy(struct CE_handle *copyeng,
 		return QDF_STATUS_E_FAILURE;
 
 	scn = CE_state->scn;
-	qdf_spin_lock(&CE_state->ce_index_lock);
+	/* lock_bh like every submitter/reap path: a plain-lock
+	 * holder in process context could be preempted by a CE
+	 * tasklet spinning on this lock, deadlocking both.
+	 */
+	qdf_spin_lock_bh(&CE_state->ce_index_lock);
 	nentries_mask = src_ring->nentries_mask;
 	sw_index = src_ring->sw_index;
 	write_index = src_ring->write_index;
@@ -1133,7 +1200,7 @@ ce_cancel_send_next_legacy(struct CE_handle *copyeng,
 	} else {
 		status = QDF_STATUS_E_FAILURE;
 	}
-	qdf_spin_unlock(&CE_state->ce_index_lock);
+	qdf_spin_unlock_bh(&CE_state->ce_index_lock);
 
 	return status;
 }

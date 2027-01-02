@@ -496,7 +496,10 @@ qdf_nbuf_t ce_batch_send(struct CE_handle *ce_tx_hdl,  qdf_nbuf_t msdu,
 	 * per-fragment queueing, breaking all-or-nothing accounting.
 	 */
 	qdf_spin_lock_bh(&ce_state->ce_index_lock);
-	DATA_CE_UPDATE_SWINDEX(src_ring->sw_index, scn, ctrl_addr);
+#ifndef DATA_CE_SW_INDEX_NO_INLINE_UPDATE
+	ce_advance_sw_index_locked(ce_state,
+		CE_SRC_RING_READ_IDX_GET_FROM_DDR(scn, ctrl_addr));
+#endif
 	sw_index = src_ring->sw_index;
 	write_index = src_ring->write_index;
 
@@ -592,11 +595,17 @@ void ce_update_tx_ring(struct CE_handle *ce_tx_hdl, uint32_t num_htt_cmpls)
 	uint32_t nentries_mask = src_ring->nentries_mask;
 	/*
 	 * Advance the s/w index:
-	 * This effectively simulates completing the CE ring descriptors
+	 * This effectively simulates completing the CE ring descriptors.
+	 * Consume each skipped descriptor under ce_index_lock so
+	 * reserved-slot accounting stays exactly-once; the unlocked
+	 * assignment this replaces raced submitters and reap and
+	 * stranded reservation flags.
 	 */
-	src_ring->sw_index =
+	qdf_spin_lock_bh(&ce_state->ce_index_lock);
+	ce_advance_sw_index_locked(ce_state,
 		CE_RING_IDX_ADD(nentries_mask, src_ring->sw_index,
-				num_htt_cmpls);
+				num_htt_cmpls));
+	qdf_spin_unlock_bh(&ce_state->ce_index_lock);
 }
 #else
 void ce_update_tx_ring(struct CE_handle *ce_tx_hdl, uint32_t num_htt_cmpls)
@@ -637,7 +646,10 @@ QDF_STATUS ce_send_single(struct CE_handle *ce_tx_hdl, qdf_nbuf_t msdu,
 
 	/* Unreserved submitter: serialise with reserved sendlist. */
 	qdf_spin_lock_bh(&ce_state->ce_index_lock);
-	DATA_CE_UPDATE_SWINDEX(src_ring->sw_index, scn, ctrl_addr);
+#ifndef DATA_CE_SW_INDEX_NO_INLINE_UPDATE
+	ce_advance_sw_index_locked(ce_state,
+		CE_SRC_RING_READ_IDX_GET_FROM_DDR(scn, ctrl_addr));
+#endif
 	sw_index = src_ring->sw_index;
 	write_index = src_ring->write_index;
 

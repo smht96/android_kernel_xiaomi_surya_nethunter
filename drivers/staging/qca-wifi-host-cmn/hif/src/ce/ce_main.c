@@ -2373,11 +2373,20 @@ static int hif_completion_thread_startup(struct HIF_CE_state *hif_state)
 			/* pipe used to send to target */
 			HIF_DBG("%s: pipe_num:%d pipe_info:0x%pK",
 					 __func__, pipe_num, pipe_info);
+			/*
+			 * Create the completion lock and reset the
+			 * budget before registering the send callback:
+			 * a completion delivered in between would
+			 * otherwise restore a slot under an
+			 * uninitialised lock.
+			 */
+			qdf_spinlock_create(
+				&pipe_info->completion_freeq_lock);
+			pipe_info->num_sends_allowed = attr.src_nentries - 1;
+			pipe_info->max_sends_allowed = attr.src_nentries - 1;
 			ce_send_cb_register(pipe_info->ce_hdl,
 					    hif_pci_ce_send_done, pipe_info,
 					    attr.flags & CE_ATTR_DISABLE_INTR);
-			pipe_info->num_sends_allowed = attr.src_nentries - 1;
-			pipe_info->max_sends_allowed = attr.src_nentries - 1;
 		}
 		if (attr.dest_nentries) {
 			/* pipe used to receive from target */
@@ -2385,9 +2394,6 @@ static int hif_completion_thread_startup(struct HIF_CE_state *hif_state)
 					    hif_pci_ce_recv_data, pipe_info,
 					    attr.flags & CE_ATTR_DISABLE_INTR);
 		}
-
-		if (attr.src_nentries)
-			qdf_spinlock_create(&pipe_info->completion_freeq_lock);
 
 		qdf_mem_copy(&pipe_info->pipe_callbacks, hif_msg_callbacks,
 					sizeof(pipe_info->pipe_callbacks));
@@ -2730,7 +2736,11 @@ static void hif_send_buffer_cleanup_on_pipe(struct HIF_CE_pipe_info *pipe_info)
 			 * which they are queued in.
 			 */
 			if (id == scn->htc_htt_tx_endpoint)
-				return;
+				/* Skip only this buffer; returning here
+				 * abandoned cancel of every remaining
+				 * descriptor on the pipe.
+				 */
+				continue;
 			/* Indicate the completion to higher
 			 * layer to free the buffer
 			 */

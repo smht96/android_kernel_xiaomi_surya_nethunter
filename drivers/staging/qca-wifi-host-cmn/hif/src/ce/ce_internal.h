@@ -527,6 +527,15 @@ struct ce_sendlist_s {
 	} item[CE_SENDLIST_ITEMS_MAX];
 };
 
+/*
+ * Advance src-ring sw_index to @new_sw_index consuming every
+ * skipped descriptor exactly once (context cleared, reserved
+ * slot restored iff flagged). Caller holds ce_index_lock.
+ * Defined in ce_service_legacy.c; SRNG rings do not use it.
+ */
+void ce_advance_sw_index_locked(struct CE_state *CE_state,
+				unsigned int new_sw_index);
+
 bool hif_ce_service_should_yield(struct hif_softc *scn, struct CE_state
 				 *ce_state);
 
