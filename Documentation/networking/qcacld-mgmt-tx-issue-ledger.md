@@ -1020,3 +1020,98 @@ nothing build/runtime validated.
   duplicate/late completion, H13 helper-create rollback, M11 HTC
   flush/cancel remain unresolved; quarantine preserved; injection
   NOT READY.
+
+## Fix round 3 (helper/HDD/PMO/WMA), 2027-01-02
+
+Base local `5c1a37de1` / remote
+`b3ce4cd1e86bfba3db24a8031ba67cffb92163e1` on
+`qcacld-hidden-sta-hardening-2`, verified clean and remote head
+re-verified via GitHub connector before work. Primary branch
+untouched, quarantine preserved. No build, flash, install,
+device test or management TX; fixed-source at best, nothing
+build/runtime validated.
+
+- C-1/C-3/S-2/S-5 HDD fixed-source (7045c21de→4f1fd732):
+  channel_changed stranded pending_dev (adapter/freq nulled,
+  dev reference leaked); now clear_pending helper. mon_chan_freq/
+  mon_bandwidth cleared in teardown (after admission close) and
+  in admission_open(adapter) before reopening, so reopen cannot
+  admit TX on a stale channel; a new channel set must confirm.
+  S-2: helper creation and TX-worker submission refused unless
+  wlan_reg_get_channel_state_for_freq() == CHANNEL_STATE_ENABLE;
+  passive/DFS/disabled/invalid monitor channels keep RX but the
+  transmitting helper (no CAC/radar/passive association) is not
+  created, and an existing helper is destroyed if regulatory
+  state turns non-ENABLE. S-5: monitor netdev had no
+  ndo_set_mac_address (generic eth_mac_addr fallback); now
+  hdd_set_mac_address, which tears down a deferred/stranded
+  helper before changing the monitor MAC it was derived from.
+- S-3 PMO fixed-source (37d7c7d7a→1c8926dae): resume DTIM loop
+  lacked the helper skip suspend already had; mirrored, including
+  pmo_configure_vdev_resume_params.
+- S-7/S-9/S-6(WMA) fixed-source (1df17f054→344c9ae75):
+  wma_create_peer late NULL vdev MAC (and IBSS key alloc failure)
+  returned error with FW/CDP/objmgr peer created and peer_count
+  incremented; now wma_remove_peer unwinds all three plus the
+  count, and the dead key_info allocation is freed.
+  Global-monitor vdev detach sent DOWN to any vdev; helper (STA
+  in global monitor mode) and NULL vdev now skipped.
+  wma_send_vdev_del_resp post failure synthesized an error
+  callback helper-scoped (sme_callback_ctx is set only by helper
+  delete; generic deletes unchanged).
+- C-2/C-4/S-6(SME/CSR/LIM) fixed-source (9741548cf→f1b8767ce,
+  style 5eb4771c7→10b4bd64a): delete-post failure and
+  synthesized-error completion now clean the CSR session under
+  the SME global lock (idempotent; no-op when
+  csr_process_vdev_del_rsp already ran) before obj_delete, so
+  the session cannot wedge later creates. C-2 deferred reap:
+  waiter timeout transfers its extra reference + obj_delete duty
+  to a deferred owner under sme_helper_del_lock; the late
+  matching-generation callback schedules a work that claims the
+  pointer exactly once, cleans CSR session, obj-deletes and
+  releases the reference in process context. Quarantine clear
+  (SSR/module stop) claims the pointer, cancel_work_sync waits
+  out a running reaper, and releases only the reference --
+  generic shutdown owns logical deletion, so no double
+  obj_delete. Timeout/response race settles as completed;
+  superseded releases only. Pending/quarantine still block
+  recreation until late response or clear. Residual: if the
+  response never arrives and no SSR/module-stop clear runs, the
+  object stays quarantined by design (not leaked past clear).
+  S-6 synthesis also at LIM NULL WMA context (param freed),
+  sme_process_msg global-lock acquire failure and SME-not-start
+  (lock released first), and csr_process_vdev_del_rsp lock
+  release failure (session already cleaned; helper callback
+  takes no SME lock, only records/completes/schedules reaper).
+- S-1/S-2/MLME races fixed-source (805dada47→2cb166f17):
+  helper START bypassed LIM pre-vdev-start, leaving chan_id,
+  maxregpower and preferred streams zero. vdev_mgr start param
+  update now populates them helper-scoped from the same sources
+  LIM uses (wlan_reg_freq_to_chan,
+  wlan_reg_get_channel_reg_power_for_freq, create-time NSS
+  mapped 2->2 chains else 1) and allow_ht for the HT20 phymode;
+  regdomain already came from wlan_reg_get_dfs_region.
+  maxpower/minpower/antennamax/reg_class_id have no setter
+  anywhere in the tree (zero for every vdev) and were not
+  fabricated. Same site refuses START on non-ENABLE regulatory
+  state as the last gate before FW. Races: mgmt_tx_helper_ready
+  bool under helper lock, set only by mark_ready, cleared by
+  close_admission/mark_stopped/start_and_wait; tx_begin and
+  is_ready check ready+closing+state under the lock (state was
+  checked unlocked, racing generic DOWN). mark_ready/
+  mark_stopped signal events under the lock and stop_and_wait
+  resets stopped under the lock, closing lost-wakeup/stale-ready
+  windows against start/stop resets.
+- Multi-monitor global wedge disproven, no guard added: global
+  monitor mode opens exactly one monitor adapter and
+  add_virtual_intf rejects concurrency in that mode; pktcapture
+  monitor add explicitly rejects an existing monitor
+  ("only one is possible"). The single global helper/queue/
+  admission therefore has exactly one possible owner adapter.
+- Validation: git diff --check clean per commit; checkpatch
+  per commit 0 errors (two warnings in SME/MLME commits fixed
+  in 5eb4771c7; final diffs 0/0). Targeted lock/ownership/
+  caller tracing per item. No build/flash/install/device/TX.
+  C2 DMA quiescence, H9 duplicate/late completion, H13
+  helper-create rollback, M11 HTC flush/cancel remain
+  unresolved; quarantine preserved; injection NOT READY.
