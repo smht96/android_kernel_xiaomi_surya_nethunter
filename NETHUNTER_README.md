@@ -48,6 +48,51 @@ flash this branch expecting working injection, and do not treat a
 successful build as validation. Monitor-mode RX and the rest of the
 NetHunter feature set are unaffected by this status.
 
+## USB WiFi adapter (RTL8188EUS, e.g. TP-Link TL-WN722N v2/v3)
+
+`CONFIG_RTL8188EU=y` is **built in**, not a module: there is no
+`8188eu.ko` to `insmod`, `lsmod` is empty (this kernel has zero
+`=m` symbols), and an app that detects drivers by looking for a
+module file or `lsmod` entry will wrongly report "No driver in
+Android". The driver registers at boot (`module_init` ->
+`usb_register`, driver name `8188eu`) and claims USB ID
+`2357:010c` (TL-WN722N v2/v3/v4) directly; that ID is already
+the WLAN personality, so no CD-ROM mode switch is needed for it.
+Firmware is embedded in the driver (header arrays), not loaded
+from a file; optional PHY parameter files under `/lib/firmware/`
+fall back to embedded tables when absent. On plug-in it should
+create a `wlan<N>` interface (usually `wlan1`).
+
+Exact device checks (root shell) to tell an app false-negative
+from a real probe/enumeration failure:
+
+```sh
+uname -r
+zcat /proc/config.gz | grep -E 'CONFIG_RTL8188EU|CONFIG_USB_DWC3_DUAL_ROLE'
+ls -l /sys/bus/usb/drivers/8188eu/
+for d in /sys/bus/usb/devices/*/; do
+  echo "$d $(cat $d/idVendor 2>/dev/null):$(cat $d/idProduct 2>/dev/null)"
+done
+dmesg | grep -iE '8188eu|rtw|2357|new high-speed|new full-speed'
+ip link; iw dev
+ls -l /sys/class/net/*/device/driver
+```
+
+- `wlan1` present (and/or the `8188eu` driver dir lists the
+  device): the driver works; the app message is a detection
+  false-negative for a built-in driver. Use it directly, e.g.
+  `ip link set wlan1 down; iw dev wlan1 set type monitor;
+  ip link set wlan1 up`.
+- `2357:010c` enumerates but no `wlan<N>` and no driver symlink:
+  real probe failure -- capture the `dmesg` lines above.
+- Nothing enumerates at all: OTG/host problem, not the driver.
+  Use a known-good OTG adapter, try a powered hub (the phone
+  must supply VBUS; DWC3 is dual-role), and check `dmesg` for
+  any USB attach event. A different ID with a mass-storage
+  interface class (`bInterfaceClass=08` in
+  `/sys/bus/usb/devices/*:*/bInterfaceClass`) is a CD-ROM
+  personality needing a mode switch; `2357:010c` is not.
+
 ## Build
 
 ```sh

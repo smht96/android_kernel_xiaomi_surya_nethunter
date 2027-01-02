@@ -1318,3 +1318,145 @@ C2/H9/H13/M11 remain unresolved (see table).
       helper delete timeout/reaper, scheduler flood behaviour).
       C2/H9/H13/M11 dispositions re-read before any TX test.
       Injection remains NOT READY until those pass.
+
+## Fix round 6 (cycle-3 re-audit), 2027-01-02
+
+Confirmed cycle-3 findings H-A/H-B, M-A..M-F, HDD debt, HIF
+zero-len, build/CI items, plus a TL-WN722N v2/v3 (RTL8188EUS,
+2357:010c) audit. No build/flash/install/device/TX; primary
+branch untouched; quarantine preserved. Snapshot-pushed except
+`.github/workflows/build.yml` (connector 403, local-only).
+Current HEAD is NOT build-validated; injection NOT READY;
+C2/H9/H13/M11 remain unresolved (see table).
+
+- H-A scheduler flush owner fixed-source: per-slot flush-owner
+  SET (8 claimants, per-task depth) replaces the single
+  first-flusher owner; every concurrent claimant is recorded
+  and deregistration by any of them is rejected. A ninth
+  distinct flusher waits for an owner slot (generation
+  re-checked after the wait) instead of flushing unrecorded.
+- M-A SC-D SYS reserve fixed-source: per-queue caps alone let
+  PE+others fill the 4000 pool. Non-SYS posts are now rejected
+  once total dup-pool occupancy (queued + in-flight dups, the
+  exact counter the 4000 cap binds) reaches 4000-256; the last
+  256 slots (6.4%, far beyond concurrent SYS timer expiries)
+  are SYS-only. Checked pre-dup and authoritatively at enqueue.
+- H-B mac_changed wrong site fixed-source: `__hdd_stop` again
+  calls teardown, now owner-aware (stopping adapter's channel
+  always cleared, only its frames purged and a stranded retry
+  rescheduled when another adapter owns the helper; the other
+  owner's helper/admission/works untouched), and
+  `__hdd_set_mac_address` calls the owner-only mac_changed
+  instead of unconditional teardown.
+- M-E tx_work regulatory destroy now requires helper owner ==
+  frame adapter (same-frequency frame from another adapter no
+  longer destroys the owner's helper). HDD quarantine debt:
+  ensure work settles the debt before locking and on every
+  exit; ensure-helper returns E_BUSY while a debt is unsettled
+  instead of racing the sleeping clear; teardown settles too.
+- M-B cfg80211 suspend/resume PM symmetry fixed-source:
+  duplicate suspend returns before the runtime-PM get (the
+  idempotent inner success previously leaked a second get);
+  a held-reference flag pairs exactly one put in resume,
+  driver-disabled resume, and shutdown; duplicate/unsolicited
+  resume neither re-runs nor puts; suspend success without
+  suspending (driver not enabled) puts immediately.
+- M-C SME deferred table full fixed-source: overflow list with
+  a node preallocated before the delete wait, settleable by
+  the late callback (generation-marked reap) or quarantine
+  clear (claimed + reference released), instead of an unowned
+  retained object. Create-quarantine is set under
+  sme_helper_del_lock atomically with pending clear on the
+  delete-post-failure and overflow-alloc-failure paths.
+- M-D HTC malformed drop fixed-source: runtime-PM put for
+  every non-AUTO_PM packet (AUTO_PM never took a get), and
+  put+completion run without LOCK_HTC_TX in the async_update
+  case (lock dropped and retaken; packet detached, credits
+  reclaimed, TxProcessCount still excludes a second drainer).
+  hif_send_head (CE) skips zero-length fragments without a
+  sendlist slot/sends debit and bounds the fragment walk.
+- M-F HB activation failure fixed-source: the per-session
+  activation-failure path now rearms the shared probe timer
+  for other sessions (clearing their flags if that activation
+  also fails) instead of stranding them.
+- Build fixed-source: build.sh refuses a dirty tree
+  (ALLOW_DIRTY=1 override), verifies the three submodules at
+  recorded gitlink SHAs and clean, packages an exact zip
+  allowlist (entries asserted equal), and pins every LLVM
+  binutil to 23.1.8. CI local-only: build uses resolved
+  clang-23/ld.lld-23/llvm-*-23 (asserted under
+  /usr/lib/llvm-23/bin, binutils 23.1.8), submodule SHA/clean
+  checks, exact zip allowlist, build log tee'd and uploaded
+  as an artifact even on failure.
+- RTL8188EUS / TL-WN722N v2/v3 audit (no defect found, no
+  source change): CONFIG_RTL8188EU=y in defconfig and in the
+  stale generated out/.config (2027-01-01, zero =m); ID
+  2357:010c in rtw_usb_id_tbl under CONFIG_RTL8188E (Makefile
+  -D, USB HCI); module_init -> usb_register built-in, driver
+  name 8188eu, probe rtw_drv_init; renamed rtw8188eu_*
+  symbols present in stale System.map with rtw_usb_probe /
+  rtl8188eu_hal_init / rtw_drv_entry; firmware embedded
+  (array_mp_8188e_*_nic), PHY-para files under /lib/firmware/
+  optional with HWImg fallback; USB/OTG/DWC3 dual-role/
+  CFG80211 all =y, staging R8188EU off, rtl8xxxu does not
+  claim 010c; 2357:010c is the WLAN personality (no CD-ROM
+  switch; BLK_DEV_SR off is irrelevant to it). "No driver in
+  Android" is consistent with an app detecting modules
+  (lsmod/.ko) on a zero-module built-in kernel. Exact device
+  checks are documented in NETHUNTER_README.md (config.gz,
+  /sys/bus/usb/drivers/8188eu, enumeration, dmesg, iw dev);
+  distinguishing app false-negative vs probe failure vs OTG
+  non-enumeration needs those outputs from the device.
+- Validation: git diff --check clean per commit; checkpatch
+  0 errors/0 warnings per commit (CHECKs match file
+  conventions: uint32_t in qcacld/qca files); bash -n
+  build.sh; workflow YAML parsed; submodule SHAs and LLVM
+  binutil versions verified read-only on this host. No
+  build/flash/install/device/TX run.
+
+### Build-readiness checklist (cycle-3, next authorised build)
+
+- [ ] Manual git step first (snapshot cannot delete):
+      `git rm --cached AnyKernel3/dtb.img AnyKernel3/dtbo.img`
+      and commit, so packaged images stop dirtying the tree
+      (they are already gitignored); until then build.sh's
+      dirty-tree check will refuse a rebuild after packaging
+      unless they are restored or ALLOW_DIRTY=1.
+- [ ] Push `.github/workflows/build.yml` manually (connector
+      403; round-4/5/6 CI commits are local-only), or build
+      locally with `bash build.sh` on a clean tree.
+- [ ] Clean `out/` before configuring (`rm -rf out` or fresh
+      O= dir): the current out/ is stale from 2027-01-01 and
+      must not be mistaken for this HEAD's config/System.map.
+- [ ] Confirm branch/HEAD, primary
+      `qcacld-hidden-sta-implementation` untouched, submodules
+      at recorded SHAs and clean (build.sh/CI now assert).
+- [ ] Toolchain/dirty checks pass: clean tree, clang/LLD and
+      all LLVM binutils exactly 23.1.8, resolved clang-23 /
+      ld.lld-23 (no unversioned fallback).
+- [ ] `nethunter_surya_defconfig`; config invariants pass
+      (CI Verify config = build.sh list, zero =m).
+- [ ] First compile of round-3/5/6 source: watch the renamed
+      ready flag, `csr_cleanup_owed`, scheduler owner set,
+      SME overflow list, HB helpers, suspend PM flag.
+- [ ] Build log captured: local `bash build.sh 2>&1 | tee
+      build.log` (or CI build-log artifact); keep with zip.
+- [ ] Image.gz/dtb.img/dtbo.img sha256 recorded and matching
+      zip entries; zip entries exactly the allowlist; kernel
+      string 4.14.357-Nethunter.
+- [ ] Named System.map symbols present: hdd_mon_mgmt_inject_xmit,
+      hdd_mon_mgmt_inject_teardown,
+      sme_vdev_create_mgmt_tx_helper,
+      sme_vdev_delete_mgmt_tx_helper,
+      wlan_mgmt_txrx_helper_mgmt_frame_tx, rtw_usb_probe,
+      rtl8188eu_hal_init, rtw8188eu_sec_write_cam,
+      rtw8188eu_regd_init.
+- [ ] Record build result in this ledger as build-validated
+      for that exact HEAD only; do not carry the claim forward.
+- [ ] Only after a clean build: separate authorisation for
+      flash, then device tests (FW completion, monitor RX,
+      channel change incl. set-then-up, SSR, helper delete
+      timeout/reaper/overflow, scheduler flood, TL-WN722N
+      enumeration/probe per README checks). C2/H9/H13/M11
+      dispositions re-read before any TX test. Injection
+      remains NOT READY until those pass.
