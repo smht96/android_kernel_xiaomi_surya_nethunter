@@ -1188,3 +1188,133 @@ C2/H9/H13/M11 remain unresolved; injection NOT READY.
       then device tests (FW completion emission, monitor RX
       non-interference, channel change, SSR). C2/H9/H13/M11
       dispositions re-read before any TX test.
+
+## Fix round 5 (cycle-2 re-audit), 2027-01-02
+
+Re-audit findings C1-C5, S1/S2/S4/S5/S6, F1-F6, SC-C/SC-D plus
+build/CI/README items. No build/flash/install/device/TX; primary
+branch untouched; quarantine preserved. Snapshot-pushed except
+`.github/workflows/build.yml` (connector 403, local-only commit
+`9a110d06b`; remote does not contain the CI changes until a manual
+push). Current HEAD is NOT build-validated; injection NOT READY;
+C2/H9/H13/M11 remain unresolved (see table).
+
+- C1 duplicate member fixed-source (`85e37eb3d`->`4d4e7b6d`):
+  `struct vdev_mlme_obj` had both `qdf_event_t
+  mgmt_tx_helper_ready` and `bool mgmt_tx_helper_ready` (compile
+  error). Bool renamed `mgmt_tx_helper_ready_flag` at all sites;
+  event sites unchanged. Earlier round-3 wording "mgmt_tx_helper_
+  ready bool" refers to this flag.
+- C2/C3/C4 deferred reaper fixed-source (`3078c5124`->`a5f1f408`):
+  supersedes the round-3 single-pointer description above. The
+  delete callback now carries `csr_cleanup_owed` (true only for
+  synthesized callbacks that bypassed `csr_process_vdev_del_rsp`,
+  which cleans the session before invoking the callback; its
+  lock-release-failure synthesis passes false). Waiter and reaper
+  clean the CSR session only when owed, so a reused session slot
+  is never cleaned by a stale owner. Deferred deletion is a
+  bounded 4-slot table tagged by delete generation: the callback
+  marks only its generation's slot reap-ready, the reaper claims
+  only reap-ready slots (a stale schedule cannot claim a newer
+  delete), and a second timeout queues instead of overwriting
+  (leaking) the earlier object; table-full retains the object
+  quarantined rather than overwriting.
+- C5/S4/S5/S6 HDD fixed-source (`ed526dc1f`->`e43dba81`):
+  admission_open no longer clears the monitor channel (round-3
+  wording superseded: teardown clears the stale channel, and a
+  channel preset while down -- set-then-up -- must survive open);
+  it clears shutdown/SSR-closed state. MAC-change teardown is
+  owner-only (`hdd_mon_mgmt_inject_mac_changed`): an unrelated
+  monitor adapter's MAC change no longer destroys the global
+  helper. Regulatory refusal in tx_work now schedules helper
+  destroy via ensure work (previously frames dropped but a helper
+  started on a now-passive/DFS frequency lingered).
+  Quarantine clear (sleeping cancel_work_sync) no longer runs
+  under the HDD lifecycle mutex: invalidate records a debt,
+  callers settle it after unlocking (fail-closed meanwhile).
+- S1/S2 HTC/WMI fixed-source (`337e1a836`->`091254e3`): malformed
+  HTC packets (no netbuf / no fragment vaddr) are dropped with an
+  error completion and exactly-once credit reclaim instead of
+  head-requeue wedge + per-retry credit leak; map-failure requeue
+  now reclaims the whole batch's credits like hif_send failure.
+  WMI orphan TX completion no longer scans for a sole owner to
+  decrement pending_cmds (unsynchronised against detach freeing
+  the handles); counter drift until detach is accepted instead.
+- F1/F2/F6/SC-C/SC-D scheduler fixed-source
+  (`ef3f89b28`->`8b66a974`): per-slot flush owner/depth --
+  deregistering the slot being flushed from its flush callback is
+  rejected instead of self-deadlocking on slot_active. Per-slot
+  generation (bumped on register/deregister, monotonic across
+  init cycles): queues_flush snapshots generations and claims a
+  slot only on match, so a stale flush cannot retire a
+  re-registered module's messages. Four QDF_BUG(callback) sites
+  before clean flush-retire removed (PANIC_ON_BUG builds panicked
+  before retiring). SC-D reserve headroom: per-queue depth caps
+  checked pre-dup and authoritatively at enqueue -- SYS uncapped
+  (global 4000), PE 3500, TARGET_IF/SME 1000 each, OS_IF/SCAN 500
+  each; non-critical sum 3000 leaves >=1000 pool slots for SYS
+  timer/HB + PE under any non-critical flood. SC-C starvation:
+  strict-priority restart retained deliberately; a per-pass
+  quantum would change the timer/PE ordering contract and no
+  depth/latency instrumentation exists to prove one safe --
+  instrument first, documented at the worker loop, no drive-by.
+- F3/F4/F5 HB/suspend fixed-source (`73a9c817b`->`19b5a5f6`):
+  duplicate HB trigger re-triggers when the probe window is past
+  deadline + one full timeout (shared timer lost); timer
+  activation/rearm failure clears HB flags instead of wedging;
+  per-session cleanup re-arms the shared probe timer for other
+  sessions' open windows. Session generation is now a
+  process-global monotonic atomic (per-slot counter reset on
+  session-array realloc/MAC re-init). cfg80211 suspend is
+  idempotent when already suspended (re-running it resumed the
+  scheduler worker under a suspended wiphy).
+- Build/README fixed-source (`ff49c425e`->`f10a912e`): mgmt_txrx
+  sign-compare cast at the action-frame length check. build.sh:
+  LLD version pinned like clang, no unversioned fallback, LLVM
+  binutils pinned to clang's directory, cross-gcc/unzip checked
+  up front, zip-exists check before the build, freshness by
+  sha256 of outputs vs zip entries (not mtime), config invariants
+  aligned with CI (LOCALVERSION_AUTO, 4.14.357). README: injection
+  NOT READY status with C2/H9/H13/M11 named, manual build uses
+  clang-23/ld.lld-23 + llvm-23 PATH, full host-tool list,
+  toolchain point-release procedure.
+- CI local-only (`9a110d06b`, not pushed, connector 403):
+  persist-credentials false, unzip/python3 installed and asserted
+  before the build, ccache key on defconfig+workflow hash (SHA
+  key could never exact-hit), release job only on actual v* tag
+  push (manual dispatch from a tag = artifact only), toolchain
+  point-release procedure comment.
+- Validation: `git diff --check` clean per commit; checkpatch
+  0 errors/0 warnings per commit after fixes (CHECKs match file
+  conventions); `bash -n build.sh`; workflow YAML parsed. No
+  build/flash/install/device/TX run.
+
+### Build-readiness checklist (expanded, next authorised build)
+
+- [ ] Push `.github/workflows/build.yml` manually (connector 403,
+      local commit `9a110d06b` plus round-4 CI), or build locally
+      with `bash build.sh`.
+- [ ] Confirm branch/HEAD and that primary
+      `qcacld-hidden-sta-implementation` is untouched; confirm
+      submodules at recorded SHAs (rtl8812au, rtl88x2bu, mt76);
+      kali builder not required.
+- [ ] clang/LLD exactly 23.1.8 (both asserted); LLVM binutils
+      from the same llvm-23 directory; cross gcc present.
+- [ ] `nethunter_surya_defconfig`; config invariants pass (CI
+      Verify config list = build.sh list, incl. LOCALVERSION_AUTO
+      unset, 4.14.357, zero =m, monitor-mode flag).
+- [ ] First compile of round-3/5 source: watch specifically for
+      the renamed ready flag, callback signature change
+      (`csr_cleanup_owed`), scheduler slot fields, HB helpers --
+      none of this has been compiled yet.
+- [ ] Image.gz/dtb.img/dtbo.img sha256 recorded and matching zip
+      entries; zip contents asserted; kernel string
+      4.14.357-Nethunter; helper/inject symbols in System.map.
+- [ ] Record build result in this ledger as build-validated for
+      that exact HEAD only; do not carry the claim forward.
+- [ ] Only after a clean build: separate authorisation for flash,
+      then device tests (FW completion emission, monitor RX
+      non-interference, channel change incl. set-then-up, SSR,
+      helper delete timeout/reaper, scheduler flood behaviour).
+      C2/H9/H13/M11 dispositions re-read before any TX test.
+      Injection remains NOT READY until those pass.
