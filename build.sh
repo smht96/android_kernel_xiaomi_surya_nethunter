@@ -19,6 +19,24 @@ if [ "$#" -ne 0 ]; then
 	exit 1
 fi
 
+# Refuse a dirty tree: the zip name carries HEAD's SHA, so
+# uncommitted changes would ship under a commit that does not
+# contain them. AnyKernel3 boot images and out/ are gitignored
+# build outputs and do not count. ALLOW_DIRTY=1 overrides for
+# local test builds (the zip name then lies; do not release it).
+if [ "${ALLOW_DIRTY:-0}" != "1" ]; then
+	command -v git >/dev/null || {
+		echo "error: git not found (needed for dirty-tree check)" >&2
+		exit 1
+	}
+	dirty="$(git status --porcelain --untracked-files=normal)"
+	if [ -n "$dirty" ]; then
+		echo "error: dirty working tree; commit/stash or ALLOW_DIRTY=1:" >&2
+		echo "$dirty" >&2
+		exit 1
+	fi
+fi
+
 DEFCONFIG="nethunter_surya_defconfig"
 # Pinned toolchain: clang/LLD 23.1.8 (apt.llvm.org), matching CI and
 # the boot-tested build. Other versions are refused unless explicitly
@@ -67,6 +85,22 @@ LLVM_NM="$(llvm_tool llvm-nm)"
 LLVM_OBJCOPY="$(llvm_tool llvm-objcopy)"
 LLVM_OBJDUMP="$(llvm_tool llvm-objdump)"
 LLVM_STRIP="$(llvm_tool llvm-strip)"
+# Every LLVM binutil must be the pinned 23.1.8 too, not just
+# clang/LLD: a stray llvm-objcopy from another major version
+# in clang's directory or PATH would silently change the
+# packaged images. --version prints "LLVM version 23.1.8"
+# (possibly distro-prefixed).
+for tool in "$LLVM_AS" "$LLVM_AR" "$LLVM_NM" "$LLVM_OBJCOPY" \
+	    "$LLVM_OBJDUMP" "$LLVM_STRIP"; do
+	"$tool" --version | head -2 | grep -q "LLVM version 23\.1\.8" || {
+		if [ "${ALLOW_TOOLCHAIN_MISMATCH:-0}" != "1" ]; then
+			echo "error: $tool is not LLVM 23.1.8:" >&2
+			"$tool" --version | head -2 >&2
+			exit 1
+		fi
+		echo "warning: $tool is not LLVM 23.1.8 (untested)" >&2
+	}
+done
 export PATH="$LLVM_BIN:$PATH"
 
 # Fail before the long build if the output zip already exists
@@ -90,6 +124,25 @@ for k in drivers/net/wireless/realtek/rtl8812au/Kconfig \
 		echo "  drivers/net/wireless/mediatek/mt76" >&2
 		exit 1
 	}
+done
+# Submodules must be at the exact SHAs recorded in HEAD's
+# gitlinks and clean inside: a drifted submodule changes the
+# built drivers while the zip still claims HEAD's SHA.
+for sub in drivers/net/wireless/realtek/rtl8812au \
+	   drivers/net/wireless/realtek/rtl88x2bu \
+	   drivers/net/wireless/mediatek/mt76; do
+	recorded="$(git ls-tree HEAD "$sub" | awk '{print $3}')"
+	actual="$(git -C "$sub" rev-parse HEAD 2>/dev/null || echo none)"
+	if [ -z "$recorded" ] || [ "$actual" != "$recorded" ]; then
+		echo "error: submodule $sub at $actual, recorded $recorded" >&2
+		echo "Run: git submodule update --init --depth=1 $sub" >&2
+		exit 1
+	fi
+	if [ -n "$(git -C "$sub" status --porcelain)" ]; then
+		echo "error: submodule $sub is dirty" >&2
+		exit 1
+	fi
+	echo "submodule $sub @ $actual"
 done
 [ -f "AnyKernel3/anykernel.sh" ] || {
 	echo "error: in-tree AnyKernel3/ not found; refusing to clone one" >&2
@@ -157,8 +210,35 @@ for img in Image.gz dtb.img dtbo.img; do
 	echo "$img sha256 ${img_sha[$img]}"
 done
 
-(cd AnyKernel3 && zip -r9 "../$ZIP" . -x '*.git*')
+# Package an explicit allowlist only (tracked AnyKernel3 files
+# plus the three fresh boot images): zipping the whole
+# directory would sweep in stray local files (old images,
+# editor backups, .git) under a release name.
+ZIP_FILES=(
+	Image.gz dtb.img dtbo.img
+	anykernel.sh banner LICENSE
+	META-INF/com/google/android/update-binary
+	META-INF/com/google/android/updater-script
+	tools/ak3-core.sh tools/busybox tools/fec tools/httools_static
+	tools/lptools_static tools/magiskboot tools/magiskpolicy
+	tools/snapshotupdater_static
+)
+for f in "${ZIP_FILES[@]}"; do
+	[ -f "AnyKernel3/$f" ] || {
+		echo "error: AnyKernel3/$f missing; refusing to package" >&2
+		exit 1
+	}
+done
+(cd AnyKernel3 && zip -9 "../$ZIP" "${ZIP_FILES[@]}")
 unzip -t "$ZIP" >/dev/null
+# The zip must contain exactly the allowlist, nothing else.
+zip_entries="$(unzip -Z1 "$ZIP" | sort)"
+want_entries="$(printf '%s\n' "${ZIP_FILES[@]}" | sort)"
+if [ "$zip_entries" != "$want_entries" ]; then
+	echo "error: zip entries differ from allowlist:" >&2
+	diff <(echo "$want_entries") <(echo "$zip_entries") >&2 || true
+	exit 1
+fi
 for img in Image.gz dtb.img dtbo.img; do
 	zip_sha="$(unzip -p "$ZIP" "$img" | sha256sum | cut -d' ' -f1)"
 	[ "$zip_sha" = "${img_sha[$img]}" ] || {
