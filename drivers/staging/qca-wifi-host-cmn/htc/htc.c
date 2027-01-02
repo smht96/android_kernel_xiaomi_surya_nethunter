@@ -758,6 +758,27 @@ static void reset_endpoint_states(HTC_TARGET *target)
 		pEndpoint->target = target;
 		pEndpoint->TxCreditFlowEnabled = (bool)htc_credit_flow;
 		qdf_atomic_init(&pEndpoint->TxProcessCount);
+		/*
+		 * Reset per-incarnation TX accounting explicitly.
+		 * ul_outstanding_cnt must not survive into the next
+		 * incarnation (poll-timer gate would arm for sends
+		 * that no longer exist). TxCredits/TxCreditSize/
+		 * TxCreditsPerMaxMsg are reassigned wholesale at
+		 * service connect (htc_connect_service), so zeroing
+		 * them here only prevents spending stale credits
+		 * before that assignment; flushed packets' credits
+		 * are not restored anywhere (FW credit reports and
+		 * reconnect allocation own the balance). SeqNo is
+		 * debug-only (htc_internal.h), reset for a clean
+		 * trace. Queues are re-initialised above as before;
+		 * callers must flush first or queued packets are
+		 * orphaned (existing contract, M11 residual).
+		 */
+		pEndpoint->ul_outstanding_cnt = 0;
+		pEndpoint->TxCredits = 0;
+		pEndpoint->TxCreditSize = 0;
+		pEndpoint->TxCreditsPerMaxMsg = 0;
+		pEndpoint->SeqNo = 0;
 	}
 }
 

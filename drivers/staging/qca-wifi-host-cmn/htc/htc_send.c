@@ -74,7 +74,11 @@ void htc_dump_counter_info(HTC_HANDLE HTCHandle)
 int htc_get_tx_queue_depth(HTC_HANDLE htc_handle, HTC_ENDPOINT_ID endpoint_id)
 {
 	HTC_TARGET *target = GET_HTC_TARGET_FROM_HANDLE(htc_handle);
-	HTC_ENDPOINT *endpoint = &target->endpoint[endpoint_id];
+	HTC_ENDPOINT *endpoint;
+
+	if (!target || endpoint_id >= ENDPOINT_MAX)
+		return 0;
+	endpoint = &target->endpoint[endpoint_id];
 
 	return HTC_PACKET_QUEUE_DEPTH(&endpoint->TxQueue);
 }
@@ -778,7 +782,22 @@ static QDF_STATUS htc_issue_packets(HTC_TARGET *target,
 		}
 
 		netbuf = GET_HTC_PACKET_NET_BUF_CONTEXT(pPacket);
-		AR_DEBUG_ASSERT(netbuf);
+		if (qdf_unlikely(!netbuf)) {
+			/*
+			 * Malformed packet: keep ownership with the
+			 * queue (caller requeues to TxQueue head)
+			 * instead of dereferencing NULL below or
+			 * dropping the packet and its credits, as
+			 * the map-failure path below does. No
+			 * completion callback here: with async_update
+			 * the caller holds LOCK_HTC_TX.
+			 */
+			AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
+					("%s Invalid netbuf\n", __func__));
+			HTC_PACKET_ENQUEUE_TO_HEAD(pPktQueue, pPacket);
+			status = QDF_STATUS_E_FAILURE;
+			break;
+		}
 		/* Non-credit enabled endpoints have been mapped and setup by
 		 * now, so no need to revisit the HTC headers
 		 */
@@ -790,10 +809,17 @@ static QDF_STATUS htc_issue_packets(HTC_TARGET *target,
 			pHtcHdr = (HTC_FRAME_HDR *)
 				qdf_nbuf_get_frag_vaddr(netbuf, 0);
 			if (qdf_unlikely(!pHtcHdr)) {
+				/*
+				 * Requeue at head like the map-failure
+				 * path: breaking with the packet
+				 * dequeued leaked it and the credits
+				 * already consumed for it.
+				 */
 				AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
 						("%s Invalid pHtcHdr\n",
 						 __func__));
-				AR_DEBUG_ASSERT(pHtcHdr);
+				HTC_PACKET_ENQUEUE_TO_HEAD(pPktQueue,
+							   pPacket);
 				status = QDF_STATUS_E_FAILURE;
 				break;
 			}
@@ -2306,9 +2332,13 @@ static HTC_PACKET *htc_lookup_tx_packet(HTC_TARGET *target,
 
 	LOCK_HTC_TX(target);
 
-	/* mark that HIF has indicated the send complete for another packet */
-	pEndpoint->ul_outstanding_cnt--;
-
+	/*
+	 * ul_outstanding_cnt counts TxLookupQueue entries: decrement
+	 * only when this completion actually removes one. The old
+	 * unconditional decrement drove the count negative on a
+	 * lookup miss (duplicate/late completion after flush),
+	 * corrupting the poll-timer gate that reads it.
+	 */
 	/* Dequeue first packet directly because of in-order completion */
 	pPacket = htc_packet_dequeue(&pEndpoint->TxLookupQueue);
 	if (qdf_unlikely(!pPacket)) {
@@ -2317,6 +2347,7 @@ static HTC_PACKET *htc_lookup_tx_packet(HTC_TARGET *target,
 		return NULL;
 	}
 	if (netbuf == (qdf_nbuf_t) GET_HTC_PACKET_NET_BUF_CONTEXT(pPacket)) {
+		pEndpoint->ul_outstanding_cnt--;
 		UNLOCK_HTC_TX(target);
 		UNLOCK_HTC_EP_TX_LOOKUP(pEndpoint);
 		return pPacket;
@@ -2349,6 +2380,8 @@ static HTC_PACKET *htc_lookup_tx_packet(HTC_TARGET *target,
 	}
 	ITERATE_END;
 
+	if (pFoundPacket)
+		pEndpoint->ul_outstanding_cnt--;
 	HTC_PACKET_QUEUE_TRANSFER_TO_HEAD(&pEndpoint->TxLookupQueue,
 					  &lookupQueue);
 	UNLOCK_HTC_TX(target);
@@ -2382,6 +2415,12 @@ QDF_STATUS htc_tx_completion_handler(void *Context,
 	uint16_t resourcesMax;
 #endif
 
+	if (!target || EpID >= ENDPOINT_MAX) {
+		AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
+				("HTC TX completion bad EpID %u\n", EpID));
+		/* Mirror lookup-fail: netbuf may already be freed. */
+		return QDF_STATUS_E_FAILURE;
+	}
 	pEndpoint = &target->endpoint[EpID];
 	target->TX_comp_cnt++;
 
@@ -2527,6 +2566,8 @@ void htc_flush_endpoint_tx(HTC_TARGET *target, HTC_ENDPOINT *pEndpoint,
 {
 	HTC_PACKET *pPacket;
 
+	if (!target || !pEndpoint)
+		return;
 	LOCK_HTC_TX(target);
 	while (HTC_PACKET_QUEUE_DEPTH(&pEndpoint->TxQueue)) {
 		pPacket = htc_packet_dequeue(&pEndpoint->TxQueue);
@@ -2547,26 +2588,71 @@ void htc_flush_endpoint_txlookupQ(HTC_TARGET *target,
 {
 	HTC_PACKET *packet;
 	HTC_ENDPOINT *endpoint;
+	HTC_PACKET_QUEUE flush_queue;
 
+	/*
+	 * The old guard (!endpoint && endpoint->service_id == 0)
+	 * was dead: endpoint is an array element address, never
+	 * NULL, and the && dereferenced it exactly when NULL.
+	 * Validate the id before forming the pointer. Note an
+	 * endpoint with service_id == 0 can still hold lookup
+	 * packets after reset_endpoint_states(), so it must be
+	 * flushed, not skipped.
+	 */
+	if (!target || endpoint_id >= ENDPOINT_MAX)
+		return;
 	endpoint = &target->endpoint[endpoint_id];
 
-	if (!endpoint && endpoint->service_id == 0)
-		return;
-
+	/*
+	 * Dequeue everything and settle ul_outstanding_cnt under
+	 * the lookup->TX lock order used by htc_lookup_tx_packet(),
+	 * then complete/free unlocked: completion callbacks must
+	 * not run under LOCK_HTC_TX (they may re-enter HTC send).
+	 * One decrement per flushed packet pairs the increment at
+	 * lookup-queue insertion; the old flush left the count
+	 * permanently inflated, so the poll timer kept arming for
+	 * sends that no longer exist. TxCredits are deliberately
+	 * NOT restored for flushed packets: credits are owned by
+	 * FW credit reports and reassigned wholesale at service
+	 * connect, so restoring here would double-count against a
+	 * later credit report or the reconnect allocation.
+	 */
+	INIT_HTC_PACKET_QUEUE(&flush_queue);
+	LOCK_HTC_EP_TX_LOOKUP(endpoint);
 	LOCK_HTC_TX(target);
 	while (HTC_PACKET_QUEUE_DEPTH(&endpoint->TxLookupQueue)) {
 		packet = htc_packet_dequeue(&endpoint->TxLookupQueue);
-
-		if (packet) {
-			if (call_ep_callback == true) {
-				packet->Status = QDF_STATUS_E_CANCELED;
-				send_packet_completion(target, packet);
-			} else {
-				qdf_mem_free(packet);
-			}
-		}
+		if (!packet)
+			break;
+		endpoint->ul_outstanding_cnt--;
+		HTC_PACKET_ENQUEUE(&flush_queue, packet);
+	}
+	if (endpoint->ul_outstanding_cnt != 0) {
+		/*
+		 * Queue is empty, so a non-zero count is drift
+		 * from an earlier accounting bug; reset it rather
+		 * than carrying it into the next incarnation.
+		 */
+		AR_DEBUG_PRINTF(ATH_DEBUG_ERR,
+				("EP%d ul_outstanding_cnt drift %d, reset\n",
+				 endpoint_id,
+				 endpoint->ul_outstanding_cnt));
+		endpoint->ul_outstanding_cnt = 0;
 	}
 	UNLOCK_HTC_TX(target);
+	UNLOCK_HTC_EP_TX_LOOKUP(endpoint);
+
+	while (HTC_PACKET_QUEUE_DEPTH(&flush_queue)) {
+		packet = htc_packet_dequeue(&flush_queue);
+		if (!packet)
+			break;
+		if (call_ep_callback == true) {
+			packet->Status = QDF_STATUS_E_CANCELED;
+			send_packet_completion(target, packet);
+		} else {
+			qdf_mem_free(packet);
+		}
+	}
 }
 
 /* HTC API to flush an endpoint's TX queue*/
@@ -2574,8 +2660,11 @@ void htc_flush_endpoint(HTC_HANDLE HTCHandle, HTC_ENDPOINT_ID Endpoint,
 			HTC_TX_TAG Tag)
 {
 	HTC_TARGET *target = GET_HTC_TARGET_FROM_HANDLE(HTCHandle);
-	HTC_ENDPOINT *pEndpoint = &target->endpoint[Endpoint];
+	HTC_ENDPOINT *pEndpoint;
 
+	if (!target || Endpoint >= ENDPOINT_MAX)
+		return;
+	pEndpoint = &target->endpoint[Endpoint];
 	if (pEndpoint->service_id == 0) {
 		AR_DEBUG_ASSERT(false);
 		/* not in use.. */
