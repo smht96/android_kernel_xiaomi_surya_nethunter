@@ -516,48 +516,105 @@ static void cds_cdp_cfg_attach(struct wlan_objmgr_psoc *psoc)
 }
 static QDF_STATUS cds_register_all_modules(void)
 {
-	QDF_STATUS status;
-
-	scheduler_register_wma_legacy_handler(&wma_mc_process_handler);
-	scheduler_register_sys_legacy_handler(&sys_mc_process_handler);
-
-	/* Register message queues in given order such that queue priority is
-	 * intact:
+	/*
+	 * Register message queues in given order such that queue
+	 * priority is intact:
 	 * 1) QDF_MODULE_ID_SYS: Timer queue(legacy SYS queue)
 	 * 2) QDF_MODULE_ID_TARGET_IF: Target interface queue
 	 * 3) QDF_MODULE_ID_PE: Legacy PE message queue
 	 * 4) QDF_MODULE_ID_SME: Legacy SME message queue
 	 * 5) QDF_MODULE_ID_OS_IF: OS IF message queue for new components
+	 * 6) QDF_MODULE_ID_SCAN: Scan message queue
 	 */
-	status = scheduler_register_module(QDF_MODULE_ID_SYS,
-					&scheduler_timer_q_mq_handler);
-	status = scheduler_register_module(QDF_MODULE_ID_TARGET_IF,
-					&scheduler_target_if_mq_handler);
-	status = scheduler_register_module(QDF_MODULE_ID_PE,
-					&pe_mc_process_handler);
-	status = scheduler_register_module(QDF_MODULE_ID_SME,
-					&sme_mc_process_handler);
-	status = scheduler_register_module(QDF_MODULE_ID_OS_IF,
-					&scheduler_os_if_mq_handler);
-	status = scheduler_register_module(QDF_MODULE_ID_SCAN,
-					&scheduler_scan_mq_handler);
-	return status;
+	static const struct {
+		QDF_MODULE_ID qid;
+		scheduler_msg_process_fn_t handler;
+	} modules[] = {
+		{ QDF_MODULE_ID_SYS, &scheduler_timer_q_mq_handler },
+		{ QDF_MODULE_ID_TARGET_IF, &scheduler_target_if_mq_handler },
+		{ QDF_MODULE_ID_PE, &pe_mc_process_handler },
+		{ QDF_MODULE_ID_SME, &sme_mc_process_handler },
+		{ QDF_MODULE_ID_OS_IF, &scheduler_os_if_mq_handler },
+		{ QDF_MODULE_ID_SCAN, &scheduler_scan_mq_handler },
+	};
+	QDF_STATUS status;
+	int i;
+
+	status = scheduler_register_wma_legacy_handler(
+					&wma_mc_process_handler);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+	status = scheduler_register_sys_legacy_handler(
+					&sys_mc_process_handler);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		scheduler_deregister_wma_legacy_handler();
+		return status;
+	}
+
+	for (i = 0; i < (int)QDF_ARRAY_SIZE(modules); i++) {
+		status = scheduler_register_module(modules[i].qid,
+						   modules[i].handler);
+		if (QDF_IS_STATUS_ERROR(status)) {
+			/*
+			 * Roll back exactly what was registered
+			 * (reverse order) plus the legacy handlers,
+			 * and propagate the first error: previously
+			 * each status overwrote the last and the
+			 * caller ignored the result, so cds_open
+			 * could succeed with a queue missing and
+			 * every post to it failing (or a duplicate
+			 * registration masking a half-open CDS).
+			 * Deregistration flushes/drains each slot,
+			 * so rollback is safe while the worker runs.
+			 */
+			cds_err("Failed to register module %d: %d",
+				modules[i].qid, status);
+			while (--i >= 0)
+				scheduler_deregister_module(modules[i].qid);
+			scheduler_deregister_wma_legacy_handler();
+			scheduler_deregister_sys_legacy_handler();
+			return status;
+		}
+	}
+	return QDF_STATUS_SUCCESS;
 }
 
 static QDF_STATUS cds_deregister_all_modules(void)
 {
+	static const QDF_MODULE_ID modules[] = {
+		QDF_MODULE_ID_SCAN,
+		QDF_MODULE_ID_SYS,
+		QDF_MODULE_ID_TARGET_IF,
+		QDF_MODULE_ID_PE,
+		QDF_MODULE_ID_SME,
+		QDF_MODULE_ID_OS_IF,
+	};
 	QDF_STATUS status;
+	QDF_STATUS first_error = QDF_STATUS_SUCCESS;
+	int i;
 
-	scheduler_deregister_wma_legacy_handler();
-	scheduler_deregister_sys_legacy_handler();
-	status = scheduler_deregister_module(QDF_MODULE_ID_SCAN);
-	status = scheduler_deregister_module(QDF_MODULE_ID_SYS);
-	status = scheduler_deregister_module(QDF_MODULE_ID_TARGET_IF);
-	status = scheduler_deregister_module(QDF_MODULE_ID_PE);
-	status = scheduler_deregister_module(QDF_MODULE_ID_SME);
-	status = scheduler_deregister_module(QDF_MODULE_ID_OS_IF);
+	/*
+	 * Attempt every deregistration even if one fails (a
+	 * slot left registered would dispatch into torn-down
+	 * module context), but return the first error instead
+	 * of letting each status overwrite the previous one.
+	 */
+	status = scheduler_deregister_wma_legacy_handler();
+	if (QDF_IS_STATUS_ERROR(status) &&
+	    QDF_IS_STATUS_SUCCESS(first_error))
+		first_error = status;
+	status = scheduler_deregister_sys_legacy_handler();
+	if (QDF_IS_STATUS_ERROR(status) &&
+	    QDF_IS_STATUS_SUCCESS(first_error))
+		first_error = status;
+	for (i = 0; i < (int)QDF_ARRAY_SIZE(modules); i++) {
+		status = scheduler_deregister_module(modules[i]);
+		if (QDF_IS_STATUS_ERROR(status) &&
+		    QDF_IS_STATUS_SUCCESS(first_error))
+			first_error = status;
+	}
 
-	return status;
+	return first_error;
 }
 
 /**
@@ -853,7 +910,11 @@ QDF_STATUS cds_open(struct wlan_objmgr_psoc *psoc)
 		goto err_mac_close;
 	}
 
-	cds_register_all_modules();
+	status = cds_register_all_modules();
+	if (QDF_IS_STATUS_ERROR(status)) {
+		cds_alert("Failed to register scheduler modules");
+		goto deregister_modules;
+	}
 
 	status = dispatcher_psoc_open(psoc);
 	if (QDF_IS_STATUS_ERROR(status)) {
@@ -1405,7 +1466,18 @@ QDF_STATUS cds_close(struct wlan_objmgr_psoc *psoc)
 	cds_deinit_ini_config();
 	qdf_timer_module_deinit();
 
-	cds_deregister_all_modules();
+	/*
+	 * Log but do not abort close on deregistration error:
+	 * every module was attempted, and the remaining close
+	 * steps must still run. The worker is already disabled
+	 * and queues flushed above, so a failed deregistration
+	 * here cannot dispatch into freed module context; it
+	 * would surface as a duplicate-registration failure on
+	 * the next cds_open, which now propagates.
+	 */
+	qdf_status = cds_deregister_all_modules();
+	if (QDF_IS_STATUS_ERROR(qdf_status))
+		cds_err("Failed to deregister modules: %d", qdf_status);
 
 	return QDF_STATUS_SUCCESS;
 }
