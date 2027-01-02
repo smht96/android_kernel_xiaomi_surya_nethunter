@@ -603,3 +603,52 @@ fixed+build-verified; runtime still unvalidated. No flash/TX.
   build- or runtime-validated. C2/H9/H13/M11 unchanged,
   quarantine preserved, injection not ready. Stop before kernel
   build/device testing pending separate authorisation.
+
+## Final narrow review (from 3236a1b1e, source-reviewed only)
+
+- CE advance guard fixed-source (4f7c4c075): ce_advance_sw_index_locked
+  (ce_service_legacy.c) dereferenced src_ring before its NULL check
+  (dead check; callers dereference first, live CE4 handle always has
+  a ring, teardown hazard is UAF not NULL). Now CE_state/src_ring
+  checked first, helper refuses non-htt_tx_data pipes (callback
+  suppression is only reap semantics for HTT H2T under TXCOMPACT
+  non-EPPING; EPPING/no-TXCOMPACT configs would leak HTC lookup
+  entries if advance ran there), and rejects HW indices with bits
+  above nentries_mask before masking (dead-target 0xffffffff / DDR
+  all-ones previously masked into the outstanding window and could
+  consume DMA-live descriptors). ce_update_tx_ring validates count
+  <= outstanding before CE_RING_IDX_ADD (wrap consumed uncompleted;
+  dead API in-tree, genoa-PCI config only). Partial sendlist failure
+  asserts queued==0 (unreachable SNOC; queued gather would DMA-read
+  a buffer HTC unmaps on failure). Legacy cancel sets
+  hw_index=sw_index forcing DDR refresh before reap.
+  Ownership table (CE4): reserved HTT data/misc, ce_send_fast,
+  batch/single (no in-tree caller) all retire nbuf via HTT
+  completion/misclist, not CE callback; context drop + flag-gated
+  restore exactly-once under ce_index_lock (advance/reap/cancel
+  capture-and-clear). Direct ce_send (BMI CE0, diag ultimate CE)
+  and IPA CE5 never reach advance; WMI pipes gated out by
+  htt_tx_data. Residual: in-range stale/corrupt SRRI indistinguishable
+  from HW completion (inherent HW trust); reset-with-outstanding
+  context leak; plain-vs-bh lock holders pre-existing.
+- Scheduler lifecycle fixed-source (9a541512e): context is static,
+  producers fetch global per post (no cached ctx), gate proves
+  accepted=>processed-or-flushed and entry-captured stale posts
+  rejected across epochs. Defects fixed: post_lock/waitqueue
+  initialised once (re-init under a late producer broke mutual
+  exclusion), fields reset under lock (stale sch_last_qidx/handlers
+  survived deinit), lifecycle mutex + inited flag serialise
+  init/enable/disable/deinit (double-init/enable, flush stealing
+  new-epoch messages, double shutdown-completion wait), in-flight
+  producer count waited in deinit before flush/destroy (producer
+  stalled in validation/dup/wake touched destroyed queues/pool).
+  Residual assumptions: producer delayed before gate entry across
+  disable+enable captures new generation (indistinguishable without
+  caller epoch token or proven producer quiescence); lifecycle
+  callbacks must not re-enter enable/disable/deinit; ignored-return
+  callers leak bodyptr on rejection as before.
+- Validation: git diff --check clean; checkpatch 0 code
+  errors/warnings (Signed-off-by/description convention only);
+  call-site/lock/ownership tracing. No build/flash/install/TX;
+  nothing build- or runtime-validated. C2/H9/H13/M11 unresolved,
+  quarantine preserved, injection not ready.
