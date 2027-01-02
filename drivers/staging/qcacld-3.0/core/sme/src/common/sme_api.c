@@ -27,6 +27,7 @@
 #include <linux/completion.h>
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
+#include <linux/list.h>
 #include <sir_common.h>
 #include <ani_global.h>
 #include "sme_api.h"
@@ -4639,16 +4640,21 @@ static uint8_t sme_helper_del_mac[QDF_MAC_ADDR_SIZE];
  * therefore never claim a newer delete whose response has not
  * arrived, and a second timed-out delete can never overwrite
  * (leak) an earlier deferred object: slots are queued in this
- * bounded table, and if every slot is occupied the waiter keeps
- * the object quarantined (reference deliberately retained,
- * recreation blocked) rather than overwriting a slot.
- * Quarantine clear (SSR/module stop) claims every slot, cancels
- * the work (waiting out a running claim) and releases only the
- * references, because generic shutdown then owns logical
- * deletion; a late callback after clear is stale by generation
- * and schedules nothing. All slot fields are guarded by
- * sme_helper_del_lock; claiming a slot (copy + clear under the
- * lock) is the exactly-once ownership transfer.
+ * bounded table; if every slot is occupied the waiter transfers
+ * ownership to an overflow-list node (preallocated before the
+ * wait, so the transfer cannot fail) instead of retaining the
+ * object unowned -- an unowned retained reference could be
+ * settled by neither the late callback nor quarantine clear.
+ * Overflow nodes are settleable exactly like slots: the late
+ * callback marks the matching generation reap-ready and the
+ * reaper claims it, or quarantine clear claims it. Quarantine
+ * clear (SSR/module stop) claims every slot and overflow node,
+ * cancels the work (waiting out a running claim) and releases
+ * only the references, because generic shutdown then owns
+ * logical deletion; a late callback after clear is stale by
+ * generation and schedules nothing. All slot/node fields are
+ * guarded by sme_helper_del_lock; claiming (copy + clear/unlink
+ * under the lock) is the exactly-once ownership transfer.
  */
 #define SME_HELPER_DEL_DEFERRED_MAX 4
 struct sme_helper_del_deferred {
@@ -4660,6 +4666,15 @@ struct sme_helper_del_deferred {
 
 static struct sme_helper_del_deferred
 	sme_helper_del_deferred[SME_HELPER_DEL_DEFERRED_MAX];
+struct sme_helper_del_overflow {
+	struct list_head node;
+	struct wlan_objmgr_vdev *vdev;
+	uint32_t generation;
+	bool reap_ready;
+	bool csr_cleanup_owed;
+};
+
+static LIST_HEAD(sme_helper_del_overflow_list);
 static void sme_helper_del_deferred_work_fn(struct work_struct *work);
 static DECLARE_WORK(sme_helper_del_deferred_work,
 		    sme_helper_del_deferred_work_fn);
@@ -4688,11 +4703,17 @@ static DECLARE_WORK(sme_helper_del_deferred_work,
 static bool sme_helper_create_quarantine;
 static uint8_t sme_helper_quarantine_mac[QDF_MAC_ADDR_SIZE];
 
+/* Caller holds sme_helper_del_lock. */
+static void sme_helper_quarantine_create_locked(const uint8_t *macaddr)
+{
+	sme_helper_create_quarantine = true;
+	qdf_mem_copy(sme_helper_quarantine_mac, macaddr, QDF_MAC_ADDR_SIZE);
+}
+
 static void sme_helper_quarantine_create(const uint8_t *macaddr)
 {
 	spin_lock_bh(&sme_helper_del_lock);
-	sme_helper_create_quarantine = true;
-	qdf_mem_copy(sme_helper_quarantine_mac, macaddr, QDF_MAC_ADDR_SIZE);
+	sme_helper_quarantine_create_locked(macaddr);
 	spin_unlock_bh(&sme_helper_del_lock);
 	sme_err("helper quarantine MAC " QDF_MAC_ADDR_FMT
 		" recreation blocked until SSR/module stop",
@@ -4892,6 +4913,10 @@ static void sme_helper_del_deferred_work_fn(struct work_struct *work)
 	int i;
 
 	for (;;) {
+		struct sme_helper_del_overflow *overflow;
+		struct sme_helper_del_overflow *tmp;
+		struct sme_helper_del_overflow *claimed_node = NULL;
+
 		qdf_mem_zero(&claim, sizeof(claim));
 		spin_lock_bh(&sme_helper_del_lock);
 		for (i = 0; i < SME_HELPER_DEL_DEFERRED_MAX; i++) {
@@ -4903,7 +4928,25 @@ static void sme_helper_del_deferred_work_fn(struct work_struct *work)
 				break;
 			}
 		}
+		if (!claim.vdev) {
+			list_for_each_entry_safe(overflow, tmp,
+						 &sme_helper_del_overflow_list,
+						 node) {
+				if (!overflow->reap_ready)
+					continue;
+				claim.vdev = overflow->vdev;
+				claim.generation = overflow->generation;
+				claim.reap_ready = true;
+				claim.csr_cleanup_owed =
+					overflow->csr_cleanup_owed;
+				list_del(&overflow->node);
+				claimed_node = overflow;
+				break;
+			}
+		}
 		spin_unlock_bh(&sme_helper_del_lock);
+		if (claimed_node)
+			qdf_mem_free(claimed_node);
 		if (!claim.vdev)
 			return;
 		sme_err("late helper delete response: reaping vdev %d gen %u",
@@ -4976,6 +5019,20 @@ static QDF_STATUS sme_helper_del_cb(uint8_t vdev_id, uint32_t status,
 				reap_deferred = true;
 			}
 		}
+		{
+			struct sme_helper_del_overflow *overflow;
+
+			list_for_each_entry(overflow,
+					    &sme_helper_del_overflow_list,
+					    node) {
+				if (overflow->generation == generation) {
+					overflow->reap_ready = true;
+					overflow->csr_cleanup_owed =
+							csr_cleanup_owed;
+					reap_deferred = true;
+				}
+			}
+		}
 	} else {
 		/*
 		 * Stale response (e.g. delivered after SSR quarantine
@@ -5009,6 +5066,9 @@ bool sme_mgmt_tx_helper_recreate_blocked(void)
 void sme_mgmt_tx_helper_quarantine_clear(void)
 {
 	struct wlan_objmgr_vdev *deferred[SME_HELPER_DEL_DEFERRED_MAX];
+	struct sme_helper_del_overflow *overflow;
+	struct sme_helper_del_overflow *tmp;
+	LIST_HEAD(overflow_claimed);
 	int i;
 
 	spin_lock_bh(&sme_helper_del_lock);
@@ -5036,6 +5096,7 @@ void sme_mgmt_tx_helper_quarantine_clear(void)
 		qdf_mem_zero(&sme_helper_del_deferred[i],
 			     sizeof(sme_helper_del_deferred[i]));
 	}
+	list_splice_init(&sme_helper_del_overflow_list, &overflow_claimed);
 	spin_unlock_bh(&sme_helper_del_lock);
 	/*
 	 * Settle deferred deletion exactly once against the reaper
@@ -5055,6 +5116,12 @@ void sme_mgmt_tx_helper_quarantine_clear(void)
 			wlan_objmgr_vdev_release_ref(deferred[i],
 						     WLAN_LEGACY_SME_ID);
 	}
+	list_for_each_entry_safe(overflow, tmp, &overflow_claimed, node) {
+		list_del(&overflow->node);
+		wlan_objmgr_vdev_release_ref(overflow->vdev,
+					     WLAN_LEGACY_SME_ID);
+		qdf_mem_free(overflow);
+	}
 }
 
 static bool sme_helper_del_is_pending(void)
@@ -5073,6 +5140,7 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		uint32_t delete_timeout_ms)
 {
 	struct mac_context *mac = MAC_CONTEXT(mac_handle);
+	struct sme_helper_del_overflow *overflow_node = NULL;
 	uint8_t vdev_id;
 	uint32_t generation;
 	QDF_STATUS status;
@@ -5160,18 +5228,23 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 		 * caller drops its pointer.
 		 */
 		sme_err("helper vdev delete post failed: %d", status);
-		spin_lock_bh(&sme_helper_del_lock);
-		if (generation == sme_helper_del_generation)
-			sme_helper_del_pending = false;
-		spin_unlock_bh(&sme_helper_del_lock);
 		/*
 		 * The delete never reached FW, so its vdev/peer may
 		 * still exist while host session/WMA state is being
 		 * dropped below. Quarantine recreation (as for a
-		 * create failure) instead of leaving it unblocked.
+		 * create failure) under the same lock that clears
+		 * pending: clearing pending first and quarantining
+		 * after unlocking left a window where recreation
+		 * was unblocked against possibly-live FW state.
 		 */
-		sme_helper_quarantine_create(
-				wlan_vdev_mlme_get_macaddr(vdev));
+		spin_lock_bh(&sme_helper_del_lock);
+		sme_helper_quarantine_create_locked(sme_helper_del_mac);
+		if (generation == sme_helper_del_generation)
+			sme_helper_del_pending = false;
+		spin_unlock_bh(&sme_helper_del_lock);
+		sme_err("helper quarantine MAC " QDF_MAC_ADDR_FMT
+			" recreation blocked until SSR/module stop",
+			QDF_MAC_ADDR_REF(wlan_vdev_mlme_get_macaddr(vdev)));
 		/*
 		 * The delete was never posted, so no response handler
 		 * will clean the CSR session: it is still active
@@ -5195,6 +5268,15 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 	 * self-recovery on expiry, so waiting past them does not
 	 * delay recovery.
 	 */
+	/*
+	 * Preallocate the deferred-overflow node before the wait
+	 * so a timeout with a full deferred table can always
+	 * transfer ownership to the overflow list (settleable by
+	 * the late callback or quarantine clear) instead of
+	 * retaining the object unowned. Freed on every path that
+	 * does not transfer it.
+	 */
+	overflow_node = qdf_mem_malloc(sizeof(*overflow_node));
 	rc = wait_for_completion_timeout(&sme_helper_del_done,
 					 msecs_to_jiffies(delete_timeout_ms));
 	if (rc) {
@@ -5229,6 +5311,7 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 			wlan_objmgr_vdev_obj_delete(vdev);
 			wlan_objmgr_vdev_release_ref(vdev,
 						     WLAN_LEGACY_SME_ID);
+			qdf_mem_free(overflow_node);
 			return QDF_STATUS_E_PENDING;
 		}
 		if (superseded) {
@@ -5240,6 +5323,7 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 			sme_err("helper vdev %d delete superseded", vdev_id);
 			wlan_objmgr_vdev_release_ref(vdev,
 						     WLAN_LEGACY_SME_ID);
+			qdf_mem_free(overflow_node);
 			return QDF_STATUS_E_PENDING;
 		}
 	}
@@ -5283,34 +5367,55 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 					break;
 				}
 			}
+			if (deferred_full && overflow_node) {
+				/*
+				 * Table full: transfer ownership to
+				 * the preallocated overflow node,
+				 * settleable by the late callback
+				 * or quarantine clear exactly like
+				 * a slot, instead of retaining the
+				 * object unowned.
+				 */
+				overflow_node->vdev = vdev;
+				overflow_node->generation = generation;
+				overflow_node->reap_ready = false;
+				overflow_node->csr_cleanup_owed = false;
+				list_add_tail(&overflow_node->node,
+					      &sme_helper_del_overflow_list);
+				overflow_node = NULL;
+				deferred_full = false;
+			} else if (deferred_full) {
+				/*
+				 * Overflow preallocation failed:
+				 * retain quarantined, with the
+				 * create quarantine set under this
+				 * lock (not after unlocking, which
+				 * would leave recreation unblocked
+				 * if the late callback cleared
+				 * pending first).
+				 */
+				sme_helper_quarantine_create_locked(
+						sme_helper_del_mac);
+			}
 		}
 		spin_unlock_bh(&sme_helper_del_lock);
 		if (still_pending) {
 			if (deferred_full) {
-				/*
-				 * Every deferred slot is occupied by an
-				 * earlier unconfirmed delete. Retain
-				 * this object and reference deliberately
-				 * (quarantined; pending + create
-				 * quarantine block recreation until
-				 * SSR/module stop) instead of leaking
-				 * an earlier slot by overwriting it.
-				 */
 				sme_err("helper vdev %d delete timeout; "
 					"deferred table full, quarantined",
 					vdev_id);
-				sme_helper_quarantine_create(
-					wlan_vdev_mlme_get_macaddr(vdev));
 			} else {
 				sme_err("helper vdev %d del timeout gen %u",
 					vdev_id, generation);
 			}
+			qdf_mem_free(overflow_node);
 			return QDF_STATUS_E_PENDING;
 		}
 		if (superseded) {
 			sme_err("helper vdev %d delete superseded", vdev_id);
 			wlan_objmgr_vdev_release_ref(vdev,
 						     WLAN_LEGACY_SME_ID);
+			qdf_mem_free(overflow_node);
 			return QDF_STATUS_E_PENDING;
 		}
 		/*
@@ -5324,15 +5429,18 @@ QDF_STATUS sme_vdev_delete_mgmt_tx_helper(
 			wlan_objmgr_vdev_obj_delete(vdev);
 			wlan_objmgr_vdev_release_ref(vdev,
 						     WLAN_LEGACY_SME_ID);
+			qdf_mem_free(overflow_node);
 			return QDF_STATUS_E_PENDING;
 		}
 		wlan_objmgr_vdev_obj_delete(vdev);
 		wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+		qdf_mem_free(overflow_node);
 		return QDF_STATUS_SUCCESS;
 	}
 
 	wlan_objmgr_vdev_obj_delete(vdev);
 	wlan_objmgr_vdev_release_ref(vdev, WLAN_LEGACY_SME_ID);
+	qdf_mem_free(overflow_node);
 	return QDF_STATUS_SUCCESS;
 }
 
