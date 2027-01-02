@@ -528,3 +528,78 @@ fixed+build-verified; runtime still unvalidated. No flash/TX.
   diff (5 style checks on HB-5). No build/flash/TX authorised or
   performed; nothing build- or runtime-validated this pass.
   C2/H9/H13/M11 unchanged, injection not ready.
+
+## Scheduler gate + HB-5 consumption pass (2027-01-02, no build authorised)
+
+- Scheduler producer/shutdown race fixed-source
+  (3c74ecabc->32c30b21f): every producer funnels into
+  scheduler_post_msg_by_priority; the old unlocked sch_thread
+  check allowed a producer to pass, stall in validation/dup,
+  and enqueue after scheduler_disable flushed, returning SUCCESS
+  for a message that would never be processed or flushed (leaked
+  body/accounting, stale delivery into next SSR epoch, list
+  destroy assert at deinit). Now an accepting+generation gate
+  under post_lock: entry capture, authoritative recheck atomic
+  with enqueue (lock order post_lock -> mq_lock, no callback,
+  flush or allocation under post_lock), disable closes the gate
+  after worker exit and before flush, so accepted implies
+  flushed-or-processed and later posts reject with producer-owned
+  cleanup (existing caller contract). Generation bump rejects
+  stale-epoch producers after re-enable. Double-disable returns
+  success after residue flush instead of hanging; double-enable
+  rejected; deinit enforces disable, closes gate, flushes residue
+  before destroying queues/events/pool; register/deregister
+  table updates under post_lock with qid/qidx guards.
+  Residual: lifecycle calls (enable/disable/deinit) still assumed
+  serialised by HDD state machine; a producer stalled across a
+  full deinit+reinit+enable that enters only after re-enable is
+  indistinguishable from a new producer (body lifetime is then
+  the caller's); ignored-return callers with heap bodyptr leak on
+  rejection as they already did on stopped-thread rejection;
+  watchdog sch_thread read and suspend-resume disable wait are
+  pre-existing and unchanged.
+- HB-5 sw_index fast-forward fixed-source
+  (07599a1eb->8062348f2): inline DATA_CE_UPDATE_SWINDEX assigned
+  sw_index directly at fast/batch/single/sendlist sites, skipping
+  HW-completed unreaped descriptors without consumption --
+  stranded reserved_slot flags (credit never restored, later slot
+  reuse overwrote the flag) and stale hw_index causing
+  completed-next to consume uncompleted slots. Surya-reachable
+  (inline update enabled, CE4 mixes unreserved fastpath with
+  reserved HTT H2T). Replaced with ce_advance_sw_index_locked:
+  validates new index within [sw,write], consumes each skipped
+  descriptor exactly once (context cleared, slot restored iff
+  flagged, matching CE4 reap callback-suppressed semantics),
+  hw_index=sw_index. ce_update_tx_ring now locked and consuming.
+  Legacy cancel lock_bh; cleanup-on-pipe return->continue;
+  completion lock created and budget reset before send-callback
+  registration; NULL pipe_info credit loss now logged.
+- HB-5 SRNG fixed-source (46e0c6876->0cdc5eb49; SRNG not compiled
+  on surya, code correctness): sendlist partial submission was
+  reachable (num_avail measures HW space, posting consumes
+  reaped slots) and left a live gather chain DMA-reading an
+  nbuf HTC unmaps/requeues on failure. Now single-access-session
+  preflight (num_avail + new hal_srng_src_num_reaped under
+  SRNG_LOCK) decides failure before first descriptor; posting
+  loop cannot fail. ce_send_nolock_srng NULL path no longer
+  leaks SRNG_LOCK. Cancel/revoke take ce_index_lock (lock order
+  ce_index_lock -> SRNG_LOCK). SRNG ring setup and ce_init
+  re-entry zero reserved flags/contexts/indices paired with
+  budget reset. Legacy SNOC all-or-nothing re-proven (delta
+  pre-check, dummy target access, delta arithmetic; partial
+  branch unreachable); legacy PCI partial submission remains a
+  documented boundary, credit exactly-once via unmark+sync
+  restore but buffer ownership invalid there.
+  Residual: IPA uC owns CE5 externally with no host exclusion
+  enforcement; batch/single are legacy-format writers hard-wired
+  to CE4 (would corrupt an SRNG ring if called there);
+  plain-vs-bh ce_index_lock holders remain in service_reg/recv
+  paths (pre-existing); HAL reaped-count helper needs HAL-owner
+  confirmation; descriptor->doorbell barrier relies on
+  iowrite32 semantics, not independently verified.
+- Validation: git diff --check clean each commit; checkpatch
+  0 errors/0 warnings (style checks only). No build, flash,
+  install or TX authorised or performed; nothing in this pass is
+  build- or runtime-validated. C2/H9/H13/M11 unchanged,
+  quarantine preserved, injection not ready. Stop before kernel
+  build/device testing pending separate authorisation.
