@@ -17,7 +17,7 @@
  */
 
 #include <scheduler_core.h>
-#include <linux/barrier.h>
+#include <asm/barrier.h>
 #include <linux/wait.h>
 #include <qdf_atomic.h>
 #include "qdf_flex_mem.h"
