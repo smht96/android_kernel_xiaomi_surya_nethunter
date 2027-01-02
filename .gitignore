@@ -139,6 +139,12 @@ Android.bp
 tc/
 out/
 log.txt
+# Build log is a build output; still tracked from an old build, so
+# removing it from the index needs a manual `git rm --cached
+# build.log` (snapshot pushes cannot delete files). Until then do
+# not tee into it: that dirties the tree and build.sh's dirty-tree
+# check then refuses the next build. Tee outside the tree instead.
+/build.log
 
 
 # AnyKernel3 boot images are build outputs copied in at packaging time.

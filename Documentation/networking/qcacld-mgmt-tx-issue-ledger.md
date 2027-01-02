@@ -1414,14 +1414,15 @@ C2/H9/H13/M11 remain unresolved (see table).
   binutil versions verified read-only on this host. No
   build/flash/install/device/TX run.
 
-### Build-readiness checklist (cycle-3, next authorised build)
+### Build-readiness checklist (cycle-4/round-7, next authorised build)
 
 - [ ] Manual git step first (snapshot cannot delete):
-      `git rm --cached AnyKernel3/dtb.img AnyKernel3/dtbo.img`
-      and commit, so packaged images stop dirtying the tree
-      (they are already gitignored); until then build.sh's
-      dirty-tree check will refuse a rebuild after packaging
-      unless they are restored or ALLOW_DIRTY=1.
+      `git rm --cached AnyKernel3/dtb.img AnyKernel3/dtbo.img
+      build.log` and commit, so packaged images and the build
+      log stop dirtying the tree (all are gitignored); until
+      then build.sh's dirty-tree check will refuse a rebuild
+      after packaging unless they are restored or ALLOW_DIRTY=1,
+      and the build log must be tee'd outside the tree.
 - [ ] Push `.github/workflows/build.yml` manually (connector
       403; round-4/5/6 CI commits are local-only), or build
       locally with `bash build.sh` on a clean tree.
@@ -1439,8 +1440,11 @@ C2/H9/H13/M11 remain unresolved (see table).
 - [ ] First compile of round-3/5/6 source: watch the renamed
       ready flag, `csr_cleanup_owed`, scheduler owner set,
       SME overflow list, HB helpers, suspend PM flag.
-- [ ] Build log captured: local `bash build.sh 2>&1 | tee
-      build.log` (or CI build-log artifact); keep with zip.
+- [ ] Build log captured outside the tree (tee'ing into the
+      tracked in-tree build.log dirties it and build.sh then
+      refuses the next build): local
+      `bash build.sh 2>&1 | tee ../build.log` (or CI build-log
+      artifact, also tee'd outside the tree); keep with zip.
 - [ ] Image.gz/dtb.img/dtbo.img sha256 recorded and matching
       zip entries; zip entries exactly the allowlist; kernel
       string 4.14.357-Nethunter.
@@ -1460,3 +1464,42 @@ C2/H9/H13/M11 remain unresolved (see table).
       enumeration/probe per README checks). C2/H9/H13/M11
       dispositions re-read before any TX test. Injection
       remains NOT READY until those pass.
+
+## Fix round 7 (cycle-4 re-audit), 2027-01-02
+
+User confirmed proceeding in this worktree after the
+execution-risk notice. Source-reviewed/fixed-source only; no
+build/flash/install/device/TX. C2/H9/H13/M11 unchanged,
+injection NOT READY, quarantine preserved.
+
+- M1 (Medium, confirmed): `hdd_mon_mgmt_inject_teardown()`
+  checked other-adapter ownership under the lifecycle mutex,
+  dropped it, then closed admission/purged/cancelled works.
+  A racing adapter could become owner (helper publication and
+  pending recording both happen under that mutex in ensure/TX
+  work) in the window, after which the stopping adapter killed
+  its injection. Fix: hold the mutex across owner check and
+  admission close (close never sleeps; already called under
+  the mutex by the TX worker target-down path; work
+  cancellation stays outside it). Re-audit found the symmetric
+  reopen window: a different adapter reopening admission
+  during work cancellation could lose its pending ensure/TX
+  schedule or be invalidated on target-not-ready. Fix: after
+  cancellation, keep and reschedule a reopened other owner's
+  pending ensure, reschedule TX work when admission reopened,
+  and skip invalidate when another adapter owns the helper
+  (SSR/shutdown global paths remain the invalidate owners).
+  Residual: mac_changed check-then-teardown can now only reach
+  the non-owner teardown path (own frames/channel), not a
+  cross-adapter close.
+- M2 (Medium, confirmed): checklist/CI tee'd the build log
+  into tracked in-tree `build.log`, dirtying the tree so
+  build.sh's dirty-tree check refuses the next build. Fix:
+  tee to `../build.log` in checklist and CI (CI change
+  local-only, connector 403 on workflow files), gitignore
+  `/build.log`, and add `build.log` to the manual
+  `git rm --cached` checklist step (snapshot cannot delete).
+- Validation: git diff --check clean; checkpatch on the C
+  change; lock-order trace (mutex -> queue_lock only, no
+  cancel under mutex, no new sleep under mutex). Nothing
+  build- or runtime-validated.
