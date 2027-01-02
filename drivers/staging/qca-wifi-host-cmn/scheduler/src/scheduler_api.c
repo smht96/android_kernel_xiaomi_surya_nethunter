@@ -33,6 +33,20 @@ QDF_STATUS scheduler_disable(void)
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
+	/*
+	 * Idempotent: a second disable (or disable before enable)
+	 * must not wait forever on a shutdown completion that was
+	 * already consumed. Still flush so any residue stranded by
+	 * older paths is retired exactly once.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (!sched_ctx->sch_thread && !sched_ctx->accepting) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		scheduler_queues_flush(sched_ctx);
+		return QDF_STATUS_SUCCESS;
+	}
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+
 	/* send shutdown signal to scheduler thread */
 	qdf_atomic_set_bit(MC_SHUTDOWN_EVENT_MASK, &sched_ctx->sch_event_flag);
 	qdf_atomic_set_bit(MC_POST_EVENT_MASK, &sched_ctx->sch_event_flag);
@@ -40,7 +54,21 @@ QDF_STATUS scheduler_disable(void)
 
 	/* wait for scheduler thread to shutdown */
 	qdf_wait_single_event(&sched_ctx->sch_shutdown, 0);
+
+	/*
+	 * Close the posting gate after the worker has exited and
+	 * before flushing. Enqueue and gate-close are mutually
+	 * exclusive under post_lock, so every accepted message is
+	 * already queued here and the flush below retires it; every
+	 * later post is rejected with producer-owned cleanup. The
+	 * generation bump also rejects producers that entered in
+	 * this epoch but only reach enqueue after a later re-enable.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	sched_ctx->sch_thread = NULL;
+	sched_ctx->accepting = false;
+	sched_ctx->post_generation++;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	/* flush any unprocessed scheduler messages */
 	scheduler_queues_flush(sched_ctx);
@@ -92,6 +120,14 @@ QDF_STATUS scheduler_enable(void)
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
+	/* Double-enable would leak a worker racing the queues. */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (sched_ctx->accepting) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		return QDF_STATUS_E_ALREADY;
+	}
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+
 	qdf_atomic_clear_bit(MC_SHUTDOWN_EVENT_MASK,
 			     &sched_ctx->sch_event_flag);
 	qdf_atomic_clear_bit(MC_POST_EVENT_MASK,
@@ -104,6 +140,16 @@ QDF_STATUS scheduler_enable(void)
 		sched_fatal("Failed to create scheduler thread");
 		return QDF_STATUS_E_RESOURCES;
 	}
+
+	/*
+	 * Open the posting gate only after the thread exists, in
+	 * the same acceptance window the old sch_thread check
+	 * provided. Generation is unchanged: this is the new epoch
+	 * producers entering from now on will capture.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	sched_ctx->accepting = true;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	sched_debug("Scheduler thread created");
 
@@ -201,6 +247,25 @@ QDF_STATUS scheduler_deinit(void)
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
+	/*
+	 * Enforce the documented disable-before-deinit contract:
+	 * queues, events and the message pool must not be destroyed
+	 * while the worker or a producer can still access them.
+	 * scheduler_disable() closes the posting gate, stops the
+	 * worker and flushes; the explicit gate close below also
+	 * covers deinit without a preceding enable.
+	 */
+	if (sched_ctx->sch_thread)
+		scheduler_disable();
+
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	sched_ctx->accepting = false;
+	sched_ctx->post_generation++;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+
+	/* Retire any residue before destroying the queues. */
+	scheduler_queues_flush(sched_ctx);
+
 	qdf_timer_free(&sched_ctx->watchdog_timer);
 	qdf_spinlock_destroy(&sched_ctx->sch_thread_lock);
 	qdf_event_destroy(&sched_ctx->resume_sch_event);
@@ -229,6 +294,7 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	uint16_t src_id;
 	uint16_t dest_id;
 	uint16_t que_id;
+	uint32_t generation;
 
 	QDF_BUG(msg);
 	if (!msg)
@@ -239,10 +305,25 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	if (!sched_ctx)
 		return QDF_STATUS_E_INVAL;
 
-	if (!sched_ctx->sch_thread) {
+	/*
+	 * Posting gate, entry check: reject before allocating or
+	 * touching queues when shutdown has begun, and capture the
+	 * epoch generation. The authoritative recheck happens under
+	 * the same lock at enqueue time below; a message is only
+	 * accepted if it is queued while the gate is open in the
+	 * same generation, which is what guarantees disable's flush
+	 * (after gate close) retires every accepted message.
+	 * Rejection leaves bodyptr ownership with the producer,
+	 * matching every existing error return in this function.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	if (!sched_ctx->accepting) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 		sched_err("Cannot post message; scheduler thread is stopped");
 		return QDF_STATUS_E_FAILURE;
 	}
+	generation = sched_ctx->post_generation;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	if (msg->reserved != 0 && msg->reserved != SYS_MSG_COOKIE) {
 		QDF_DEBUG_PANIC("Scheduler messages must be initialized");
@@ -293,10 +374,32 @@ QDF_STATUS scheduler_post_msg_by_priority(uint32_t qid,
 	if (!queue_msg)
 		return QDF_STATUS_E_NOMEM;
 
+	/*
+	 * Authoritative gate recheck, atomic with enqueue. Lock
+	 * order post_lock -> mq_lock (taken inside mq_put); no
+	 * callback, flush or allocation runs under post_lock.
+	 * The queue mapping is re-read here so a module
+	 * deregistered during validation cannot receive the
+	 * message. On rejection the scheduler frees only its own
+	 * dup; bodyptr remains producer-owned.
+	 */
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
+	qidx = sched_ctx->queue_ctx.scheduler_msg_qid_to_qidx[que_id];
+	if (!sched_ctx->accepting ||
+	    generation != sched_ctx->post_generation ||
+	    qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE ||
+	    !sched_ctx->queue_ctx.scheduler_msg_process_fn[qidx]) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		scheduler_core_msg_free(queue_msg);
+		sched_err("Cannot post message; scheduler is stopping");
+		return QDF_STATUS_E_FAILURE;
+	}
+	target_mq = &(sched_ctx->queue_ctx.sch_msg_q[qidx]);
 	if (is_high_priority)
 		scheduler_mq_put_front(target_mq, queue_msg);
 	else
 		scheduler_mq_put(target_mq, queue_msg);
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	qdf_atomic_set_bit(MC_POST_EVENT_MASK, &sched_ctx->sch_event_flag);
 	qdf_wake_up_interruptible(&sched_ctx->sch_wait_queue);
@@ -313,7 +416,7 @@ QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
 	sched_enter();
 
 	QDF_BUG(sched_ctx);
-	if (!sched_ctx)
+	if (!sched_ctx || qid >= QDF_MODULE_ID_MAX)
 		return QDF_STATUS_E_FAILURE;
 
 	if (sched_ctx->sch_last_qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
@@ -323,10 +426,12 @@ QDF_STATUS scheduler_register_module(QDF_MODULE_ID qid,
 	}
 
 	ctx = &sched_ctx->queue_ctx;
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	ctx->scheduler_msg_qid_to_qidx[qid] = sched_ctx->sch_last_qidx;
 	ctx->sch_msg_q[sched_ctx->sch_last_qidx].qid = qid;
 	ctx->scheduler_msg_process_fn[sched_ctx->sch_last_qidx] = callback;
 	sched_ctx->sch_last_qidx++;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	sched_exit();
 
@@ -342,14 +447,21 @@ QDF_STATUS scheduler_deregister_module(QDF_MODULE_ID qid)
 	sched_enter();
 
 	QDF_BUG(sched_ctx);
-	if (!sched_ctx)
+	if (!sched_ctx || qid >= QDF_MODULE_ID_MAX)
 		return QDF_STATUS_E_FAILURE;
 
 	ctx = &sched_ctx->queue_ctx;
+	qdf_spin_lock_irqsave(&sched_ctx->post_lock);
 	qidx = ctx->scheduler_msg_qid_to_qidx[qid];
+	if (qidx >= SCHEDULER_NUMBER_OF_MSG_QUEUE) {
+		qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
+		sched_exit();
+		return QDF_STATUS_E_FAILURE;
+	}
 	ctx->scheduler_msg_process_fn[qidx] = NULL;
 	sched_ctx->sch_last_qidx--;
 	ctx->scheduler_msg_qid_to_qidx[qid] = SCHEDULER_NUMBER_OF_MSG_QUEUE;
+	qdf_spin_unlock_irqrestore(&sched_ctx->post_lock);
 
 	sched_exit();
 

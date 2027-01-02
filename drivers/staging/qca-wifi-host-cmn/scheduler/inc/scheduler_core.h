@@ -118,6 +118,15 @@ struct scheduler_ctx {
 	scheduler_msg_process_fn_t legacy_sys_handler;
 	qdf_timer_t watchdog_timer;
 	void *watchdog_callback;
+	/*
+	 * post_lock serializes the accepting/generation gate against
+	 * enqueue in scheduler_post_msg_by_priority(). Lock order is
+	 * post_lock -> mq_lock; callbacks and queue flush never run
+	 * under post_lock.
+	 */
+	qdf_spinlock_t post_lock;
+	bool accepting;
+	uint32_t post_generation;
 };
 
 /**

@@ -98,6 +98,19 @@ static inline void sched_history_stop(void) { }
 
 QDF_STATUS scheduler_create_ctx(void)
 {
+	/*
+	 * Create the posting gate before publishing the context so a
+	 * producer racing init rejects on accepting == false instead
+	 * of touching queues that do not exist yet. The context is
+	 * static and post_generation is monotonic across init cycles,
+	 * so a producer that captured a generation before deinit is
+	 * rejected after re-init instead of delivering a stale message
+	 * into the new epoch.
+	 */
+	qdf_spinlock_create(&g_sched_ctx.post_lock);
+	g_sched_ctx.accepting = false;
+	g_sched_ctx.post_generation++;
+	g_sched_ctx.sch_thread = NULL;
 	qdf_flex_mem_init(&sched_pool);
 	gp_sched_ctx = &g_sched_ctx;
 
@@ -106,6 +119,14 @@ QDF_STATUS scheduler_create_ctx(void)
 
 QDF_STATUS scheduler_destroy_ctx(void)
 {
+	/*
+	 * Unpublish first. A producer that already fetched the
+	 * (static) context then observes accepting == false under
+	 * post_lock and rejects without touching queues or the pool.
+	 * post_lock itself is intentionally not destroyed: the
+	 * context memory outlives deinit and a late producer may
+	 * still take the lock to discover the closed gate.
+	 */
 	gp_sched_ctx = NULL;
 	qdf_flex_mem_deinit(&sched_pool);
 
