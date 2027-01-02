@@ -323,7 +323,21 @@ void lim_timer_handler(void *pMacGlobal, uint32_t param)
 	msg.bodyptr = NULL;
 	msg.bodyval = 0;
 
-	status = lim_post_msg_high_priority(mac, &msg);
+	/*
+	 * The probe-after-HB timeout must not jump the queue:
+	 * posted at the front, it was processed before beacon/
+	 * probe-response messages that had already arrived and
+	 * were queued ahead of it, tearing down a link whose
+	 * AP had in fact responded. Post it at normal priority
+	 * so already-queued RX is processed first and counted
+	 * by the timeout handler; the added delay is bounded
+	 * by the existing queue drain. Other timers keep
+	 * high priority.
+	 */
+	if (param == SIR_LIM_PROBE_HB_FAILURE_TIMEOUT)
+		status = lim_post_msg_api(mac, &msg);
+	else
+		status = lim_post_msg_high_priority(mac, &msg);
 	if (status != QDF_STATUS_SUCCESS)
 		pe_err("posting message: %X to LIM failed, reason: %d",
 			msg.type, status);

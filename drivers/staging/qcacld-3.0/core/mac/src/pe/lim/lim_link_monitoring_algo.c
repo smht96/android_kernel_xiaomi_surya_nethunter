@@ -504,6 +504,25 @@ void lim_handle_heart_beat_failure(struct mac_context *mac_ctx,
 		if (!lim_isconnected_on_dfs_channel(mac_ctx, curr_chan)) {
 			/* Detected continuous Beacon Misses */
 			session->LimHBFailureStatus = true;
+			/*
+			 * Snapshot the BSS beacon count and open
+			 * the per-session probe window: beacons
+			 * resumed during the window (counted in
+			 * currentBssBeaconCnt by both beacon
+			 * paths) prove the AP alive at probe
+			 * timeout even without a probe response.
+			 * The probe timer is global/shared, so the
+			 * deadline is per-session; a second
+			 * session re-arming the timer must not
+			 * shorten this session's window into an
+			 * early teardown.
+			 */
+			session->hb_beacon_cnt_snapshot =
+				session->currentBssBeaconCnt;
+			session->hb_probe_retries = 0;
+			session->hb_probe_deadline_ms = lim_hb_now_ms() +
+				mac_ctx->mlme_cfg->timeouts.
+					probe_after_hb_fail_timeout;
 
 			/*Reset the HB packet count before sending probe*/
 			limResetHBPktCount(session);
@@ -516,19 +535,32 @@ void lim_handle_heart_beat_failure(struct mac_context *mac_ctx,
 			/* for searching AP, we don't include any more IE */
 			if (session->lim_join_req) {
 				scan_ie = &session->lim_join_req->addIEScan;
-				lim_send_probe_req_mgmt_frame(mac_ctx,
+				session->hb_probe_tx_status =
+					lim_send_probe_req_mgmt_frame(mac_ctx,
 					&session->ssId,
 					session->bssId, session->curr_op_freq,
 					session->self_mac_addr,
 					session->dot11mode,
 					&scan_ie->length, scan_ie->addIEdata);
 			} else {
-				lim_send_probe_req_mgmt_frame(mac_ctx,
+				session->hb_probe_tx_status =
+					lim_send_probe_req_mgmt_frame(mac_ctx,
 					&session->ssId,
 					session->bssId, session->curr_op_freq,
 					session->self_mac_addr,
 					session->dot11mode, NULL, NULL);
 			}
+			/*
+			 * Honour probe TX status: a probe that never
+			 * left the host proves nothing about the AP.
+			 * Record it; the probe-timeout handler
+			 * retries (bounded) instead of tearing down
+			 * on a host-side TX failure.
+			 */
+			if (QDF_IS_STATUS_ERROR(session->hb_probe_tx_status))
+				pe_err("HB probe TX failed vdev %d: %d",
+				       session->vdev_id,
+				       session->hb_probe_tx_status);
 		} else {
 			/*
 			 * Connected on DFS channel so should not send the

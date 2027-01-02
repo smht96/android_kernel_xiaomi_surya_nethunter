@@ -1821,16 +1821,53 @@ QDF_STATUS lim_update_short_slot(struct mac_context *mac,
 }
 
 
+uint64_t lim_hb_now_ms(void)
+{
+	/* qdf_get_monotonic_boottime() is in microseconds. */
+	return qdf_get_monotonic_boottime() / 1000;
+}
+
+/*
+ * Heartbeat messages carry no heap body: the session is
+ * identified by vdev_id + generation in bodyval and resolved
+ * (and validated) by the handler. The flush callback is a
+ * noop so a queue flush can never free the session pointer
+ * the old bodyptr=&gpSession[i] encoding exposed -- flush
+ * frees bodyptr when flush_callback is NULL, and a session
+ * slot is an interior pointer into the gpSession array.
+ */
+static QDF_STATUS lim_hb_msg_flush_noop(struct scheduler_msg *msg)
+{
+	return QDF_STATUS_SUCCESS;
+}
+
 void lim_send_heart_beat_timeout_ind(struct mac_context *mac,
 				     struct pe_session *pe_session)
 {
 	QDF_STATUS status;
 	struct scheduler_msg msg = {0};
 
+	if (!pe_session || !pe_session->valid)
+		return;
+	/*
+	 * Duplicate trigger while a heartbeat probe window is
+	 * already open for this session: ignore it instead of
+	 * resetting the beacon count and re-arming the probe
+	 * timer, which would indefinitely postpone teardown
+	 * of a dead link (and erase resumed-beacon evidence).
+	 */
+	if (pe_session->LimHBFailureStatus) {
+		pe_debug("HB already in progress for vdev %d, ignore",
+			 pe_session->vdev_id);
+		return;
+	}
+
 	/* Prepare and post message to LIM Message Queue */
 	msg.type = (uint16_t) SIR_LIM_HEART_BEAT_TIMEOUT;
-	msg.bodyptr = pe_session;
-	msg.bodyval = 0;
+	msg.bodyptr = NULL;
+	msg.bodyval = pe_session->vdev_id |
+		((pe_session->hb_session_generation & 0xffffff) << 8);
+	msg.flush_callback = lim_hb_msg_flush_noop;
 	pe_err("Heartbeat failure from Fw");
 
 	status = lim_post_msg_api(mac, &msg);

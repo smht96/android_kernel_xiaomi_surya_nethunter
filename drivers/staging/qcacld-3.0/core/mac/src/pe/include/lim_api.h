@@ -337,6 +337,8 @@ void lim_ps_offload_handle_missed_beacon_ind(struct mac_context *mac,
 					     struct scheduler_msg *msg);
 
 void lim_send_heart_beat_timeout_ind(struct mac_context *mac, struct pe_session *pe_session);
+/* Monotonic milliseconds for heartbeat probe deadlines. */
+uint64_t lim_hb_now_ms(void);
 tMgmtFrmDropReason lim_is_pkt_candidate_for_drop(struct mac_context *mac,
 						 uint8_t *pRxPacketInfo,
 						 uint32_t subType);

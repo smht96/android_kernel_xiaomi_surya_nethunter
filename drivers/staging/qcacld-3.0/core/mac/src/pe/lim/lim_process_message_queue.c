@@ -1876,19 +1876,36 @@ static void lim_process_messages(struct mac_context *mac_ctx,
 		lim_process_mlm_req_messages(mac_ctx, msg);
 		break;
 	case SIR_LIM_HEART_BEAT_TIMEOUT:
-		/** check if heart beat failed, even if one Beacon
-		 * is rcvd within the Heart Beat interval continue
-		 * normal processing
+		/*
+		 * bodyval carries vdev_id + session generation
+		 * (see lim_send_heart_beat_timeout_ind); bodyptr
+		 * is NULL so no flush path can free a session
+		 * slot. Resolve and validate before dereferencing:
+		 * the session may have been deleted (or deleted
+		 * and recreated on the same vdev/slot) while this
+		 * message was queued.
 		 */
-		if (!msg->bodyptr)
-			pe_err("Can't Process HB TO - bodyptr is Null");
-		else {
-			session_entry = (struct pe_session *) msg->bodyptr;
+		session_entry = pe_find_session_by_vdev_id(mac_ctx,
+						msg->bodyval & 0xff);
+		if (!session_entry || !session_entry->valid ||
+		    (session_entry->hb_session_generation & 0xffffff) !=
+			    (msg->bodyval >> 8)) {
+			pe_err("HB timeout for stale session vdev %d",
+			       msg->bodyval & 0xff);
+		} else if (session_entry->LimHBFailureStatus) {
+			/*
+			 * Duplicate queued trigger: a probe window
+			 * is already open; do not reset the beacon
+			 * count or re-arm the probe timer.
+			 */
+			pe_debug("HB already in progress vdev %d, ignore",
+				 session_entry->vdev_id);
+		} else {
 			pe_err("SIR_LIM_HEART_BEAT_TIMEOUT, Session %d",
-				((struct pe_session *) msg->bodyptr)->peSessionId);
+			       session_entry->peSessionId);
 			limResetHBPktCount(session_entry);
 			lim_handle_heart_beat_timeout_for_session(mac_ctx,
-							session_entry);
+								session_entry);
 		}
 		break;
 	case SIR_LIM_PROBE_HB_FAILURE_TIMEOUT:

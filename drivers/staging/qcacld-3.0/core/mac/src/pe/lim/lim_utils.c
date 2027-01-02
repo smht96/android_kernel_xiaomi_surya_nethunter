@@ -4754,9 +4754,16 @@ void lim_handle_heart_beat_failure_timeout(struct mac_context *mac_ctx)
 {
 	uint8_t i;
 	struct pe_session *psession_entry;
+	uint64_t now_ms = lim_hb_now_ms();
+	uint64_t rearm_ms = 0;
 	/*
-	 * Probe response is not received  after HB failure.
-	 * This is handled by LMM sub module.
+	 * Probe response is not received after HB failure.
+	 * This is handled by LMM sub module. The probe timer
+	 * is global, but each session has its own deadline:
+	 * a session whose window has not expired (another
+	 * session's HB re-armed the shared timer) is skipped
+	 * and the timer re-armed for its remaining window,
+	 * instead of being torn down early.
 	 */
 	for (i = 0; i < mac_ctx->lim.maxBssId; i++) {
 		if (mac_ctx->lim.gpSession[i].valid != true)
@@ -4769,22 +4776,99 @@ void lim_handle_heart_beat_failure_timeout(struct mac_context *mac_ctx)
 				psession_entry->limMlmState,
 				psession_entry->LimRxedBeaconCntDuringHB);
 
+		if (now_ms < psession_entry->hb_probe_deadline_ms) {
+			uint64_t remaining =
+				psession_entry->hb_probe_deadline_ms - now_ms;
+
+			if (!rearm_ms || remaining < rearm_ms)
+				rearm_ms = remaining;
+			continue;
+		}
+
+		/*
+		 * AP alive if a probe response/beacon was counted
+		 * during the window, or beacons resumed (BSS
+		 * beacon count advanced past the HB-entry
+		 * snapshot). Clear the HB state so a later HB
+		 * trigger is not ignored as a duplicate and the
+		 * session is not left wedged in HB-failure.
+		 */
+		if (LIM_IS_CONNECTION_ACTIVE(psession_entry) ||
+		    psession_entry->currentBssBeaconCnt !=
+			    psession_entry->hb_beacon_cnt_snapshot) {
+			pe_debug("HB recovered vdev %d beacons %u->%u",
+				 psession_entry->vdev_id,
+				 psession_entry->hb_beacon_cnt_snapshot,
+				 psession_entry->currentBssBeaconCnt);
+			psession_entry->LimHBFailureStatus = false;
+			psession_entry->hb_probe_retries = 0;
+			continue;
+		}
+
 #ifdef FEATURE_WLAN_DIAG_SUPPORT_LIM
 		lim_diag_event_report(mac_ctx, WLAN_PE_DIAG_HB_FAILURE_TIMEOUT,
 					psession_entry, 0, 0);
 #endif
 		if ((psession_entry->limMlmState ==
-					eLIM_MLM_LINK_ESTABLISHED_STATE) &&
+				eLIM_MLM_LINK_ESTABLISHED_STATE) &&
 			(psession_entry->limSmeState !=
-					eLIM_SME_WT_DISASSOC_STATE) &&
+				eLIM_SME_WT_DISASSOC_STATE) &&
 			(psession_entry->limSmeState !=
-					eLIM_SME_WT_DEAUTH_STATE) &&
-			((!LIM_IS_CONNECTION_ACTIVE(psession_entry)) ||
+				eLIM_SME_WT_DEAUTH_STATE)) {
 			/*
-			 * Disconnect even if we have not received a single
-			 * beacon after connection.
+			 * Bounded retry only when the probe never
+			 * left the host (TX status error): that
+			 * proves nothing about the AP. Each retry
+			 * gets a fresh full probe window; at most
+			 * 2 retries, so teardown of a genuinely
+			 * dead link is delayed by at most two
+			 * probe timeouts. A successfully sent
+			 * probe with no response is not retried.
 			 */
-			 (psession_entry->currentBssBeaconCnt == 0))) {
+			if (QDF_IS_STATUS_ERROR(
+				    psession_entry->hb_probe_tx_status) &&
+			    psession_entry->hb_probe_retries < 2) {
+				tpSirAddie scan_ie = NULL;
+
+				psession_entry->hb_probe_retries++;
+				if (psession_entry->lim_join_req) {
+					scan_ie = &psession_entry->
+						lim_join_req->addIEScan;
+					psession_entry->hb_probe_tx_status =
+					lim_send_probe_req_mgmt_frame(mac_ctx,
+						&psession_entry->ssId,
+						psession_entry->bssId,
+						psession_entry->curr_op_freq,
+						psession_entry->self_mac_addr,
+						psession_entry->dot11mode,
+						&scan_ie->length,
+						scan_ie->addIEdata);
+				} else {
+					psession_entry->hb_probe_tx_status =
+					lim_send_probe_req_mgmt_frame(mac_ctx,
+						&psession_entry->ssId,
+						psession_entry->bssId,
+						psession_entry->curr_op_freq,
+						psession_entry->self_mac_addr,
+						psession_entry->dot11mode,
+						NULL, NULL);
+				}
+				psession_entry->hb_probe_deadline_ms =
+					lim_hb_now_ms() +
+					mac_ctx->mlme_cfg->timeouts.
+						probe_after_hb_fail_timeout;
+				pe_err("HB probe retry %d vdev %d status %d",
+				       psession_entry->hb_probe_retries,
+				       psession_entry->vdev_id,
+				       psession_entry->hb_probe_tx_status);
+				if (!rearm_ms ||
+				    mac_ctx->mlme_cfg->timeouts.
+					    probe_after_hb_fail_timeout <
+					    rearm_ms)
+					rearm_ms = mac_ctx->mlme_cfg->timeouts.
+						probe_after_hb_fail_timeout;
+				continue;
+			}
 			pe_nofl_info("HB fail vdev %d",psession_entry->vdev_id);
 			lim_send_deauth_mgmt_frame(mac_ctx,
 				eSIR_MAC_DISASSOC_DUE_TO_INACTIVITY_REASON,
@@ -4799,10 +4883,12 @@ void lim_handle_heart_beat_failure_timeout(struct mac_context *mac_ctx)
 						eSIR_MAC_BEACON_MISSED,
 						eLIM_LINK_MONITORING_DISASSOC);
 			mac_ctx->lim.gLimProbeFailureAfterHBfailedCnt++;
+			psession_entry->LimHBFailureStatus = false;
 		} else {
 			pe_err("Unexpected wt-probe-timeout in state");
 			lim_print_mlm_state(mac_ctx, LOGE,
-				psession_entry->limMlmState);
+					psession_entry->limMlmState);
+			psession_entry->LimHBFailureStatus = false;
 			if (mac_ctx->sme.tx_queue_cb)
 				mac_ctx->sme.tx_queue_cb(mac_ctx->hdd_handle,
 						psession_entry->smeSessionId,
@@ -4810,11 +4896,27 @@ void lim_handle_heart_beat_failure_timeout(struct mac_context *mac_ctx)
 						WLAN_CONTROL_PATH);
 		}
 	}
-	/*
-	 * Deactivate Timer ProbeAfterHB Timer -> As its a oneshot timer,
-	 * need not deactivate the timer
-	 * tx_timer_deactivate(&mac->lim.lim_timers.gLimProbeAfterHBTimer);
-	 */
+	if (rearm_ms) {
+		/*
+		 * Re-arm the shared one-shot timer for the
+		 * earliest remaining per-session window. The
+		 * timer value is the configured probe timeout;
+		 * lim_deactivate_and_change_timer() resets it to
+		 * that value, which is >= any remaining window
+		 * computed above, so no session is evaluated
+		 * before its deadline (it may be evaluated up
+		 * to one window late if rearm_ms was much
+		 * smaller -- bounded and safe, unlike early
+		 * teardown).
+		 */
+		tLimTimers *lim_timer = &mac_ctx->lim.lim_timers;
+
+		lim_deactivate_and_change_timer(mac_ctx,
+						eLIM_PROBE_AFTER_HB_TIMER);
+		if (tx_timer_activate(&lim_timer->gLimProbeAfterHBTimer)
+				!= TX_SUCCESS)
+			pe_err("Fail to re-activate Probe-after-hb timer");
+	}
 }
 
 #ifdef QCA_IBSS_SUPPORT

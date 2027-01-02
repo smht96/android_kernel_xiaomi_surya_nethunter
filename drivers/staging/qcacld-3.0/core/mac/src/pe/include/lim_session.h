@@ -372,6 +372,26 @@ struct pe_session {
 
 	/*Flag to Track Status/Indicate HBFailure on this session */
 	bool LimHBFailureStatus;
+	/*
+	 * Heartbeat probe-window state, valid while
+	 * LimHBFailureStatus is true: beacon count snapshot at
+	 * HB entry (resumed beacons during the window prove the
+	 * AP alive even if no probe response arrives), the
+	 * per-session probe deadline (the probe timer itself is
+	 * global and shared), the last probe TX status, and the
+	 * bounded TX-failure retry count.
+	 */
+	uint32_t hb_beacon_cnt_snapshot;
+	uint64_t hb_probe_deadline_ms;
+	QDF_STATUS hb_probe_tx_status;
+	uint8_t hb_probe_retries;
+	/*
+	 * Session generation, preserved across the memset in
+	 * pe_create_session() and bumped on every reuse of the
+	 * slot, so a queued heartbeat message can tell a
+	 * recreated session (same slot/vdev) from its target.
+	 */
+	uint32_t hb_session_generation;
 	uint32_t gLimPhyMode;
 	uint8_t txLdpcIniFeatureEnabled;
 	/**

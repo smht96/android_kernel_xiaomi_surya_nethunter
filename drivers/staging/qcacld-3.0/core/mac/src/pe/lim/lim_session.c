@@ -588,7 +588,15 @@ struct pe_session *pe_create_session(struct mac_context *mac,
 	}
 
 	session_ptr = &mac->lim.gpSession[i];
-	qdf_mem_zero((void *)session_ptr, sizeof(struct pe_session));
+	/* Preserve+bump generation across the memset (see lim_session.h). */
+	{
+		uint32_t generation =
+			session_ptr->hb_session_generation + 1;
+
+		qdf_mem_zero((void *)session_ptr,
+			     sizeof(struct pe_session));
+		session_ptr->hb_session_generation = generation;
+	}
 	/* Allocate space for Station Table for this session. */
 	session_ptr->dph.dphHashTable.pHashTable =
 		qdf_mem_malloc(sizeof(tpDphHashNode) * (numSta + 1));
