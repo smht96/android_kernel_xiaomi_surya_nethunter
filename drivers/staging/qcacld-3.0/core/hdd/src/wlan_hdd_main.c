@@ -2668,7 +2668,7 @@ static int __hdd_mon_open(struct net_device *dev)
 		pld_request_bus_bandwidth(hdd_ctx->parent_dev,
 					  PLD_BUS_WIDTH_VERY_HIGH);
 		/* Reopen mgmt-injection admission closed by teardown. */
-		hdd_mon_mgmt_inject_admission_open();
+		hdd_mon_mgmt_inject_admission_open(adapter);
 	}
 
 	return ret;
@@ -4376,6 +4376,17 @@ static int __hdd_set_mac_address(struct net_device *dev, void *addr)
 		       QDF_MAC_ADDR_FMT " of the interface %s ",
 		       QDF_MAC_ADDR_REF(mac_addr.bytes), dev->name);
 
+	/*
+	 * The hidden mgmt-TX helper MAC is derived from the monitor
+	 * MAC and its ready key includes it. The interface is down
+	 * (checked above), so teardown normally already destroyed
+	 * the helper; call it again so a deferred/stranded helper
+	 * cannot survive the MAC change and be reused or collide
+	 * under the new monitor MAC. Idempotent.
+	 */
+	if (adapter->device_mode == QDF_MONITOR_MODE)
+		hdd_mon_mgmt_inject_teardown(adapter);
+
 	hdd_update_dynamic_mac(hdd_ctx, &adapter->mac_addr, &mac_addr);
 	memcpy(&adapter->mac_addr, psta_mac_addr->sa_data, ETH_ALEN);
 	memcpy(dev->dev_addr, psta_mac_addr->sa_data, ETH_ALEN);
@@ -4870,6 +4881,7 @@ static const struct net_device_ops wlan_mon_drv_ops = {
 	.ndo_stop = hdd_stop,
 	.ndo_start_xmit = hdd_mon_mgmt_inject_xmit,
 	.ndo_get_stats = hdd_get_stats,
+	.ndo_set_mac_address = hdd_set_mac_address,
 };
 
 #ifdef WLAN_FEATURE_TSF_PTP

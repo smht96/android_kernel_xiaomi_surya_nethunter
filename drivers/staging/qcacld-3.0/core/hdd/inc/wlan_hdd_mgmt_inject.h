@@ -52,12 +52,16 @@ netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 
 /**
  * hdd_mon_mgmt_inject_admission_open() - reopen injection admission
+ * @adapter: monitor adapter that just opened
  *
  * Called after a successful monitor interface open to undo the
  * admission close performed by hdd_mon_mgmt_inject_teardown().
+ * Clears the adapter's confirmed monitor channel first, so
+ * injection cannot resume on a stale frequency from before the
+ * stop/SSR/shutdown; a new channel set must confirm one.
  * Frames queued before that close were purged and stay dropped.
  */
-void hdd_mon_mgmt_inject_admission_open(void);
+void hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter);
 
 /**
  * hdd_mon_mgmt_inject_teardown() - destroy helper for a monitor adapter
@@ -116,7 +120,8 @@ static inline netdev_tx_t hdd_mon_mgmt_inject_xmit(struct sk_buff *skb,
 	return NETDEV_TX_OK;
 }
 
-static inline void hdd_mon_mgmt_inject_admission_open(void)
+static inline void
+hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter)
 {
 }
 

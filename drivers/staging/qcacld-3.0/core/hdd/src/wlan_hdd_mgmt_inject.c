@@ -101,6 +101,7 @@
 #include "wlan_mgmt_txrx_utils_api.h"
 #include "wlan_vdev_mlme_api.h"
 #include "cds_api.h"
+#include <wlan_reg_services_api.h>
 
 /*
  * Helper waits must exceed the firmware response timers they wait
@@ -342,6 +343,36 @@ static bool hdd_mgmt_inject_target_usable(void)
 	       !cds_is_driver_recovering() &&
 	       !cds_is_load_or_unload_in_progress() &&
 	       !cds_is_fw_down();
+}
+
+/*
+ * Regulatory TX admission for the helper. Monitor RX may sit on a
+ * passive or DFS channel, but the helper is a transmitting STA
+ * vdev with no CAC, radar detection or passive-scan association
+ * behind it, so initiating management TX there would transmit
+ * where the regulatory state forbids initiation. Refuse helper
+ * creation (and therefore TX, which drops not-ready) unless the
+ * regulatory channel state for the monitor frequency is ENABLE.
+ * This does not touch the monitor vdev or its RX path. Caller
+ * holds the lifecycle mutex (process context); the regulatory
+ * lookup is the same one the cfg80211 monitor channel-set uses.
+ */
+static bool hdd_mgmt_inject_freq_tx_allowed_locked(
+					struct hdd_adapter *adapter,
+					uint32_t freq)
+{
+	enum channel_state state;
+
+	if (!adapter->hdd_ctx || !adapter->hdd_ctx->pdev)
+		return false;
+	state = wlan_reg_get_channel_state_for_freq(adapter->hdd_ctx->pdev,
+						    freq);
+	if (state != CHANNEL_STATE_ENABLE) {
+		hdd_err_rl("mgmt tx helper refused freq %u reg state %d",
+			   freq, state);
+		return false;
+	}
+	return true;
 }
 
 /*
@@ -708,6 +739,18 @@ static QDF_STATUS hdd_mgmt_inject_ensure_helper_locked(
 	if (hdd_mgmt_inject_shutdown_snapshot(&epoch)) {
 		hdd_err("helper creation refused: module shutdown");
 		return QDF_STATUS_E_CANCELED;
+	}
+	if (!hdd_mgmt_inject_freq_tx_allowed_locked(adapter, freq)) {
+		/*
+		 * Regulatory state no longer permits TX initiation on
+		 * this frequency (e.g. country change to passive/DFS
+		 * without a monitor channel change): do not keep a
+		 * ready helper for it either.
+		 */
+		if (hdd_mgmt_inject.helper_vdev &&
+		    hdd_mgmt_inject.adapter == adapter)
+			hdd_mgmt_inject_destroy_helper_locked();
+		return QDF_STATUS_E_BUSY;
 	}
 
 	/*
@@ -1193,6 +1236,11 @@ static void hdd_mgmt_inject_tx_work(struct work_struct *work)
 							adapter, current_freq);
 			goto drop;
 		}
+		if (!hdd_mgmt_inject_freq_tx_allowed_locked(adapter,
+							   cb->freq)) {
+			atomic64_inc(&hdd_mgmt_inject.dropped_not_ready);
+			goto drop;
+		}
 		if (!hdd_mgmt_inject_helper_ready_locked(adapter, cb->freq)) {
 			atomic64_inc(&hdd_mgmt_inject.dropped_not_ready);
 			hdd_mgmt_inject_schedule_ensure_locked(adapter,
@@ -1407,7 +1455,7 @@ drop:
 	return NETDEV_TX_OK;
 }
 
-void hdd_mon_mgmt_inject_admission_open(void)
+void hdd_mon_mgmt_inject_admission_open(struct hdd_adapter *adapter)
 {
 	unsigned long flags;
 
@@ -1417,6 +1465,8 @@ void hdd_mon_mgmt_inject_admission_open(void)
 	 * any batch detached by the worker still carries the old epoch
 	 * and drops as stale.
 	 */
+	adapter->mon_chan_freq = 0;
+	adapter->mon_bandwidth = 0;
 	spin_lock_irqsave(&hdd_mgmt_inject.queue_lock, flags);
 	hdd_mgmt_inject.admission = HDD_MGMT_INJECT_ADMISSION_OPEN;
 	hdd_mgmt_inject.shutdown = false;
@@ -1437,6 +1487,15 @@ void hdd_mon_mgmt_inject_teardown(struct hdd_adapter *adapter)
 	hdd_mgmt_inject_close_and_purge(
 				HDD_MGMT_INJECT_ADMISSION_CLOSED_TEARDOWN,
 				false, false);
+	/*
+	 * Clear the confirmed monitor channel: a later reopen must
+	 * not admit injection on the stale frequency before a new
+	 * channel set confirms one (xmit snapshots mon_chan_freq
+	 * and drops on zero). Admission is already closed above,
+	 * so no new frame can snapshot the stale value and queue.
+	 */
+	adapter->mon_chan_freq = 0;
+	adapter->mon_bandwidth = 0;
 	cancel_delayed_work_sync(&hdd_mgmt_inject.ensure_work);
 	cancel_work_sync(&hdd_mgmt_inject.tx_work);
 	mutex_lock(&hdd_mgmt_inject.lock);
@@ -1493,10 +1552,8 @@ void hdd_mon_mgmt_inject_channel_changed(struct hdd_adapter *adapter)
 	 * monitor moved, stranding an MCC vdev until next TX.
 	 */
 	if (hdd_mgmt_inject.pending_adapter == adapter &&
-	    hdd_mgmt_inject.pending_freq != adapter->mon_chan_freq) {
-		hdd_mgmt_inject.pending_adapter = NULL;
-		hdd_mgmt_inject.pending_freq = 0;
-	}
+	    hdd_mgmt_inject.pending_freq != adapter->mon_chan_freq)
+		hdd_mgmt_inject_clear_pending_locked();
 	if (hdd_mgmt_inject.helper_vdev &&
 	    hdd_mgmt_inject.adapter == adapter &&
 	    hdd_mgmt_inject.helper_freq != adapter->mon_chan_freq) {
